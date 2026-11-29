@@ -19,7 +19,9 @@ class RttyDecoder:
         self.space_hz = space_hz  
         self.rus = rus  
         self.rev = reverse                     # инверсия mark/space (LSB-приём)  
-  
+
+        self._drop = []          # слив символов при закрытом сквелче  
+
         # --- миксеры (комплексный гетеродин на каждый тон) ---  
         t = np.arange(self.fs, dtype=np.float64)   # фаза по модулю fs  
         self._mix_m = np.exp(-2j * np.pi * mark_hz * t / self.fs)  
@@ -40,6 +42,7 @@ class RttyDecoder:
         self.space_env = 0.0     # пиковая огибающая space  
         self.noise_floor = 0.0   # шумовой фон (медленный минимум)  
         self._v3 = 0.0           # отфильтрованная метрика mark-space  
+        self._dc = 0.0           # DC-трекер входа (референс ~строка 230)  
   
         # --- бит-автомат FLDigi: окно решений длиной в бит ---  
         self._blen = int(round(self.bit_len))  
@@ -164,22 +167,25 @@ class RttyDecoder:
         return ch if ch else ''  
   
     def _squelch(self):  
-        """Сквелч по размаху пиков над фоном. Порт строк 257-262."""  
+        """Сквелч по отношению пик/фон — порт строк 257-262 rtty_rx.cpp.  
+        Мгновенный, без таймеров: lvl=0.15 -> открытие >2.35x, закрытие <1.6x."""  
+        lvl = 0.15  
         peak = max(self.mark_env, self.space_env)  
-        open_thr = self.noise_floor * 4.0    # ~12 дБ  
-        close_thr = self.noise_floor * 2.5   # ~8 дБ, гистерезис  
-        if not self.squelch_open and peak > open_thr:  
-            self._sq_cnt += 1  
-            if self._sq_cnt > int(0.3 * self.fs):   # 300 мс уверенного тона  
-                self.squelch_open = True  
-        elif self.squelch_open and peak < close_thr:  
-            self._sq_cnt += 1  
-            if self._sq_cnt > int(1.0 * self.fs):   # 1 с провала — закрыть  
-                self.squelch_open = False  
-                self._state = 'idle'  
-                self._prev_m_ang = None           # фаза через паузу невалидна  
-        else:  
-            self._sq_cnt = 0  
+        snr = peak / max(self.noise_floor, 1e-9)  
+        if not self.squelch_open and snr > 1.0 + 9.0 * lvl:  
+            self.squelch_open = True  
+        elif self.squelch_open and snr < 1.0 + 4.0 * lvl:  
+            self.squelch_open = False  
+            # полный сброс: следующая посылка стартует с чистого автомата  
+            self._state = 'idle'  
+            self._shift = LTRS  
+            self._bbuf.fill(0)  
+            self._bcount = 0  
+            self._strobe_in = 0.0  
+            self._prev_m_ang = None  
+            self._afc_hz = 0.0  
+            self._afc_acc = 0.0  
+            self._afc_n = 0  
   
     # ------------------------------------------------------------------  
     def process(self, block):  
@@ -203,11 +209,18 @@ class RttyDecoder:
   
         out = []  
         for k in range(n):  
+            # DC-трекер: медленное среднее входа, вычитается из отсчёта —  
+            # постоянная составляющая/смещение АЦП не давит метрику  
+            self._dc += (x[k] - self._dc) * 1e-3  
+            xm = bb_m[k] - self._dc * self._mix_m[im[k]] * rot[k]  
+            xs = bb_s[k] - self._dc * self._mix_s[isp[k]] * rot[k]  
+  
             # boxcar: вычесть старый отсчёт, добавить новый  
-            self._sum_m += bb_m[k] - self._buf_m[self._box_i]  
+            self._sum_m += xm - self._buf_m[self._box_i]  
+            self._sum_s += xs - self._buf_s[self._box_i]  
+            self._buf_m[self._box_i] = xm  
+            self._buf_s[self._box_i] = xs  
             self._sum_s += bb_s[k] - self._buf_s[self._box_i]  
-            self._buf_m[self._box_i] = bb_m[k]  
-            self._buf_s[self._box_i] = bb_s[k]  
             self._box_i = (self._box_i + 1) % self._box_len  
   
             env_m = abs(self._sum_m) / self._box_len  
@@ -215,8 +228,8 @@ class RttyDecoder:
   
             self._levels(env_m, env_s)  
             self._squelch()  
-            if self.squelch_open:  
-                self._bit_machine(out)  
+            # автомат работает всегда (как в референсе) — сквелч глушит только вывод  
+            self._bit_machine(out if self.squelch_open else self._drop)  
   
         # AFC: средняя фаза mark-суммы -> смещение частоты -> подстройка  
         if self._afc_n > 0:  
@@ -230,4 +243,5 @@ class RttyDecoder:
             self._afc_acc = 0.0  
             self._afc_n = 0  
   
+        self._drop.clear()  
         return ''.join(out)  
