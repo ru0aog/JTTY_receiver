@@ -7,7 +7,7 @@ import config
 from diagnostics import logger  
 from decoders.baudot import BAUDOT_LTRS, BAUDOT_FIGS, BAUDOT_RUS  
   
-LTRS, FIGS = 0x1B, 0x1F   # shift-коды ITA-2  
+LTRS, FIGS = 0x1F, 0x1B   # shift-коды ITA-2: LTRS=31, FIGS=27  
   
   
 class RttyDecoder:  
