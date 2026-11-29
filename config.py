@@ -61,7 +61,6 @@ FIXED_JTTY_F0     = 953.125    # нижний тон при FIXED_FREQ=1000
 JTTY_SNR_GATE_DB     = 3.0     # SNR-гейт перед WAVA (было 6.0)    
 JTTY_WAVA_STARTS     = 128     # топ-N стартовых состояний WAVA (было 64)  
 JTTY_ACCUM_MAX_K     = 3       # искать повтор кадра до k циклов назад (0 = выкл)  
-JTTY_ACCUM_TOL       = 8       # допуск по позиции кадра, метрик (~±64 мс)
 JTTY_SMIN_DB = 4.6   # порог SNR по sync-символам (как smin в rjtty)    
 JTTY_SYNC_MIN_HARD = 6      # минимум hard-decoded sync-тонов (nsync > 6)   
   

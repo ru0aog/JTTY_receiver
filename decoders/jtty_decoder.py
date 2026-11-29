@@ -535,18 +535,15 @@ class JttyDecoder:
   
         # накопление: если кадр с такой же позицией (mod период 4*N_SYM)  
         # уже был — усредняем метрики, SNR растёт ~на 3 дБ на кадр  
-        period = 4 * N_SYM    
-        max_k = getattr(config, 'JTTY_ACCUM_MAX_K', 3)    
-        tol = getattr(config, 'JTTY_ACCUM_TOL', 8)    
-        for k in range(1, max_k + 1):    
-            target = self._frame_start - k * period    
-            for h_start, h_z in self._frame_hist:       
-                d = h_start - target    
-                # tol=8 метрик = 2 символа — слишком широко: кадры на    
-                # разных фазах символьной сетки усреднялись бы вразнобой.    
-                # Требуем совпадения по сетке: d кратен 4 метрикам (1 символ)    
-                if abs(d) > tol or d % 4 != 0:    
-                    continue    
+        period = 4 * N_SYM      
+        max_k = getattr(config, 'JTTY_ACCUM_MAX_K', 3)      
+        for k in range(1, max_k + 1):      
+            target = self._frame_start - k * period      
+            for h_start, h_z in self._frame_hist:         
+                # накопление только при точном совпадении позиции:      
+                # любое смещение — усреднение разных символов кадра      
+                if h_start != target:      
+                    continue      
                 match = float(np.mean(    
                     data_e.argmax(axis=1) == np.abs(h_z).argmax(axis=1)))    
                 if match < 0.8:        
