@@ -464,25 +464,32 @@ class JttyDecoder:
                 continue  
             try:  
                 text = ''  
-                if self._decoder == 'list':    
+                if self._decoder == 'list':      
+                    cands_l = self._list_wava(data_e, df)    
                     list_cands = [(m, self._list_bits(k))    
-                                  for m, k in self._list_wava(data_e, df)]    
-                    # отладка: есть ли правильное слово среди кандидатов —  
-                    # гоняем wava на том же кадре и сравниваем биты  
-                    ref = next((b for _, b in self._wava(data_e)  
-                                if self._crc12(b)), None)  
-                    if ref is not None:  
-                        match = any(np.array_equal(b, ref)  
-                                    for _, b in list_cands)  
-                        logger.emit("JTTY_LIST_DEBUG",  
-                                    ncand=len(list_cands), match=match,  
-                                    ref=''.join(map(str, ref.tolist())),  
-                                    cand=''.join(map(str,  
-                                        list_cands[0][1].tolist()))  
-                                        if list_cands else '')  
-                    cands = list_cands  
-                else:  
-                    cands = self._wava(data_e)  
+                                  for m, k in cands_l]    
+                    # отладка: эталон wava + сравнение метрик декодеров    
+                    wava_cands = self._wava(data_e)    
+                    ref = next((b for _, b in wava_cands    
+                                if self._crc12(b)), None)    
+                    det = {'ncand': len(list_cands)}    
+                    if ref is not None:    
+                        det['match'] = any(np.array_equal(b, ref)    
+                                           for _, b in list_cands)    
+                    if cands_l:    
+                        det['m_list'] = round(cands_l[0][0], 1)    
+                        det['gap'] = round(    
+                            cands_l[0][0] - cands_l[1][0], 1) \
+                            if len(cands_l) > 1 else None    
+                    if wava_cands:    
+                        det['m_wava'] = round(wava_cands[0][0], 1)    
+                        det['gap_wava'] = round(    
+                            wava_cands[0][0] - wava_cands[1][0], 1) \
+                            if len(wava_cands) > 1 else None    
+                    logger.emit("JTTY_LIST_DEBUG", **det)    
+                    cands = list_cands    
+                else:    
+                    cands = self._wava(data_e)    
                 for _, bits in cands:  
                     if self._crc12(bits):  
                         text = self._unpack_text5(bits)  
