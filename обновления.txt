@@ -8,6 +8,8 @@ git pull origin main
 Пересборка exe
 .\build_exe.bat
 
+pyinstaller --onefile --noconsole --name JTTY_receiver JTTY_receiver.py --clean --noconfirm  
+
 Залить локальные изменения на GitHub
 git add .
 git commit -m "Update"
