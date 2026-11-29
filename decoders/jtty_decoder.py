@@ -75,7 +75,7 @@ class JttyDecoder:
         self._last_frame_end = -1                      # антидубль кадров  
         self._last_frame_end = -1                      # антидубль кадров  
         self._frame_start = -1                         # старт текущего кадра  
-        
+
         # состояние для отладки  
         self.sync_score = 0  
         self.snr_db = 0.0  
@@ -246,4 +246,4 @@ class JttyDecoder:
         self._last_frame_end = self._frame_start + 4 * N_SYM  
         logger.emit("JTTY_DECODE", text=text, sync=self.sync_score,  
                     snr=self.snr_db)  
-        return text + ' '  
+        return text
