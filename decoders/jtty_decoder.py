@@ -145,6 +145,8 @@ class JttyDecoder:
         self._list_width = getattr(config, 'JTTY_LIST_WIDTH', 4)  
         self._list_hyp = getattr(config, 'JTTY_LIST_HYPOTHESES', 4)  
         self._decoder = getattr(config, 'JTTY_DECODER', 'wava')  
+        # когерентная метрика: дераотация z к общей фазовой опоре (sample 0)  
+        self._coh_metric = getattr(config, 'JTTY_COHERENT_METRIC', False)  
   
         self._stop = threading.Event()  
         self._worker = threading.Thread(target=self._decode_loop,  
@@ -307,15 +309,20 @@ class JttyDecoder:
                     continue    
                 ends = self._plan_end[s]           # (nbr,) конечные состояния    
                 tws = self._plan_tones[s]          # (nbr,) слова тонов    
-                for w in range(nbr):    
-                    # ДЕРАОТАЦИЯ: некогерентная метрика — сумма энергий    
-                    # по тонам ветки (диагностика: если заработает —    
-                    # фаза тонов не непрерывна, когерентная лестница    
-                    # неприменима без оценки фазы)    
-                    tw = int(tws[w])    
-                    bm = 0.0    
-                    for i in range(L):    
-                        bm += abs(z[i, (tw >> (2 * (L - 1 - i))) & 3]) ** 2    
+                for w in range(nbr):  
+                    tw = int(tws[w])  
+                    if self._coh_metric:  
+                        # когерентная: сумма z по тонам ветки -> |sum|^2  
+                        # (требует дераотированных z и CPFSK-сигнала)  
+                        zc = 0j  
+                        for i in range(L):  
+                            zc += z[i, (tw >> (2 * (L - 1 - i))) & 3]  
+                        bm = abs(zc) ** 2  
+                    else:  
+                        # некогерентная: сумма энергий по тонам ветки  
+                        bm = 0.0  
+                        for i in range(L):  
+                            bm += abs(z[i, (tw >> (2 * (L - 1 - i))) & 3]) ** 2  
                     ns = int(ends[w])    
                     for m, key in survivors[s]:    
                         new[ns].append((m + bm, key | (w << (b * L))))     
@@ -345,11 +352,17 @@ class JttyDecoder:
                     continue    
                 ends = self._tail_end[s]    
                 tws = self._tail_tones[s]    
-                for w in range(nbr_t):    
-                    tw = int(tws[w])    
-                    bm = 0.0    
-                    for i in range(tail):    
-                        bm += abs(z[i, (tw >> (2 * (tail - 1 - i))) & 3]) ** 2    
+                for w in range(nbr_t):  
+                    tw = int(tws[w])  
+                    if self._coh_metric:  
+                        zc = 0j  
+                        for i in range(tail):  
+                            zc += z[i, (tw >> (2 * (tail - 1 - i))) & 3]  
+                        bm = abs(zc) ** 2  
+                    else:  
+                        bm = 0.0  
+                        for i in range(tail):  
+                            bm += abs(z[i, (tw >> (2 * (tail - 1 - i))) & 3]) ** 2   
                     ns = int(ends[w])    
                     for m, key in survivors[s]:    
                         new[ns].append((m + bm, key | (w << (nblocks * L))))    
@@ -379,6 +392,16 @@ class JttyDecoder:
             if len(out) == H:    
                 break    
         return out    
+
+    def _derotate(self, data_z, frame_start):  
+        """Привести фазы z к опоре sample 0: z' = z * exp(-j*w*n0).  
+        Метрика m посчитана на окне, начинающемся с сэмпла m*hop;  
+        символ t кадра = метрика frame_start + 4*(N_SYNC + t)."""  
+        idx = frame_start + 4 * (N_SYNC + np.arange(N_DATA))   # (46,)  
+        n0 = idx * self.hop                                     # (46,)  
+        ph = np.exp(-2j * np.pi *  
+                   np.outer(n0, self.freqs) / self.fs)          # (46,4)  
+        return data_z * ph  
 
     def _list_bits(self, key):  
         """Распаковать packed-ключ в 46 бит для _crc12/_unpack_text5.  
@@ -410,6 +433,8 @@ class JttyDecoder:
             try:  
                 text = ''  
                 if self._decoder == 'list':  
+                    if self._coh_metric:  
+                        data_e = self._derotate(data_e, frame_start)  
                     list_cands = [(m, self._list_bits(k))  
                                   for m, k in self._list_wava(data_e)]  
                     # отладка: есть ли правильное слово среди кандидатов —  
