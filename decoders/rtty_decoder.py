@@ -41,14 +41,15 @@ class RttyDecoder:
         self.noise_floor = 0.0   # шумовой фон (медленный минимум)  
         self._v3 = 0.0           # отфильтрованная метрика mark-space  
   
-        # --- бит-автомат на сдвиговом регистре ---  
-        self._bit_buf = 0        # последние 2*bit_len решений (1=mark)  
-        self._bit_cnt = 0        # отсчётов с последнего решения  
-        self._bitpos = 0         # позиция строба внутри бита  
+        # --- бит-автомат FLDigi: окно решений длиной в бит ---  
+        self._blen = int(round(self.bit_len))  
+        self._bbuf = np.zeros(self._blen, dtype=np.int8)  # последние blen решений  
+        self._bbuf_i = 0         # позиция записи в кольцевом буфере  
+        self._bcount = 0         # число mark-отсчётов в окне  
         self._state = 'idle'     # idle -> start -> data -> stop  
         self._nbits = 0  
         self._char = 0  
-        self._strobe_in = 0      # отсчётов до следующего строба  
+        self._strobe_in = 0.0    # отсчётов до следующего строба  
         self._shift = LTRS  
   
         # --- сквелч ---  
@@ -89,19 +90,26 @@ class RttyDecoder:
         return (not b) if self.rev else b  
   
     def _bit_machine(self, out):  
-        """Бит-автомат: старт по фронту mark->space, строб середины бита.  
-        Порт строк 152-209 rtty_rx.cpp."""  
+        """Бит-автомат FLDigi: окно bit_len, старт по mark->space фронту,  
+        correction = счёт mark-отсчётов -> строб середины старт-бита."""  
         bit = 1 if self._is_mark() else 0  
-        self._bit_buf = ((self._bit_buf << 1) | bit) & 0x3FFFFF  
-        self._bit_cnt += 1  
+  
+        # кольцевое окно последних blen решений + бегущий счёт mark  
+        self._bcount += bit - self._bbuf[self._bbuf_i]  
+        self._bbuf[self._bbuf_i] = bit  
+        oldest = self._bbuf[self._bbuf_i]          # вытесненный = самый старый  
+        self._bbuf_i = (self._bbuf_i + 1) % self._blen  
         bl = self.bit_len  
   
         if self._state == 'idle':  
-            # фронт mark->space: ...111000 в регистре (фронт был ~3 отсчёта назад)  
-            if (self._bit_buf & 0x7) == 0 and ((self._bit_buf >> 3) & 0x7) == 0x7:  
-                self._state = 'start'  
-                # строб середины старт-бита: полбита от фронта минус уже прошедшие ~3  
-                self._strobe_in = max(1.0, bl / 2 - 3)  
+            # фронт mark->space: старейший отсчёт окна = mark, новейший = space  
+            if oldest == 1 and bit == 0:  
+                correction = self._bcount          # mark-отсчётов в окне  
+                # валидный фронт: переход ~в середине окна (±6 отсчётов)  
+                if abs(bl / 2 - correction) < 6:  
+                    self._state = 'start'  
+                    # строб через correction отсчётов = середина старт-бита  
+                    self._strobe_in = float(correction)  
             return  
   
         self._strobe_in -= 1  
