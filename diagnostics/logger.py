@@ -15,11 +15,21 @@ def _log_path():
         base = os.path.dirname(sys.executable)  
     return os.path.join(base, config.LOG_FILE)  
   
+class _StrHandler(logging.FileHandler):  
+    """QueueListener передаёт в handle() сырую строку, а не LogRecord —  
+    пишем её напрямую, минуя emit()/filter() (у str нет .name/.levelno)."""  
+    def handle(self, record):  
+        self.acquire()  
+        try:  
+            self.stream.write(record + "\n")  
+            self.flush()  
+        finally:  
+            self.release()  
+  
 def _setup():  
     global _listener, _failed  
     try:  
-        h = logging.FileHandler(_log_path(), encoding='utf-8')  
-        h.setFormatter(logging.Formatter('%(message)s'))  
+        h = _StrHandler(_log_path(), encoding='utf-8')  
         _listener = logging.handlers.QueueListener(_q, h)  
         _listener.start()  
     except OSError:  

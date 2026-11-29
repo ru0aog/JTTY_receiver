@@ -73,7 +73,9 @@ class JttyDecoder:
         self._sym_q = deque(maxlen=4 * N_SYM * 4)     # ~4 кадра метрик  
         self._sym_idx = 0                              # счётчик метрик  
         self._last_frame_end = -1                      # антидубль кадров  
-  
+        self._last_frame_end = -1                      # антидубль кадров  
+        self._frame_start = -1                         # старт текущего кадра  
+        
         # состояние для отладки  
         self.sync_score = 0  
         self.snr_db = 0.0  
@@ -124,6 +126,7 @@ class JttyDecoder:
         # помечаем только старт — при CRC-фейле соседние позиции  
         # останутся доступны для повторной попытки  
         self._last_frame_end = base + i + 1  
+        self._frame_start = base + i          # для антидубля после декода  
         self.sync_score = score  
         # контроль: захваченный кадр — argmax-тоны sync-символов  
         sync_tones = ''.join(str(int(np.argmax(q[i + 4 * j])))  
@@ -229,15 +232,18 @@ class JttyDecoder:
         self.snr_db = float(10 * np.log10(  
             pk.mean() / (np.median(data_e) + 1e-12) + 1e-12))  
         # контроль: argmax-тоны всех 46 data-символов до WAVA  
-        logger.emit("JTTY_FRAME", snr=f"{self.snr_db:.1f}",  
+        logger.emit("JTTY_FRAME", snr=self.snr_db,  
                     tones=''.join(str(int(t)) for t in data_e.argmax(axis=1)))  
   
         bits = self._wava(data_e)  
         if bits is None or not self._crc12(bits):  
             logger.emit("JTTY_CRC_FAIL", sync=self.sync_score,  
-                        snr=f"{self.snr_db:.1f}")  
+                        snr=self.snr_db)  
             return ''  
         text = self._unpack_text5(bits)  
+        # кадр декодирован — помечаем все 59 символов, чтобы не гонять  
+        # WAVA на дублях (sync срабатывает на 3-4 соседних позициях)  
+        self._last_frame_end = self._frame_start + 4 * N_SYM  
         logger.emit("JTTY_DECODE", text=text, sync=self.sync_score,  
-                    snr=f"{self.snr_db:.1f}")  
+                    snr=self.snr_db)  
         return text + ' '  
