@@ -19,16 +19,16 @@ PEAK_GROUP_BINS   = 3          # бины ближе этого — один с�
 PEAK_GAP_HZ       = 40         # провалы уже этого сшиваются внутри области (юбка CW)  
   
 # --- TRACKING --------------------------------------------------------------  
-TRACK_CONFIRM_COUNT = 3        # обнаружений для candidate -> active  
+TRACK_CONFIRM_COUNT  = 3       # обнаружений для candidate -> active  
 TRACK_CONFIRM_WINDOW = 5       # ...из последних N сканирований  
-HOLD_CANDIDATE_SEC  = 0.3      # таймаут candidate без сигнала  
-HOLD_ACTIVE_SEC     = 2.0      # таймаут active (CW переживает паузы между символами)  
-ASSOC_GATE_HZ       = 60       # hard gate по частоте для ассоциации  
-ASSOC_MAX_COST      = 1.0      # максимальная стоимость сопоставления  
-FREQ_SMOOTH         = 0.3      # EMA-сглаживание частоты трека  
-SNR_SMOOTH          = 0.3      # EMA-сглаживание SNR трека  
-BW_SMOOTH           = 0.3      # EMA-сглаживание полосы трека  
-MAX_TRACKS          = 12       # лимит дорожек в UI  
+HOLD_CANDIDATE_SEC   = 0.3     # таймаут candidate без сигнала  
+HOLD_ACTIVE_SEC      = 2.0     # таймаут active (CW переживает паузы между символами)  
+ASSOC_GATE_HZ        = 60      # hard gate по частоте для ассоциации  
+ASSOC_MAX_COST       = 1.0     # максимальная стоимость сопоставления  
+FREQ_SMOOTH          = 0.3     # EMA-сглаживание частоты трека  
+SNR_SMOOTH           = 0.3     # EMA-сглаживание SNR трека  
+BW_SMOOTH            = 0.3     # EMA-сглаживание полосы трека  
+MAX_TRACKS           = 12      # лимит сопровождаемых треков  
   
 # --- CLASSIFY (временная эвристика до этапа 9) ------------------------------  
 CW_MAX_BW         = 60         # bw < этого — CW  
@@ -52,6 +52,7 @@ CW_MAX_DIT_MS     = 200        # макс. длительность dit, мс
 WF_W              = 512        # ширина водопада, px  
 WF_H              = 256        # высота водопада, px  
 UI_TICK_MS        = 50         # период опроса UI-очереди, мс  
+MAX_LANES         = 12         # число текстовых дорожек в UI  
   
 # --- DIAGNOSTICS -----------------------------------------------------------  
 LOG_FILE          = "jtty_rx.log"  
