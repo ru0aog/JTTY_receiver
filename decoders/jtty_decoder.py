@@ -535,35 +535,40 @@ class JttyDecoder:
   
         # накопление: если кадр с такой же позицией (mod период 4*N_SYM)  
         # уже был — усредняем метрики, SNR растёт ~на 3 дБ на кадр  
-        period = 4 * N_SYM  
-        max_k = getattr(config, 'JTTY_ACCUM_MAX_K', 3)  
-        tol = getattr(config, 'JTTY_ACCUM_TOL', 8)  
-        for k in range(1, max_k + 1):  
-            target = self._frame_start - k * period  
-            for h_start, h_z in self._frame_hist:  
-                if abs(h_start - target) <= tol:  
-                    match = float(np.mean(  
-                        data_e.argmax(axis=1) == np.abs(h_z).argmax(axis=1)))  
-                    if match < 0.8:    
-                        continue    
-                    # фазовая коррекция: кадры на расстоянии k*period имеют    
-                    # разную фазовую опору — без выравнивания (z1+z2)/2    
-                    # может вычитать сигнал. Оцениваем поворот по тонам,    
-                    # где argmax совпал: ph = angle(Σ z_cur·conj(z_hist))    
-                    t_cur = data_e.argmax(axis=1)    
-                    t_h = np.abs(h_z).argmax(axis=1)    
-                    m = t_cur == t_h    
-                    if m.sum() >= 8:    
-                        zc = data_z[m, t_cur[m]]    
-                        zh = h_z[m, t_h[m]]    
-                        ph = np.angle((zc * np.conj(zh)).sum())    
-                        h_z = h_z * np.exp(1j * ph)    
-                    # когерентное усреднение комплексных корреляций —    
-                    # фазы сигнала складываются, шум усредняется к нулю    
-                    data_z = (data_z + h_z) / 2.0    
-                    logger.emit("JTTY_ACCUM", k=k, match=f"{match:.2f}",  
-                                delta=self._frame_start - h_start)  
-                    break  
+        period = 4 * N_SYM    
+        max_k = getattr(config, 'JTTY_ACCUM_MAX_K', 3)    
+        tol = getattr(config, 'JTTY_ACCUM_TOL', 8)    
+        for k in range(1, max_k + 1):    
+            target = self._frame_start - k * period    
+            for h_start, h_z in self._frame_hist:       
+                d = h_start - target    
+                # tol=8 метрик = 2 символа — слишком широко: кадры на    
+                # разных фазах символьной сетки усреднялись бы вразнобой.    
+                # Требуем совпадения по сетке: d кратен 4 метрикам (1 символ)    
+                if abs(d) > tol or d % 4 != 0:    
+                    continue    
+                match = float(np.mean(    
+                    data_e.argmax(axis=1) == np.abs(h_z).argmax(axis=1)))    
+                if match < 0.8:        
+                    continue     
+                # фазовая коррекция: кадры на расстоянии k*period имеют      
+                # разную фазовую опору — без выравнивания (z1+z2)/2      
+                # может вычитать сигнал. Оцениваем поворот по тонам,      
+                # где argmax совпал: ph = angle(Σ z_cur·conj(z_hist))      
+                t_cur = data_e.argmax(axis=1)      
+                t_h = np.abs(h_z).argmax(axis=1)      
+                m = t_cur == t_h      
+                if m.sum() >= 8:      
+                    zc = data_z[m, t_cur[m]]      
+                    zh = h_z[m, t_h[m]]      
+                    ph = np.angle((zc * np.conj(zh)).sum())      
+                    h_z = h_z * np.exp(1j * ph)      
+                # когерентное усреднение комплексных корреляций —      
+                # фазы сигнала складываются, шум усредняется к нулю      
+                data_z = (data_z + h_z) / 2.0      
+                logger.emit("JTTY_ACCUM", k=k, match=f"{match:.2f}",    
+                            delta=self._frame_start - h_start)    
+                break    
             else:  
                 continue  
             break  
@@ -578,8 +583,11 @@ class JttyDecoder:
             # (3-4 хита на кадр) поставит дубли в очередь до того, как  
             # worker успеет декодировать и пометить _last_frame_end  
             self._last_frame_end = self._frame_start + 4 * N_SYM  
-        except queue.Full:  
-            logger.emit("JTTY_QUEUE_FULL", sync=self.sync_score)  
+        except queue.Full:    
+            # кадр не передан worker'у — помечаем его целиком, иначе    
+            # _find_sync будет захватывать его снова на каждом проходе    
+            self._last_frame_end = self._frame_start + 4 * N_SYM    
+            logger.emit("JTTY_QUEUE_FULL", sync=self.sync_score)    
         return self._pop_out()  
   
     def _pop_out(self):    
