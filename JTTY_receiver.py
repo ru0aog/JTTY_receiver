@@ -25,7 +25,7 @@ def classify(track, sp):
         return 'CW'  
     if track.bandwidth_hz > config.RTTY_MIN_BW:  
         return 'RTTY'  
-    return None  
+    return 'JTTY'          # полоса между CW и RTTY — 4-FSK ~94 Гц  
   
 def make_decoder(track):  
     if track.mode == 'CW':  
@@ -36,7 +36,8 @@ def make_decoder(track):
                            track.peak_hz - config.RTTY_SHIFT / 2)  
     if track.mode == 'JTTY':  
         # f0 = нижний тон = центр - 1.5*шаг (4 тона, шаг 31.25 Гц)  
-        return JttyDecoder(track.center_hz - 1.5 * config.JTTY_TONE_STEP)  
+        return JttyDecoder(getattr(track, 'center_hz', track.peak_hz)  
+                           - 1.5 * config.JTTY_TONE_STEP)  
     return None  
   
 # ---------------------------------------------------------------------------  

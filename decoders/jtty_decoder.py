@@ -15,7 +15,7 @@ SYM_LEN     = 0.032          # длительность символа, с
 N_SYNC      = 13  
 N_DATA      = 46  
 N_SYM       = N_SYNC + N_DATA   # 59  
-SYNC_MIN    = 8              # минимум совпадений sync для захвата  
+SYNC_MIN    = getattr(config, 'JTTY_SYNC_MIN_WEAK', 8)   # порог sync  
   
 # sync-вектор: индексы тонов 0..3 для 13 sync-символов.  
 SYNC = [0, 2, 2, 3, 0, 0, 3, 2, 1, 3, 1, 2, 0]   # is13 из jtty_fec.f90  
@@ -152,7 +152,7 @@ class JttyDecoder:
   
     # -- WAVA (circular Viterbi, порт tbcc.f90) --------------------------------  
     # -- WAVA (circular Viterbi, порт tbcc.f90) --------------------------------  
-    WAVA_STARTS = 64        # топ-N стартовых состояний (list_wava_optimized)  
+    WAVA_STARTS = getattr(config, 'JTTY_WAVA_STARTS', 128)  # топ-N стартов  
   
     def _viterbi(self, met, metric):  
         """Один векторный прогон Витерби по 92 символам.  
@@ -259,8 +259,7 @@ class JttyDecoder:
                     tones=''.join(str(int(t)) for t in data_e.argmax(axis=1)))  
   
         # SNR-гейт: WAVA ~55 мс, не гонять на заведомом мусоре.  
-        # Реальные декоды в логе: snr 10-12; порог с запасом ниже.  
-        if self.snr_db < 6.0:  
+        if self.snr_db < getattr(config, 'JTTY_SNR_GATE_DB', 3.0):  
             return ''  
   
         text = ''  
