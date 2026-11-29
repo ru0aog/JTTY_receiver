@@ -48,6 +48,7 @@ class RttyDecoder:
         self._state = 'idle'     # idle -> start -> data -> stop  
         self._nbits = 0  
         self._char = 0  
+        self._strobe_in = 0      # отсчётов до следующего строба  
         self._shift = LTRS  
   
         # --- сквелч ---  
@@ -93,17 +94,17 @@ class RttyDecoder:
         bl = self.bit_len  
   
         if self._state == 'idle':  
-            # фронт mark->space: ...111000 в регистре  
+            # фронт mark->space: ...111000 в регистре (фронт был ~3 отсчёта назад)  
             if (self._bit_buf & 0x7) == 0 and ((self._bit_buf >> 3) & 0x7) == 0x7:  
                 self._state = 'start'  
-                self._bitpos = self._bit_cnt - int(1.5 * bl)  # фаза от фронта  
-                self._bit_cnt = 0  
+                # строб середины старт-бита: полбита от фронта минус уже прошедшие ~3  
+                self._strobe_in = max(1, int(bl / 2) - 3)  
             return  
   
-        self._bitpos += 1  
-        if self._bitpos < bl / 2:      # ждём середину бита  
+        self._strobe_in -= 1  
+        if self._strobe_in > 0:        # ждём середины бита  
             return  
-        self._bitpos = 0  
+        self._strobe_in = int(round(bl))   # следующий строб через бит  
   
         if self._state == 'start':  
             if bit == 0:               # подтверждённый старт-бит  
