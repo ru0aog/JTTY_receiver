@@ -100,6 +100,9 @@ class JttyDecoder:
         # блокировать DSP-поток (подвисания водопада)  
         self._frame_q = queue.Queue(maxsize=4)   # захваченные кадры  
         self._out = deque(maxlen=8)              # готовый текст -> process()  
+        # история метрик кадров для накопления (этап 3):  
+        # (frame_start, data_e) — маяк повторяет посылку каждые ~236 метрик  
+        self._frame_hist = deque(maxlen=16)  
         self._stop = threading.Event()  
         self._worker = threading.Thread(target=self._decode_loop,  
                                         daemon=True)  
@@ -312,6 +315,23 @@ class JttyDecoder:
             # позициях будет повторно проходить сюда же (мусор в логе)  
             self._last_frame_end = self._frame_start + 4 * N_SYM  
             return self._pop_out()  
+  
+        # накопление: если кадр с такой же позицией (mod период 4*N_SYM)  
+        # уже был — усредняем метрики, SNR растёт ~на 3 дБ на кадр  
+        period = 4 * N_SYM  
+        max_k = getattr(config, 'JTTY_ACCUM_MAX_K', 3)  
+        tol = getattr(config, 'JTTY_ACCUM_TOL', 8)  
+        for k in range(1, max_k + 1):  
+            target = self._frame_start - k * period  
+            for h_start, h_e in self._frame_hist:  
+                if abs(h_start - target) <= tol:  
+                    data_e = (data_e + h_e) / 2.0  
+                    logger.emit("JTTY_ACCUM", k=k, delta=self._frame_start - h_start)  
+                    break  
+            else:  
+                continue  
+            break  
+        self._frame_hist.append((self._frame_start, data_e))  
   
         # кадр -> worker; при переполнении очереди кадр отбрасывается,  
         # а не копит отставание от реального времени  
