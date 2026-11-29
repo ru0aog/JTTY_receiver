@@ -1,175 +1,289 @@
 #!/usr/bin/env python3  
-# JTTY_receiver.py — захват аудио и приём CW / RTTY / JTTY (скелет)  
+# JTTY_receiver.py — мониторинг 300–3000 Гц: детект, классификация, декод CW/RTTY/JTTY  
 #  
-# Зависимости: pip install sounddevice numpy  
-# Запуск:      python rx_modes.py --mode cw --f0 700  
-#              python rx_modes.py --mode rtty --shift 170 --baud 45.45  
-#              python rx_modes.py --mode jtty  
+# Архитектура:  
+#   AudioSource (sounddevice/wav) -> блоки int16  
+#   Scanner: FFT -> поиск пиков в 300..3000 Гц -> SignalTrack (частота, ширина, SNR)  
+#   Classifier: по спектру трека решает CW (1 тон) / RTTY-JTTY (2 тона, shift)  
+#   DecoderPool: на каждый трек — экземпляр декодера; треки живут/умирают по SNR  
+#   UI (tkinter): водопад (FFT-строки) + дорожки декодированного текста на треки  
+#  
+# Зависимости: numpy, sounddevice (или soundfile для --wav)  
   
-import argparse  
-import queue  
-import sys  
 import numpy as np  
+import queue, threading, time, argparse  
+import tkinter as tk  
   
-try:  
-    import sounddevice as sd  
-except ImportError:  
-    sys.exit("pip install sounddevice")  
-  
-FS = 8000            # частота дискретизации входа, Гц  
-BLOCK = 512          # размер аудиоблока  
-  
-  
-# ---------------------------------------------------------------------------  
-# Фильтрация  
-# ---------------------------------------------------------------------------  
-def bandpass(sig, lo, hi, fs):  
-    """Простой FIR bandpass (окно Хэмминга). Заменить на scipy при желании."""  
-    n = 257  
-    w = np.hamming(n)  
-    k = np.arange(n) - n // 2  
-    h = (np.sinc(2 * hi / fs * k) * 2 * hi / fs  
-         - np.sinc(2 * lo / fs * k) * 2 * lo / fs) * w  
-    return np.convolve(sig, h, mode="same")  
-  
-  
-def goertzel(x, f, fs):  
-    """Амплитуда на частоте f для блока x."""  
-    n = len(x)  
-    k = int(0.5 + n * f / fs)  
-    w = 2 * np.pi * k / n  
-    cw = np.cos(w)  
-    coeff = 2 * cw  
-    s0 = s1 = s2 = 0.0  
-    for v in x:  
-        s0 = v + coeff * s1 - s2  
-        s2 = s1  
-        s1 = s0  
-    return np.sqrt(s1 * s1 + s2 * s2 - coeff * s1 * s2)  
-  
+FS          = 16000          # частота дискретизации входа  
+BLOCK       = 1024           # блок захвата (~64 мс)  
+FFT_N       = 4096           # разрешение сканера ~3.9 Гц/бин  
+BAND_LO     = 300            # мониторируемая полоса, Гц  
+BAND_HI     = 3000  
+DETECT_SNR  = 8.0            # порог детекта пика над шумом, дБ  
+TRACK_HOLD  = 1.5            # сколько секунд держать трек без сигнала  
+MERGE_HZ    = 40             # пики ближе — один трек  
+FSK_MIN_SH  = 100            # минимальный FSK-сдвиг для RTTY/JTTY, Гц  
+FSK_MAX_SH  = 1000  
   
 # ---------------------------------------------------------------------------  
-# Декодеры — каркасы, наполнение портировать из src/modes/*.cpp  
+# Источник аудио  
 # ---------------------------------------------------------------------------  
+  
+class AudioSource:  
+    """Блоки int16 из звуковой карты или wav-файла (--wav для отладки)."""  
+    def __init__(self, wav=None, device=None):  
+        self.wav, self.device = wav, device  
+        self.q = queue.Queue(maxsize=32)  
+  
+    def start(self):  
+        if self.wav:  
+            threading.Thread(target=self._wav_loop, daemon=True).start()  
+        else:  
+            import sounddevice as sd  
+            self.stream = sd.InputStream(samplerate=FS, channels=1,  
+                                         dtype='int16', blocksize=BLOCK,  
+                                         device=self.device,  
+                                         callback=self._cb)  
+            self.stream.start()  
+  
+    def _cb(self, indata, frames, t, status):  
+        try: self.q.put_nowait(indata[:, 0].copy())  
+        except queue.Full: pass  
+  
+    def _wav_loop(self):  
+        import soundfile as sf  
+        data, fs = sf.read(self.wav, dtype='int16')  
+        assert fs == FS, "wav должен быть 16 кГц"  
+        for i in range(0, len(data) - BLOCK, BLOCK):  
+            self.q.put(data[i:i + BLOCK])  
+            time.sleep(BLOCK / FS)          # реальное время  
+  
+    def read(self, timeout=0.2):  
+        try: return self.q.get(timeout=timeout)  
+        except queue.Empty: return None  
+  
+# ---------------------------------------------------------------------------  
+# Сканер: FFT -> треки сигналов  
+# ---------------------------------------------------------------------------  
+  
+class Track:  
+    """Обнаруженный сигнал: частота(ы), SNR, тип, состояние декодера."""  
+    _id = 0  
+    def __init__(self, freqs, snr):  
+        Track._id += 1  
+        self.id       = Track._id  
+        self.freqs    = freqs        # [f0] для CW, [mark, space] для FSK  
+        self.snr      = snr  
+        self.mode     = None         # 'CW' | 'RTTY' | 'JTTY' | None (ещё не решено)  
+        self.decoder  = None  
+        self.last_seen = time.time()  
+        self.text     = ""  
+        self.born     = time.time()  
+  
+    @property  
+    def center(self): return sum(self.freqs) / len(self.freqs)  
+  
+class Scanner:  
+    """FFT по скользящему буферу; выдаёт список пиков (freq, snr)."""  
+    def __init__(self):  
+        self.buf   = np.zeros(FFT_N, dtype=np.float32)  
+        self.win   = np.hanning(FFT_N).astype(np.float32)  
+        self.noise = np.full(FFT_N // 2, -60.0)   # следящий шум, дБ  
+  
+    def feed(self, block):  
+        self.buf = np.roll(self.buf, -len(block))  
+        self.buf[-len(block):] = block.astype(np.float32) / 32768.0  
+  
+    def spectrum(self):  
+        """Мощность в дБ, половина спектра."""  
+        sp = np.abs(np.fft.rfft(self.buf * self.win)) ** 2  
+        return 10.0 * np.log10(sp + 1e-12)  
+  
+    def update_noise(self, sp):  
+        # Медленная EMA шума по всем бинам — опорный уровень для SNR  
+        self.noise = np.maximum(self.noise, 0.98 * self.noise + 0.02 * sp)  
+  
+    def peaks(self, sp):  
+        """Пики в 300..3000 Гц выше шума на DETECT_SNR."""  
+        hz_per_bin = FS / FFT_N  
+        i0, i1 = int(BAND_LO / hz_per_bin), int(BAND_HI / hz_per_bin)  
+        out = []  
+        for i in range(i0 + 1, i1 - 1):  
+            if sp[i] > sp[i-1] and sp[i] >= sp[i+1]:  
+                snr = sp[i] - self.noise[i]  
+                if snr > DETECT_SNR:  
+                    out.append((i * hz_per_bin, snr))  
+        return out  
+  
+# ---------------------------------------------------------------------------  
+# Классификатор: CW vs FSK (RTTY/JTTY)  
+# ---------------------------------------------------------------------------  
+  
+def classify(track, sp):  
+    """  
+    По спектру решает тип сигнала:  
+      - два устойчивых пика со сдвигом FSK_MIN..MAX -> FSK (RTTY/JTTY,  
+        различение по бодовой структуре — позже, в декодере)  
+      - один пик -> CW  
+    Вызывается периодически, пока track.mode is None.  
+    """  
+    # TODO: искать второй пик в окрестности track.center ± FSK_MAX_SH  
+    # TODO: накопить статистику переключений тонов (FSK) vs ключевания (CW)  
+    pass  
+  
+# ---------------------------------------------------------------------------  
+# Декодеры (заглушки — наполнение по src/modes/ прошивки)  
+# ---------------------------------------------------------------------------  
+  
 class CwDecoder:  
-    """CW: огибающая -> порог -> тайминги точек/тире -> азбука Морзе.  
-    Порт: src/modes/cw_dec.cpp (cwdec_*)."""  
-  
-    MORSE = {".-": "A", "-...": "B", "-.-.": "C", "-..": "D", ".": "E",  
-             "..-.": "F", "--.": "G", "....": "H", "..": "I", ".---": "J",  
-             "-.-": "K", ".-..": "L", "--": "M", "-.": "N", "---": "O",  
-             ".--.": "P", "--.-": "Q", ".-.": "R", "...": "S", "-": "T",  
-             "..-": "U", "...-": "V", ".--": "W", "-..-": "X", "-.--": "Y",  
-             "--..": "Z", "-----": "0", ".----": "1", "..---": "2",  
-             "...--": "3", "....-": "4", ".....": "5", "-....": "6",  
-             "--...": "7", "---..": "8", "----.": "9"}  
-  
-    def __init__(self, f0=700, wpm=20):  
+    """Один тон: огибающая -> длительности -> Морзе -> текст."""  
+    def __init__(self, f0):  
         self.f0 = f0  
-        self.dot_ms = 1200.0 / wpm      # длительность точки, мс  
-        self.env = 0.0                  # огибающая  
-        self.thresh = 0.0               # адаптивный порог  
-        self.key_down = False  
-        self.t_change = 0               # момент последнего фронта, мс  
-        self.pattern = ""               # накопленные точки/тире  
-        self.t_ms = 0  
+        self.wpm = 20  
+        # TODO: Goertzel на f0, следящий порог, таймеры тон/пауза,  
+        #       дерево Морзе, адаптация wpm (порт cw_dec.cpp)  
   
-    def process(self, block, fs):  
-        # TODO: огибающая через Goertzel на f0 или abs+LPF  
-        # TODO: адаптивный порог (следящий за пиками/шумом)  
-        # TODO: измерить длительности key-down/key-up, классифицировать  
-        #       dot/dash и межсимвольные/межсловные паузы по self.dot_ms  
-        # TODO: self.pattern -> MORSE -> emit(text)  
-        pass  
-  
+    def process(self, block):  
+        return ""   # новые символы  
   
 class RttyDecoder:  
-    """RTTY: два Goertzel (mark/space) -> битовый поток -> Baudot -> текст.  
-    Порт: src/modes/rtty_rx.cpp."""  
+    """Два тона: mark/space -> биты -> старт/стоп -> Бодо -> текст."""  
+    def __init__(self, mark, space):  
+        self.mark, self.space = mark, space  
+        self.baud = 45.45  
+        # TODO: два Goertzel, сэмплер битов с ресинхроном по старт-биту,  
+        #       таблица Бодо LTRS/FIGS (порт rtty_rx.cpp)  
   
-    BAUDOT_LTRS = {0b00011: "A", 0b11001: "B", 0b01110: "C", 0b01001: "D",  
-                   0b00001: "E", 0b01101: "F", 0b11010: "G", 0b10100: "H",  
-                   0b00110: "I", 0b01011: "J", 0b01111: "K", 0b10010: "L",  
-                   0b11100: "M", 0b01100: "N", 0b11000: "O", 0b10110: "P",  
-                   0b10111: "Q", 0b01010: "R", 0b00101: "S", 0b10000: "T",  
-                   0b00111: "U", 0b11110: "V", 0b10011: "W", 0b11101: "X",  
-                   0b10101: "Y", 0b10001: "Z", 0b11111: "LTRS", 0b11011: "FIGS",  
-                   0b00010: "\r", 0b01000: "\n", 0b00100: " "}  
-    BAUDOT_FIGS = {}  # TODO: таблица цифр/знаков  
+    def process(self, block):  
+        return ""  
   
-    def __init__(self, mark=2125, shift=170, baud=45.45, reverse=False):  
-        self.mark = mark  
-        self.space = mark - shift if not reverse else mark + shift  
-        self.baud = baud  
-        self.figs = False  
-        # TODO: состояние ФАПЧ/битового сэмплера, старт/стоп-биты  
+class JttyDecoder(RttyDecoder):  
+    """Тот же FSK, другая таблица кодов (порт jtty_rx.cpp)."""  
+    pass  
   
-    def process(self, block, fs):  
-        # TODO: goertzel(mark) vs goertzel(space) -> бит  
-        # TODO: сэмплирование в середине бита (1/baud), поиск старт-бита  
-        # TODO: сборка 5 бит -> Baudot (LTRS/FIGS переключение) -> emit(text)  
-        pass  
-  
-  
-class JttyDecoder:  
-    """JTTY: RTTY с Джибути-кодом (varicode) вместо Baudot.  
-    Порт: src/modes/jtty_rx.cpp — та же FSK-демодуляция, другая таблица."""  
-  
-    def __init__(self, mark=2125, shift=170, baud=45.45):  
-        self.rtty = RttyDecoder(mark, shift, baud)  
-        # TODO: таблица Джибути (переменная длина кода), состояние разбора  
-  
-    def process(self, block, fs):  
-        # TODO: переиспользовать FSK-демодулятор RttyDecoder,  
-        #       битовый поток -> varicode -> emit(text)  
-        pass  
-  
+def make_decoder(track):  
+    if track.mode == 'CW':  
+        return CwDecoder(track.freqs[0])  
+    if track.mode in ('RTTY', 'JTTY'):  
+        f = sorted(track.freqs)  
+        cls = JttyDecoder if track.mode == 'JTTY' else RttyDecoder  
+        return cls(f[1], f[0])          # mark = верхний тон  
+    return None  
   
 # ---------------------------------------------------------------------------  
-# Захват и главный цикл  
+# Пул треков: рождение/слияние/смерть  
 # ---------------------------------------------------------------------------  
+  
+class Tracker:  
+    def __init__(self):  
+        self.tracks = []  
+  
+    def update(self, peaks, sp):  
+        now = time.time()  
+        for f, snr in peaks:  
+            t = self._find(f)  
+            if t:  
+                t.last_seen, t.snr = now, snr  
+                if f not in t.freqs: t.freqs.append(f)  
+            else:  
+                self.tracks.append(Track([f], snr))  
+        # смерть по таймауту  
+        self.tracks = [t for t in self.tracks  
+                       if now - t.last_seen < TRACK_HOLD]  
+        # классификация и запуск декодеров  
+        for t in self.tracks:  
+            if t.mode is None:  
+                classify(t, sp)  
+                if t.mode: t.decoder = make_decoder(t)  
+        return self.tracks  
+  
+    def _find(self, f):  
+        for t in self.tracks:  
+            if any(abs(f - tf) < MERGE_HZ for tf in t.freqs):  
+                return t  
+        return None  
+  
+# ---------------------------------------------------------------------------  
+# UI: водопад + текстовые дорожки  
+# ---------------------------------------------------------------------------  
+  
+class WaterfallUI:  
+    """  
+    tkinter: верх — водопад (спектр во времени), низ — дорожки.  
+    Каждый трек = строка: [id] [mode] [freq] [декодированный текст].  
+    """  
+    WF_W, WF_H = 900, 300  
+    LANE_H     = 22  
+    MAX_LANES  = 12  
+  
+    def __init__(self):  
+        self.root = tk.Tk()  
+        self.root.title("RX monitor 300–3000 Hz")  
+        self.wf = tk.Canvas(self.root, width=self.WF_W, height=self.WF_H,  
+                            bg='black')  
+        self.wf.pack()  
+        self.lanes = tk.Text(self.root, width=110,  
+                             height=self.MAX_LANES * 1,  
+                             bg='black', fg='lightgreen',  
+                             font=('Consolas', 10))  
+        self.lanes.pack()  
+        self.wf_img = tk.PhotoImage(width=self.WF_W, height=self.WF_H)  
+        self.wf.create_image(0, 0, image=self.wf_img, anchor='nw')  
+        self.wf_data = np.zeros((self.WF_H, self.WF_W), dtype=np.uint8)  
+  
+    def push_spectrum(self, sp, tracks):  
+        """Новая строка водопада: полоса 300..3000 -> WF_W пикселей."""  
+        hz_per_bin = FS / FFT_N  
+        i0, i1 = int(BAND_LO / hz_per_bin), int(BAND_HI / hz_per_bin)  
+        row = sp[i0:i1]  
+        row = np.clip((row + 90) * 2.5, 0, 255).astype(np.uint8)  
+        row = np.interp(np.linspace(0, len(row) - 1, self.WF_W),  
+                        np.arange(len(row)), row).astype(np.uint8)  
+        self.wf_data = np.roll(self.wf_data, 1, axis=0)  
+        self.wf_data[0] = row  
+        # перерисовка (простая; для скорости — PIL.ImageTk)  
+        # TODO: маркеры треков поверх водопада (вертикальные метки)  
+  
+    def update_lanes(self, tracks):  
+        self.lanes.delete('1.0', 'end')  
+        for t in tracks[:self.MAX_LANES]:  
+            mode = t.mode or '...'  
+            f = '/'.join(f'{x:.0f}' for x in sorted(t.freqs))  
+            self.lanes.insert('end',  
+                f"#{t.id:<3} {mode:<4} {f:>10} Hz  {t.text}\n")  
+  
+# ---------------------------------------------------------------------------  
+# Главный цикл  
+# ---------------------------------------------------------------------------  
+  
 def main():  
-    ap = argparse.ArgumentParser(description="CW/RTTY/JTTY receiver")  
-    ap.add_argument("--mode", choices=["cw", "rtty", "jtty"], default="cw")  
-    ap.add_argument("--f0", type=int, default=700, help="тон CW, Гц")  
-    ap.add_argument("--mark", type=int, default=2125, help="mark RTTY, Гц")  
-    ap.add_argument("--shift", type=int, default=170, help="сдвиг FSK, Гц")  
-    ap.add_argument("--baud", type=float, default=45.45, help="скорость, бод")  
-    ap.add_argument("--rev", action="store_true", help="инверсия mark/space")  
-    ap.add_argument("--dev", type=int, default=None, help="индекс аудиоустройства")  
-    ap.add_argument("--list", action="store_true", help="список устройств")  
+    ap = argparse.ArgumentParser()  
+    ap.add_argument('--wav', help='wav 16 кГц mono вместо звуковой карты')  
+    ap.add_argument('--device', type=int, default=None)  
     args = ap.parse_args()  
   
-    if args.list:  
-        print(sd.query_devices())  
-        return  
+    src     = AudioSource(wav=args.wav, device=args.device)  
+    scanner = Scanner()  
+    tracker = Tracker()  
+    ui      = WaterfallUI()  
+    src.start()  
   
-    if args.mode == "cw":  
-        dec = CwDecoder(f0=args.f0)  
-        lo, hi = args.f0 - 75, args.f0 + 75  
-    elif args.mode == "rtty":  
-        dec = RttyDecoder(args.mark, args.shift, args.baud, args.rev)  
-        lo, hi = args.mark - args.shift - 100, args.mark + 100  
-    else:  
-        dec = JttyDecoder(args.mark, args.shift, args.baud)  
-        lo, hi = args.mark - args.shift - 100, args.mark + 100  
+    def tick():  
+        blk = src.read(timeout=0.05)  
+        if blk is not None:  
+            scanner.feed(blk)  
+            sp = scanner.spectrum()  
+            scanner.update_noise(sp)  
+            tracks = tracker.update(scanner.peaks(sp), sp)  
+            for t in tracks:  
+                if t.decoder:  
+                    t.text += t.decoder.process(blk)  
+            ui.push_spectrum(sp, tracks)  
+            ui.update_lanes(tracks)  
+        ui.root.after(20, tick)  
   
-    q = queue.Queue()  
-  
-    def cb(indata, frames, time_info, status):  
-        q.put(indata[:, 0].copy())  
-  
-    print(f"# mode={args.mode} fs={FS} band={lo}-{hi} Hz — Ctrl+C для выхода")  
-    with sd.InputStream(device=args.dev, samplerate=FS, channels=1,  
-                        blocksize=BLOCK, callback=cb):  
-        try:  
-            while True:  
-                block = q.get()  
-                sig = bandpass(block, lo, hi, FS)  
-                dec.process(sig, FS)  
-        except KeyboardInterrupt:  
-            pass  
-  
+    ui.root.after(20, tick)  
+    ui.root.mainloop()  
   
 if __name__ == "__main__":  
     main()  
