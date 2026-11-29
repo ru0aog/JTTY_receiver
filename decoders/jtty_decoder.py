@@ -273,136 +273,125 @@ class JttyDecoder:
         return candidates    
   
     # -- list-декодер (порт jtty_tbcc_list_decoder.f90) ------------------------    
-    def _list_wava(self, sym_z, df=0.0):    
-        """List-WAVA по суперпереходам: P путей на состояние, когерентные    
-        метрики блоков по L символов, дедупликация по ключу (биты+origin).    
-        sym_z: (46,4) комплексные корреляции тонов.    
-        df — смещение частоты сигнала (fpk), нужно когерентной метрике.    
-        Возвращает список (metric, key) замкнутых кандидатов по убыванию.    
-        key: биты 0..45 — входное слово (по L бит на блок, MSB-first),    
-        биты 46..55 — origin (стартовое состояние)."""    
-        L = self._list_coh    
-        P = self._list_width    
-        H = self._list_hyp    
-        nbr = 1 << L    
-        nblocks = N_DATA // L                      # 11 при L=4    
-        tail = N_DATA - nblocks * L                # 2 при L=4    
-        # фаза, набегающая за символ на каждом тоне (CPFSK-память):    
-        # после символа тона k фаза сигнала сдвигается на w_step[k]    
-        w_step = 2 * np.pi * (np.array(self.freqs) + df) * self.nsps / self.fs     
-    
-        # метрики блоков храним как комплексные корреляции —    
-        # когерентная метрика ветки считается по её тонам    
-        blk = []    
-        for b in range(nblocks):    
-            blk.append(sym_z[b * L:(b + 1) * L])           # (L,4) complex    
-        if tail:    
-            blk.append(sym_z[nblocks * L:])                # (tail,4)     
-    
-        # survivors[s] = список (metric, key) — до P путей на состояние    
-        survivors = [[] for _ in range(NSTATES)]    
-        for s in range(NSTATES):    
-            survivors[s].append((0.0, s << N_DATA))  # key: origin в старших битах    
-    
-        # прогон по суперблокам    
-        for b in range(nblocks):    
-            z = blk[b]                             # (L,4) комплексные    
-            new = [[] for _ in range(NSTATES)]    
-            for s in range(NSTATES):    
-                if not survivors[s]:    
-                    continue    
-                ends = self._plan_end[s]           # (nbr,) конечные состояния    
-                tws = self._plan_tones[s]          # (nbr,) слова тонов    
-                for w in range(nbr):    
-                    tw = int(tws[w])    
-                    if self._coh_metric:    
-                        # когерентная метрика с фазовой памятью CPFSK:    
-                        # ожидаемая фаза ветки накапливается по её тонам,    
-                        # z каждого символа дераотируется своей фазой    
-                        zc = 0j    
-                        phi = 0.0    
-                        for i in range(L):    
-                            t_i = (tw >> (2 * (L - 1 - i))) & 3    
-                            zc += z[i, t_i] * np.exp(-1j * phi)    
-                            phi += w_step[t_i]    
-                        bm = abs(zc) ** 2    
-                    else:    
-                        # некогерентная: сумма энергий по тонам ветки    
-                        bm = 0.0    
-                        for i in range(L):    
-                            bm += abs(z[i, (tw >> (2 * (L - 1 - i))) & 3]) ** 2    
-                    ns = int(ends[w])    
-                    for m, key in survivors[s]:    
-                        new[ns].append((m + bm, key | (w << (b * L))))     
-            # отбор топ-P на состояние с дедупликацией по ключу    
-            for s in range(NSTATES):    
-                if len(new[s]) > P:    
-                    new[s].sort(key=lambda c: -c[0])    
-                    seen = set()    
-                    keep = []    
-                    for m, key in new[s]:    
-                        if key in seen:    
-                            continue    
-                        seen.add(key)    
-                        keep.append((m, key))    
-                        if len(keep) == P:    
-                            break    
-                    new[s] = keep    
-            survivors = new    
-    
-        # хвостовой блок (tail < L) — план _tail_*    
-        if tail:    
-            z = blk[nblocks]                       # (tail,4) комплексные    
-            nbr_t = 1 << tail    
-            new = [[] for _ in range(NSTATES)]    
-            for s in range(NSTATES):    
-                if not survivors[s]:    
-                    continue    
-                ends = self._tail_end[s]    
-                tws = self._tail_tones[s]    
-                for w in range(nbr_t):    
-                    tw = int(tws[w])    
-                    if self._coh_metric:    
-                        zc = 0j    
-                        phi = 0.0    
-                        for i in range(tail):    
-                            t_i = (tw >> (2 * (tail - 1 - i))) & 3    
-                            zc += z[i, t_i] * np.exp(-1j * phi)    
-                            phi += w_step[t_i]    
-                        bm = abs(zc) ** 2    
-                    else:    
-                        bm = 0.0    
-                        for i in range(tail):    
-                            bm += abs(z[i, (tw >> (2 * (tail - 1 - i))) & 3]) ** 2    
-                    ns = int(ends[w])    
-                    for m, key in survivors[s]:    
-                        new[ns].append((m + bm, key | (w << (nblocks * L))))    
-            for s in range(NSTATES):    
-                if len(new[s]) > P:    
-                    new[s].sort(key=lambda c: -c[0])    
-                    new[s] = new[s][:P]    
-            survivors = new    
-    
-        # замыкание: кандидат валиден, если origin == конечное состояние    
-        closed = []    
-        for s in range(NSTATES):    
-            for m, key in survivors[s]:    
-                if (key >> N_DATA) == s:    
-                    closed.append((m, key))    
-        closed.sort(key=lambda c: -c[0])    
-    
-        # дедупликация по входным битам, топ-H уникальных кодовых слов    
-        seen = set()    
-        out = []    
-        for m, key in closed:    
-            word = key & ((1 << N_DATA) - 1)    
-            if word in seen:    
-                continue    
-            seen.add(word)    
-            out.append((m, key))    
-            if len(out) == H:    
-                break    
-        return out    
+    def _list_wava(self, sym_z, df=0.0):  
+        """List-WAVA по суперпереходам (векторизованная версия).  
+        P путей на состояние, когерентные метрики блоков по L символов,  
+        дедупликация по ключу (биты+origin).  
+        sym_z: (46,4) комплексные корреляции тонов.  
+        df — смещение частоты сигнала (fpk), нужно когерентной метрике.  
+        Возвращает список (metric, key) замкнутых кандидатов по убыванию.  
+        key: биты 0..45 — входное слово (по L бит на блок, MSB-first),  
+        биты 46..55 — origin (стартовое состояние)."""  
+        L = self._list_coh  
+        P = self._list_width  
+        H = self._list_hyp  
+        nbr = 1 << L  
+        nblocks = N_DATA // L                      # 11 при L=4  
+        tail = N_DATA - nblocks * L                # 2 при L=4  
+        # фаза, набегающая за символ на каждом тоне (CPFSK-память)  
+        w_step = 2 * np.pi * (np.array(self.freqs) + df) * self.nsps / self.fs  
+  
+        # survivors как массивы: metric (512,P), key (512,P) int64.  
+        # Пустые слоты: metric=-inf, key=-1 (проигрывают отбор и дедуп).  
+        metric = np.full((NSTATES, P), -np.inf)  
+        key = np.full((NSTATES, P), -1, dtype=np.int64)  
+        metric[:, 0] = 0.0  
+        key[:, 0] = np.arange(NSTATES, dtype=np.int64) << N_DATA  
+  
+        def block_metrics(z, tones, Ll):  
+            """Метрики всех ветвей блока: (512, 2^Ll).  
+            z: (Ll,4) комплексные корреляции; tones: (512,2^Ll) packed-слова."""  
+            nb = 1 << Ll  
+            # тон ветки в момент i: T_i[s,w] = (tw >> 2*(Ll-1-i)) & 3  
+            T = [(tones >> (2 * (Ll - 1 - i))) & 3 for i in range(Ll)]  
+            if self._coh_metric:  
+                # когерентная метрика с фазовой памятью CPFSK:  
+                # phi_i = сумма w_step по тонам ветки до момента i  
+                zc = np.zeros((NSTATES, nb), dtype=np.complex128)  
+                phi = np.zeros((NSTATES, nb))  
+                for i in range(Ll):  
+                    zc += z[i][T[i]] * np.exp(-1j * phi)  
+                    phi += w_step[T[i]]  
+                return np.abs(zc) ** 2  
+            # некогерентная: сумма энергий по тонам ветки  
+            bm = np.zeros((NSTATES, nb))  
+            for i in range(Ll):  
+                bm += np.abs(z[i][T[i]]) ** 2  
+            return bm  
+  
+        def run_block(z, end, tones, Ll, b, metric, key):  
+            """Один суперблок: расширение путей -> отбор топ-P с дедупом.  
+            b — номер блока (ветка w пишется в биты b*L ключа)."""  
+            nb = 1 << Ll  
+            bm = block_metrics(z, tones, Ll)              # (512,nb)  
+            # кандидаты: (s,w,p) -> ns=end[s,w], m=metric[s,p]+bm[s,w],  
+            # key=key[s,p] | (w << b*L)  
+            m_new = metric[:, None, :] + bm[:, :, None]   # (512,nb,P)  
+            ns = np.broadcast_to(end[:, :, None],  
+                                 (NSTATES, nb, P)).ravel()  
+            mf = m_new.ravel()  
+            kf = (np.broadcast_to(key[:, None, :], (NSTATES, nb, P))  
+                  | (np.arange(nb, dtype=np.int64)[None, :, None]  
+                     << (b * Ll))).ravel()  
+            # сортировка по (ns, key, -m): группы по целевому состоянию,    
+            # внутри группы одинаковые ключи идут подряд, первым —    
+            # кандидат с максимальной метрикой (дедуп оставляет лучший)    
+            order = np.lexsort((-mf, kf, ns))    
+            ns_s, mf_s, kf_s = ns[order], mf[order], kf[order]    
+            # первый элемент каждой группы (ns, key) — лучший по метрике    
+            keep = np.r_[True,    
+                         (ns_s[1:] != ns_s[:-1]) | (kf_s[1:] != kf_s[:-1])]    
+            ns_u, mf_u, kf_u = ns_s[keep], mf_s[keep], kf_s[keep]    
+            # топ-P на состояние: кандидаты уже отсортированы по (ns, -m    
+            # внутри ключа) — но между разными ключами порядок по m не    
+            # гарантирован, поэтому берём первые P вхождений каждого ns    
+            # после сортировки по -m внутри группы ns    
+            order2 = np.lexsort((-mf_u, ns_u))    
+            ns2, mf2, kf2 = ns_u[order2], mf_u[order2], kf_u[order2]    
+            # порядковый номер внутри группы ns    
+            first = np.r_[True, ns2[1:] != ns2[:-1]]    
+            rank = np.arange(len(ns2)) - np.maximum.accumulate(    
+                np.where(first, np.arange(len(ns2)), 0))    
+            take = rank < P    
+            new_m = np.full((NSTATES, P), -np.inf)    
+            new_k = np.full((NSTATES, P), -1, dtype=np.int64)    
+            new_m[ns2[take], rank[take]] = mf2[take]    
+            new_k[ns2[take], rank[take]] = kf2[take]    
+            return new_m, new_k    
+  
+        # прогон по суперблокам  
+        for b in range(nblocks):  
+            metric, key = run_block(  
+                sym_z[b * L:(b + 1) * L],  
+                self._plan_end, self._plan_tones, L, b, metric, key)  
+  
+        # хвостовой блок (tail < L) — план _tail_*  
+        if tail:  
+            metric, key = run_block(  
+                sym_z[nblocks * L:],  
+                self._tail_end, self._tail_tones, tail, nblocks, metric, key)  
+  
+        # замыкание: кандидат валиден, если origin == конечное состояние  
+        closed = []  
+        for s in range(NSTATES):  
+            for p in range(P):  
+                if np.isfinite(metric[s, p]) and \
+                        (key[s, p] >> N_DATA) == s:  
+                    closed.append((float(metric[s, p]), int(key[s, p])))  
+        closed.sort(key=lambda c: -c[0])  
+  
+        # дедупликация по входным битам, топ-H уникальных кодовых слов  
+        seen = set()  
+        out = []  
+        for m, k in closed:  
+            word = k & ((1 << N_DATA) - 1)  
+            if word in seen:  
+                continue  
+            seen.add(word)  
+            out.append((m, k))  
+            if len(out) == H:  
+                break  
+        return out  
 
     def _est_df(self, sync_z, frame_start):  
         """Смещение частоты по фазам sync-символов (аналог fpk из  
