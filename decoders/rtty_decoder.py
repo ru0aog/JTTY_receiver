@@ -190,8 +190,13 @@ class RttyDecoder:
         lvl = 0.15  
         peak = max(self.mark_env, self.space_env)  
         snr = peak / max(self.noise_floor, 1e-9)  
-        if not self.squelch_open and snr > 1.0 + 9.0 * lvl:  
-            self.squelch_open = True  
+        if not self.squelch_open and snr > 1.0 + 9.0 * lvl:    
+            self.squelch_open = True    
+            # автомат крутился на шуме при закрытом сквелче и мог    
+            # оказаться в середине ложного символа — без сброса первый    
+            # выведенный символ будет обрезанным мусором    
+            self._state = 'idle'    
+            self._strobe_in = 0.0    
         elif self.squelch_open and snr < 1.0 + 4.0 * lvl:  
             self.squelch_open = False  
             # полный сброс: следующая посылка стартует с чистого автомата  
