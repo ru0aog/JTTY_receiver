@@ -59,6 +59,8 @@ class DspWorker(threading.Thread):
         self._stop_event = threading.Event()  
         self._classified = set()  
         self.fixed_dec = None  
+        self.fixed_text = ''  
+        self._pending_src = None  
         if getattr(config, 'FIXED_MODE', False):  
             if getattr(config, 'FIXED_DECODE', 'CW') == 'RTTY':  
                 self.fixed_dec = RttyDecoder(  
@@ -68,13 +70,25 @@ class DspWorker(threading.Thread):
                 self.fixed_dec = CwDecoder(config.FIXED_FREQ)  
   
     def set_source(self, src):  
-        """Атомарно подменить источник (вызывается из UI-потока)."""  
+        """Подменить источник (вызывается из UI-потока).  
+        Открытие — ленивое, в run(): UI не блокируется на драйвере."""  
+        self._pending_src = src  
+  
+    def _apply_pending_src(self):  
+        src = getattr(self, '_pending_src', None)  
+        if src is None:  
+            return  
+        self._pending_src = None  
         old, self.src = self.src, src  
         try:  
             old.stop()  
         except Exception:  
             pass  
-        src.start()   # исключение уйдёт в on_device -> AUDIO_ERROR  
+        try:  
+            src.start()  
+            logger.emit("AUDIO_OPENED")  
+        except Exception as e:  
+            logger.emit("AUDIO_ERROR", level="ERROR", error=str(e))  
         self.scanner = Scanner()  
         self.manager = SignalManager()  
         self._classified.clear()  
@@ -82,18 +96,25 @@ class DspWorker(threading.Thread):
   
     def run(self):  
         import traceback  
+        try:  
+            self.src.start()                    # открытие входа — в DSP-потоке  
+            logger.emit("AUDIO_OPENED")  
+        except Exception as e:  
+            logger.emit("AUDIO_ERROR", level="ERROR", error=str(e))  
         while not self._stop_event.is_set():  
             try:  
+                self._apply_pending_src()       # подмена источника из UI  
                 blk = self.src.read()  
                 if blk is None:  
                     continue  
-                cands = self.scanner.feed(blk)   # спектр для водопада  
+                samples = blk.samples            # AudioBlock -> float32[BLOCK]  
+                cands = self.scanner.feed(samples)  
                 sp = self.scanner.get_spectrum()  
   
                 if self.fixed_dec is not None:  
                     # FIXED_MODE: один канал, без трекера и классификации  
                     self.fixed_text = (getattr(self, 'fixed_text', '') +  
-                                       self.fixed_dec.process(blk))[-4096:]  
+                                       self.fixed_dec.process(samples))[-4096:]  
                     self._emit("frame", spectrum=sp, tracks=[(  
                         0, float(config.FIXED_FREQ), 0.0, 0.0,  
                         getattr(config, 'FIXED_DECODE', 'CW'), 'active',  
@@ -113,7 +134,7 @@ class DspWorker(threading.Thread):
                                         mode=t.mode)  
                             self._classified.add(t.id)  
                     if t.decoder is not None:  
-                        t.text = (t.text + t.decoder.process(blk))[-4096:]  
+                        t.text = (t.text + t.decoder.process(samples))[-4096:]  
                 self._emit("frame", spectrum=sp, tracks=[  
                     (t.id, t.peak_hz, t.bandwidth_hz, t.snr_db,  
                      t.mode or '?', t.state, t.text[-60:])  
@@ -148,6 +169,8 @@ class WaterfallUI:
         self.dev_box = ttk.Combobox(top, textvariable=self.dev_var,  
                                     values=names, state='readonly', width=50)  
         self.dev_box.pack(side='left', fill='x', expand=True)  
+        if names:  
+            self.dev_box.current(0)  
         self.dev_box.bind('<<ComboboxSelected>>', self.on_device)  
   
         # --- спектроскоп (линия текущего спектра) ---  
@@ -187,7 +210,7 @@ class WaterfallUI:
         self.wf_data[self.wf_row] = row  
         self.wf_row = (self.wf_row + 1) % config.WF_H  
         # рендер не чаще раза в 4 кадра — put() дорогой  
-        self._wf_skip = (getattr(self, '_wf_skip', 0) + 1) % 4  
+        self._wf_skip = (getattr(self, '_wf_skip', 0) + 1) % 2  
         if self._wf_skip:  
             return  
         img = np.concatenate((self.wf_data[self.wf_row:],  
@@ -268,20 +291,12 @@ def main():
   
     worker.start()  
     ui.root.after(config.UI_TICK_MS, ui.poll)  
-    ui.root.after(100, lambda: _start_audio(src))   # открыть вход после mainloop  
     try:  
         ui.root.mainloop()  
     finally:  
         worker._stop_event.set()  
         src.stop()  
         logger.stop()  
-  
-def _start_audio(src):  
-    try:  
-        src.start()  
-        logger.emit("AUDIO_OPENED")  
-    except Exception as e:  
-        logger.emit("AUDIO_ERROR", level="ERROR", error=str(e))  
   
 if __name__ == "__main__":  
     main()  
