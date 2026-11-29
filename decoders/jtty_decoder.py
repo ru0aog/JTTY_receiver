@@ -410,8 +410,22 @@ class JttyDecoder:
             try:  
                 text = ''  
                 if self._decoder == 'list':  
-                    cands = ((m, self._list_bits(k))  
-                             for m, k in self._list_wava(data_e))  
+                    list_cands = [(m, self._list_bits(k))  
+                                  for m, k in self._list_wava(data_e)]  
+                    # отладка: есть ли правильное слово среди кандидатов —  
+                    # гоняем wava на том же кадре и сравниваем биты  
+                    ref = next((b for _, b in self._wava(data_e)  
+                                if self._crc12(b)), None)  
+                    if ref is not None:  
+                        match = any(np.array_equal(b, ref)  
+                                    for _, b in list_cands)  
+                        logger.emit("JTTY_LIST_DEBUG",  
+                                    ncand=len(list_cands), match=match,  
+                                    ref=''.join(map(str, ref.tolist())),  
+                                    cand=''.join(map(str,  
+                                        list_cands[0][1].tolist()))  
+                                        if list_cands else '')  
+                    cands = list_cands  
                 else:  
                     cands = self._wava(data_e)  
                 for _, bits in cands:  
