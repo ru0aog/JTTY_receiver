@@ -158,7 +158,7 @@ class WaterfallUI:
         img = np.concatenate((self.wf_data[self.wf_row:],  
                               self.wf_data[:self.wf_row]))  
         hex_rows = ['{' + ' '.join(f'#{p:02x}{p:02x}00' for p in r) + '}'  
-                    for r in img[::4]]  
+                    for r in img]  
         self.wf_img.put(' '.join(hex_rows), to=(0, 0))  
 
     def draw_scope(self, sp):  
