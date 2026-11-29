@@ -118,8 +118,12 @@ class RttyDecoder:
         self._strobe_in += bl          # следующий строб через бит,  
                                        # дробный остаток сохраняется  
   
+        # FLDigi: на стробе читается СЕРЕДИНА окна (решение bl/2 назад),  
+        # а не новейший бит — иначе строб попадает на границу бита  
+        sbit = int(self._bbuf[(self._bbuf_i + self._blen // 2) % self._blen])  
+  
         if self._state == 'start':  
-            if bit == 0:               # подтверждённый старт-бит  
+            if sbit == 0:              # подтверждённый старт-бит  
                 self._state = 'data'  
                 self._nbits = 0  
                 self._char = 0  
@@ -128,14 +132,14 @@ class RttyDecoder:
             return  
   
         if self._state == 'data':  
-            self._char |= bit << self._nbits   # LSB-first  
+            self._char |= sbit << self._nbits  # LSB-first, середина окна  
             self._nbits += 1  
             if self._nbits >= 5:  
                 self._state = 'stop'  
             return  
   
         if self._state == 'stop':  
-            if bit == 1:               # валидный стоп — символ принят  
+            if sbit == 1:              # валидный стоп — символ принят  
                 out.append(self._decode_char(self._char))  
                 # AFC: приращение фазы mark-суммы за символ -> смещение  
                 ang = np.angle(self._sum_m)  
