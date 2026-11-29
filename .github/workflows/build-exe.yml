@@ -14,7 +14,7 @@ jobs:
       - uses: actions/setup-python@v5  
         with:  
           python-version: '3.12'  
-          cache: 'pip'                          # кэш pip по requirements.txt  
+          cache: 'pip'  
           cache-dependency-path: 'requirements.txt'  
   
       - name: Install dependencies  
@@ -23,6 +23,7 @@ jobs:
           pip install -r requirements.txt  
   
       - name: Build exe  
+        shell: cmd  
         run: |  
           pyinstaller --noconfirm --onefile --windowed ^  
             --name JTTY_receiver ^  
