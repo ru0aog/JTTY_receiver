@@ -308,15 +308,17 @@ class JttyDecoder:
                 ends = self._plan_end[s]           # (nbr,) конечные состояния    
                 tws = self._plan_tones[s]          # (nbr,) слова тонов    
                 for w in range(nbr):    
-                    # когерентная метрика: сумма z по тонам ветки -> |sum|^2    
+                    # ДЕРАОТАЦИЯ: некогерентная метрика — сумма энергий    
+                    # по тонам ветки (диагностика: если заработает —    
+                    # фаза тонов не непрерывна, когерентная лестница    
+                    # неприменима без оценки фазы)    
                     tw = int(tws[w])    
-                    zc = 0j    
+                    bm = 0.0    
                     for i in range(L):    
-                        zc += z[i, (tw >> (2 * (L - 1 - i))) & 3]    
-                    bm = abs(zc) ** 2    
+                        bm += abs(z[i, (tw >> (2 * (L - 1 - i))) & 3]) ** 2    
                     ns = int(ends[w])    
                     for m, key in survivors[s]:    
-                        new[ns].append((m + bm, key | (w << (b * L))))    
+                        new[ns].append((m + bm, key | (w << (b * L))))     
             # отбор топ-P на состояние с дедупликацией по ключу    
             for s in range(NSTATES):    
                 if len(new[s]) > P:    
@@ -345,10 +347,9 @@ class JttyDecoder:
                 tws = self._tail_tones[s]    
                 for w in range(nbr_t):    
                     tw = int(tws[w])    
-                    zc = 0j    
+                    bm = 0.0    
                     for i in range(tail):    
-                        zc += z[i, (tw >> (2 * (tail - 1 - i))) & 3]    
-                    bm = abs(zc) ** 2    
+                        bm += abs(z[i, (tw >> (2 * (tail - 1 - i))) & 3]) ** 2    
                     ns = int(ends[w])    
                     for m, key in survivors[s]:    
                         new[ns].append((m + bm, key | (w << (nblocks * L))))    
