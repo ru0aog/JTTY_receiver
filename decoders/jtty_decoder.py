@@ -73,7 +73,6 @@ class JttyDecoder:
         self._sym_q = deque(maxlen=4 * N_SYM * 4)     # ~4 кадра метрик  
         self._sym_idx = 0                              # счётчик метрик  
         self._last_frame_end = -1                      # антидубль кадров  
-        self._last_frame_end = -1                      # антидубль кадров  
         self._frame_start = -1                         # старт текущего кадра  
 
         # состояние для отладки  

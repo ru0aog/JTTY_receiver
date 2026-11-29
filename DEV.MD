@@ -1,4 +1,5 @@
-# DEV.MD — заметки для разработчиков  
+# DEV.MD — заметки для разработчиков
+новые блоки добавляются в конец файлов, без правки существующих разделов
   
 ## Архитектура  
 
@@ -67,4 +68,47 @@ audio producer -> queue -> DspWorker -> UI event queue -> Tkinter
 `build.bat` — PyInstaller onefile/windowed, `--collect-all sounddevice  
 soundfile`. Лог пишется в cwd — для exe рядом с файлом использовать  
 `os.path.dirname(sys.executable)` при `sys.frozen`. 
+
+---  
+  
+## JTTY-декодер (`decoders/jtty_decoder.py`)  
+  
+Порт WSJT-X `refs/jtty` (`jtty_decode.f90` + `jtty_spec.f90` + `tbcc.f90`).  
+Сигнал (RP2040_audio_dsp `jtty_tx.h`): 4-FSK, f0=953.125 Гц, шаг тонов  
+31.25 Гц, символ 32 мс, кадр = 13 sync + 46 data, payload 34 бита + CRC-12,  
+tail-biting CC K=10 (512 состояний), G0=0o1167, G1=0o1545, Gray {0,1,3,2}.  
+  
+### Тракт  
+
+x -> метрики 4 тонов (Гёрцель, окно nsps=512, hop=nsps/4)
+-> sync-поиск (argmax по 13 позициям, >=8/13 совпадений с is13)
+-> 46 data-символов -> WAVA (2 прохода, перебор 512 стартов, замыкание)
+-> CRC-12 (poly 0x80F, MSB-first) + reserved-бит 33 == 0
+-> TEXT5 (биты 1-30 = 5×6 бит, биты 31-32 = '11')
+
+  
+### Ключевые решения  
+- **Гёрцель вместо FFT** — шаг 31.25 Гц не кратен бину FFT на 16 кГц;  
+  Гёрцель считает корреляцию на произвольной частоте.  
+- **WAVA**: метрика `tone_energies[profile_tones(dropped_bit, s), t]`,  
+  `profile_tones` предвычислена из `state | (dropped_bit << nu)` через  
+  паритеты G0/G1 и Gray. Traceback хранит предка `tb[t, ns] = s`;  
+  бит = LSB следующего состояния (`next = (s<<1|b) & 0x1FF`).  
+- **Антидубль**: `_last_frame_end` — при CRC-фейле помечается только  
+  старт (соседние позиции доступны для retry), при успехе — весь кадр  
+  (sync срабатывает на 3–4 соседних позиции).  
+- **TEXT5**: `n30` = биты 1–30 MSB-first, первый символ = старшие 6 бит;  
+  алфавит 64 символа из `jtty_source_encoding.txt`; бит 33 = reserved 0,  
+  бит 34 = EOM.  
+  
+### Отладочные события (в логе)  
+`JTTY_METRIC` (энергии 4 тонов, ~раз в 2 с) -> `JTTY_SYNC_MAX` (лучший  
+score при промахе) -> `JTTY_SYNC_HIT` (score+tones при захвате) ->  
+`JTTY_FRAME` (46 argmax-тонов до WAVA) -> `JTTY_DECODE` / `JTTY_CRC_FAIL`.  
+Цепочка событий локализует обрыв за один прогон.  
+  
+### Эталон  
+WSJT-X 3.3 декодирует посылку панели как `VVV RUOAOG/B RUOAOG/B TESTING  
+BEACON K` — наш вывод совпадает. `RUOAOG` — буква O, не ноль (см. BUGS.MD,  
+ложные следы).  
 
