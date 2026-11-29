@@ -142,6 +142,9 @@ class JttyDecoder:
                 else _build_plan(tail))  
         else:  
             self._tail_end = self._tail_tones = None  
+        self._list_width = getattr(config, 'JTTY_LIST_WIDTH', 4)  
+        self._list_hyp = getattr(config, 'JTTY_LIST_HYPOTHESES', 4)  
+        self._decoder = getattr(config, 'JTTY_DECODER', 'wava')  
   
         self._stop = threading.Event()  
         self._worker = threading.Thread(target=self._decode_loop,  
@@ -264,10 +267,138 @@ class JttyDecoder:
                 continue                        # путь не замкнулся  
             candidates.append((float(metric[s0]), bits[N_DATA:]))  
   
-        candidates.sort(key=lambda c: -c[0])    # по убыванию метрики  
-        return candidates  
+        candidates.sort(key=lambda c: -c[0])    # по убыванию метрики    
+        return candidates    
+  
+    # -- list-декодер (порт jtty_tbcc_list_decoder.f90) ------------------------    
+    def _list_wava(self, sym_z):    
+        """List-WAVA по суперпереходам: P путей на состояние, когерентные    
+        метрики блоков по L символов, дедупликация по ключу (биты+origin).    
+        sym_z: (46,4) комплексные корреляции тонов.    
+        Возвращает список (metric, key) замкнутых кандидатов по убыванию.    
+        key: биты 0..45 — входное слово (по L бит на блок, MSB-first),    
+        биты 46..55 — origin (стартовое состояние)."""    
+        L = self._list_coh  
+        P = self._list_width  
+        H = self._list_hyp  
+        nbr = 1 << L    
+        nblocks = N_DATA // L                      # 11 при L=4    
+        tail = N_DATA - nblocks * L                # 2 при L=4    
+    
+        # когерентные метрики блоков: сумма комплексных корреляций по L    
+        # символам -> энергия суммы (сигнал складывается когерентно)    
+        blk = []    
+        for b in range(nblocks):    
+            zsum = sym_z[b * L:(b + 1) * L].sum(axis=0)      # (4,)    
+            blk.append(np.abs(zsum) ** 2)    
+        if tail:    
+            zsum = sym_z[nblocks * L:].sum(axis=0)    
+            blk.append(np.abs(zsum) ** 2)    
+        blk = np.array(blk)                        # (nblocks[+1], 4)    
+    
+        # survivors[s] = список (metric, key) — до P путей на состояние    
+        survivors = [[] for _ in range(NSTATES)]    
+        for s in range(NSTATES):    
+            survivors[s].append((0.0, s << N_DATA))  # key: origin в старших битах    
+    
+        # прогон по суперблокам    
+        for b in range(nblocks):    
+            e = blk[b]    
+            new = [[] for _ in range(NSTATES)]    
+            for s in range(NSTATES):    
+                if not survivors[s]:    
+                    continue    
+                ends = self._plan_end[s]           # (nbr,) конечные состояния    
+                tws = self._plan_tones[s]          # (nbr,) слова тонов    
+                for w in range(nbr):    
+                    # метрика ветки: сумма энергий тонов слова tw    
+                    tw = int(tws[w])    
+                    bm = 0.0    
+                    for i in range(L):    
+                        bm += e[(tw >> (2 * (L - 1 - i))) & 3]    
+                    ns = int(ends[w])    
+                    for m, key in survivors[s]:    
+                        new[ns].append((m + bm, key | (w << (b * L))))    
+            # отбор топ-P на состояние с дедупликацией по ключу    
+            for s in range(NSTATES):    
+                if len(new[s]) > P:    
+                    new[s].sort(key=lambda c: -c[0])    
+                    seen = set()    
+                    keep = []    
+                    for m, key in new[s]:    
+                        if key in seen:    
+                            continue    
+                        seen.add(key)    
+                        keep.append((m, key))    
+                        if len(keep) == P:    
+                            break    
+                    new[s] = keep    
+            survivors = new    
+    
+        # хвостовой блок (tail < L) — план _tail_*    
+        if tail:    
+            e = blk[nblocks]    
+            nbr_t = 1 << tail    
+            new = [[] for _ in range(NSTATES)]    
+            for s in range(NSTATES):    
+                if not survivors[s]:    
+                    continue    
+                ends = self._tail_end[s]    
+                tws = self._tail_tones[s]    
+                for w in range(nbr_t):    
+                    tw = int(tws[w])    
+                    bm = 0.0    
+                    for i in range(tail):    
+                        bm += e[(tw >> (2 * (tail - 1 - i))) & 3]    
+                    ns = int(ends[w])    
+                    for m, key in survivors[s]:    
+                        new[ns].append((m + bm, key | (w << (nblocks * L))))    
+            for s in range(NSTATES):    
+                if len(new[s]) > P:    
+                    new[s].sort(key=lambda c: -c[0])    
+                    new[s] = new[s][:P]    
+            survivors = new    
+    
+        # замыкание: кандидат валиден, если origin == конечное состояние    
+        closed = []    
+        for s in range(NSTATES):    
+            for m, key in survivors[s]:    
+                if (key >> N_DATA) == s:    
+                    closed.append((m, key))    
+        closed.sort(key=lambda c: -c[0])    
+    
+        # дедупликация по входным битам, топ-H уникальных кодовых слов    
+        seen = set()    
+        out = []    
+        for m, key in closed:    
+            word = key & ((1 << N_DATA) - 1)    
+            if word in seen:    
+                continue    
+            seen.add(word)    
+            out.append((m, key))    
+            if len(out) == H:    
+                break    
+        return out    
 
-    # -- поток декодирования ---------------------------------------------------  
+    def _list_bits(self, key):  
+        """Распаковать packed-ключ в 46 бит для _crc12/_unpack_text5.  
+        Ветка w блока b занимает биты b*L..b*L+L-1, внутри ветки MSB-first:  
+        бит в момент i = (w >> (L-1-i)) & 1."""  
+        L = self._list_coh  
+        nblocks = N_DATA // L  
+        tail = N_DATA % L  
+        bits = np.zeros(N_DATA, dtype=np.int8)  
+        for b in range(nblocks):  
+            w = (key >> (b * L)) & ((1 << L) - 1)  
+            for i in range(L):  
+                bits[b * L + i] = (w >> (L - 1 - i)) & 1  
+        if tail:  
+            w = (key >> (nblocks * L)) & ((1 << tail) - 1)  
+            for i in range(tail):  
+                bits[nblocks * L + i] = (w >> (tail - 1 - i)) & 1  
+        return bits  
+
+    # -- поток декодирования ---------------------------------------------------    
     def _decode_loop(self):  
         """Забирает кадры из _frame_q, гоняет WAVA+CRC, текст -> _out."""  
         while not self._stop.is_set():  
@@ -278,7 +409,12 @@ class JttyDecoder:
                 continue  
             try:  
                 text = ''  
-                for _, bits in self._wava(data_e):  
+                if self._decoder == 'list':  
+                    cands = ((m, self._list_bits(k))  
+                             for m, k in self._list_wava(data_e))  
+                else:  
+                    cands = self._wava(data_e)  
+                for _, bits in cands:  
                     if self._crc12(bits):  
                         text = self._unpack_text5(bits)  
                         break  
@@ -290,7 +426,7 @@ class JttyDecoder:
                                 snr=snr_db)  
                     continue  
                 logger.emit("JTTY_DECODE", text=text, sync=sync_score,  
-                            snr=snr_db)  
+                            snr=snr_db, decoder=self._decoder)  
                 self._out.append(text)  
             except Exception as e:  
                 logger.emit("DECODER_ERROR", mode='JTTY', details=repr(e))  
