@@ -56,9 +56,12 @@ class RttyDecoder:
         self._sq_cnt = 0  
   
         # --- AFC ---  
-        self.freq_offset = 0.0   # оценка смещения, Гц (для AFC в менеджере)  
+        self.freq_offset = 0.0   # последняя оценка смещения, Гц (для отладки)  
+        self._afc_hz = 0.0       # применённая подстройка миксеров, Гц  
+        self._rot_ph = 0.0       # накопленная фаза AFC-ротатора, рад  
         self._afc_acc = 0.0  
         self._afc_n = 0  
+        self._prev_m_ang = None   # фаза mark-суммы на прошлом символе 
   
     # ------------------------------------------------------------------  
     def _levels(self, env_m, env_s):  
@@ -126,9 +129,13 @@ class RttyDecoder:
         if self._state == 'stop':  
             if bit == 1:               # валидный стоп — символ принят  
                 out.append(self._decode_char(self._char))  
-                # AFC: накопить фазу mark-суммы для оценки смещения  
-                self._afc_acc += np.angle(self._sum_m)  
-                self._afc_n += 1  
+                # AFC: приращение фазы mark-суммы за символ -> смещение  
+                ang = np.angle(self._sum_m)  
+                if self._prev_m_ang is not None:  
+                    d = (ang - self._prev_m_ang + np.pi) % (2 * np.pi) - np.pi  
+                    self._afc_acc += d  
+                    self._afc_n += 1  
+                self._prev_m_ang = ang  
             self._state = 'idle'  
   
     def _decode_char(self, code):  
@@ -170,10 +177,16 @@ class RttyDecoder:
         # mix на mark и space с непрерывной фазой (индексы по модулю fs)  
         im = (self._ph_m + idx) % self.fs  
         isp = (self._ph_s + idx) % self.fs  
-        bb_m = x * self._mix_m[im]  
-        bb_s = x * self._mix_s[isp]  
+        # AFC-ротатор: фаза накапливается инкрементально — при смене  
+        # _afc_hz меняется скорость вращения, скачка фазы нет  
+        rot = np.exp(-1j * (self._rot_ph +  
+                            2 * np.pi * self._afc_hz * idx / self.fs))  
+        bb_m = x * self._mix_m[im] * rot  
+        bb_s = x * self._mix_s[isp] * rot  
         self._ph_m = int(im[-1] + 1) % self.fs  
         self._ph_s = int(isp[-1] + 1) % self.fs  
+        self._rot_ph = (self._rot_ph +  
+                        2 * np.pi * self._afc_hz * n / self.fs) % (2 * np.pi)  
   
         out = []  
         for k in range(n):  
@@ -192,10 +205,15 @@ class RttyDecoder:
             if self.squelch_open:  
                 self._bit_machine(out)  
   
-        # AFC: средняя фаза mark-суммы -> смещение частоты  
+        # AFC: средняя фаза mark-суммы -> смещение частоты -> подстройка  
         if self._afc_n > 0:  
             dphi = self._afc_acc / self._afc_n  
-            self.freq_offset = dphi * self.fs / (2 * np.pi * self._box_len)  
+            # dphi — приращение за символ (~7.5 бит), а не за box_len  
+            sym_len = 7.5 * self.bit_len  
+            self.freq_offset = dphi * self.fs / (2 * np.pi * sym_len)  
+            # половина остатка за шаг, ограничение ±60 Гц — без самовозбуждения  
+            self._afc_hz = float(np.clip(  
+                self._afc_hz + 0.5 * self.freq_offset, -60.0, 60.0))  
             self._afc_acc = 0.0  
             self._afc_n = 0  
   
