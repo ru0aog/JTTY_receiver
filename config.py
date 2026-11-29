@@ -51,6 +51,7 @@ RTTY_SHIFT        = 170.0      # разнос mark/space, Гц
 RTTY_STOP_BITS    = 1.5        # стоп-биты  
 RTTY_AFC_CLAMP_HZ = 22.7       # кламп оценки смещения AFC, Гц  
 RTTY_AFC_GAIN     = 0.25       # коэффициент AFC  
+RTTY_RUS          = True       # МТК-2: blank-код переключает в русский регистр  
 
 # --- JTTY (4-FSK 31.25 Гц, кадр 59 симв. по 32 мс) ---------------------------  
 JTTY_TONE_STEP    = 31.25      # шаг тонов, Гц  

@@ -33,7 +33,8 @@ def make_decoder(track):
     if track.mode == 'RTTY':  
         # временно: стандартный shift 170 вокруг несущей; этап 9 даст точные тоны  
         return RttyDecoder(track.peak_hz + config.RTTY_SHIFT / 2,  
-                           track.peak_hz - config.RTTY_SHIFT / 2)  
+                           track.peak_hz - config.RTTY_SHIFT / 2,  
+                           rus=getattr(config, 'RTTY_RUS', False))  
     if track.mode == 'JTTY':  
         # f0 = нижний тон = центр - 1.5*шаг (4 тона, шаг 31.25 Гц)  
         return JttyDecoder(getattr(track, 'center_hz', track.peak_hz)  
@@ -61,7 +62,8 @@ class DspWorker(threading.Thread):
                     getattr(config, 'FIXED_MARK',  
                             config.FIXED_FREQ + config.RTTY_SHIFT / 2),  
                     getattr(config, 'FIXED_SPACE',  
-                            config.FIXED_FREQ - config.RTTY_SHIFT / 2))  
+                            config.FIXED_FREQ - config.RTTY_SHIFT / 2),  
+                    rus=getattr(config, 'RTTY_RUS', False))  
             elif mode == 'JTTY':  
                 # f0 = нижний тон; центр 1000 -> f0 = 953.125 Гц  
                 self.fixed_dec = JttyDecoder(  
