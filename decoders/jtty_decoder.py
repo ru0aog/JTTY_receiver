@@ -226,12 +226,12 @@ class JttyDecoder:
                         text = self._unpack_text5(bits)  
                         break  
                 if not text:  
+                    # CRC не сошёлся — откатываем пометку до старта кадра,  
+                    # чтобы соседняя позиция sync могла повторить попытку  
+                    self._last_frame_end = frame_start + 1  
                     logger.emit("JTTY_CRC_FAIL", sync=sync_score,  
                                 snr=snr_db)  
                     continue  
-                # кадр декодирован — помечаем все 59 символов, чтобы не  
-                # гонять WAVA на дублях (sync бьёт на 3-4 соседних позициях)  
-                self._last_frame_end = frame_start + 4 * N_SYM  
                 logger.emit("JTTY_DECODE", text=text, sync=sync_score,  
                             snr=snr_db)  
                 self._out.append(text)  
@@ -282,9 +282,9 @@ class JttyDecoder:
                         e0=f"{e[0]:.3f}", e1=f"{e[1]:.3f}",  
                         e2=f"{e[2]:.3f}", e3=f"{e[3]:.3f}",  
                         tone=int(np.argmax(e)))  
-        frame = self._find_sync()   
-        if frame is None:  
-            return ''  
+        frame = self._find_sync()     
+        if frame is None:    
+            return self._pop_out()     # слить готовый текст из worker'а  
   
         data_e = np.array(frame[N_SYNC:], dtype=np.float64)   # (46,4)  
         # SNR: пиковая тон-энергия vs медиана (как pt/pn в референсе)  
@@ -304,6 +304,10 @@ class JttyDecoder:
         try:  
             self._frame_q.put_nowait(  
                 (data_e, self.snr_db, self.sync_score, self._frame_start))  
+            # помечаем весь кадр СРАЗУ — иначе sync на соседних позициях  
+            # (3-4 хита на кадр) поставит дубли в очередь до того, как  
+            # worker успеет декодировать и пометить _last_frame_end  
+            self._last_frame_end = self._frame_start + 4 * N_SYM  
         except queue.Full:  
             logger.emit("JTTY_QUEUE_FULL", sync=self.sync_score)  
         return self._pop_out()  
