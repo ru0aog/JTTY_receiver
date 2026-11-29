@@ -19,10 +19,13 @@ class RttyDecoder:
         self.fs = input_rate  
         self.baud = baud  
         self.bit_len = self.fs / baud          # отсчётов на бит (~352 при 16k/45.45)  
-        self.mark_hz = mark_hz  
-        self.space_hz = space_hz  
-        self.rus = rus  
-        self.rev = reverse                     # инверсия mark/space (LSB-приём)  
+        self.rus = rus      
+        # reverse (LSB-приём): меняем тоны местами — миксеры сами      
+        # переворачивают метрику, полярность бит-автомата сохраняется      
+        if reverse:      
+            mark_hz, space_hz = space_hz, mark_hz      
+        self.mark_hz = mark_hz    
+        self.space_hz = space_hz    
 
         self._drop = []          # слив символов при закрытом сквелче  
 
@@ -94,10 +97,9 @@ class RttyDecoder:
         self._v3 += (v - self._v3) * k  
         return self._v3  
   
-    def _is_mark(self):  
-        """Решение по метрике с учётом инверсии."""  
-        b = self._v3 > 0.0  
-        return (not b) if self.rev else b  
+    def _is_mark(self):    
+        """Решение по метрике."""    
+        return self._v3 > 0.0    
   
     def _bit_machine(self, out):  
         """Бит-автомат FLDigi: окно bit_len, старт по mark->space фронту,  
