@@ -285,16 +285,13 @@ class JttyDecoder:
         nblocks = N_DATA // L                      # 11 при L=4    
         tail = N_DATA - nblocks * L                # 2 при L=4    
     
-        # когерентные метрики блоков: сумма комплексных корреляций по L    
-        # символам -> энергия суммы (сигнал складывается когерентно)    
+        # метрики блоков храним как комплексные корреляции —    
+        # когерентная метрика ветки считается по её тонам    
         blk = []    
         for b in range(nblocks):    
-            zsum = sym_z[b * L:(b + 1) * L].sum(axis=0)      # (4,)    
-            blk.append(np.abs(zsum) ** 2)    
+            blk.append(sym_z[b * L:(b + 1) * L])           # (L,4) complex    
         if tail:    
-            zsum = sym_z[nblocks * L:].sum(axis=0)    
-            blk.append(np.abs(zsum) ** 2)    
-        blk = np.array(blk)                        # (nblocks[+1], 4)    
+            blk.append(sym_z[nblocks * L:])                # (tail,4)     
     
         # survivors[s] = список (metric, key) — до P путей на состояние    
         survivors = [[] for _ in range(NSTATES)]    
@@ -303,7 +300,7 @@ class JttyDecoder:
     
         # прогон по суперблокам    
         for b in range(nblocks):    
-            e = blk[b]    
+            z = blk[b]                             # (L,4) комплексные    
             new = [[] for _ in range(NSTATES)]    
             for s in range(NSTATES):    
                 if not survivors[s]:    
@@ -311,11 +308,12 @@ class JttyDecoder:
                 ends = self._plan_end[s]           # (nbr,) конечные состояния    
                 tws = self._plan_tones[s]          # (nbr,) слова тонов    
                 for w in range(nbr):    
-                    # метрика ветки: сумма энергий тонов слова tw    
+                    # когерентная метрика: сумма z по тонам ветки -> |sum|^2    
                     tw = int(tws[w])    
-                    bm = 0.0    
+                    zc = 0j    
                     for i in range(L):    
-                        bm += e[(tw >> (2 * (L - 1 - i))) & 3]    
+                        zc += z[i, (tw >> (2 * (L - 1 - i))) & 3]    
+                    bm = abs(zc) ** 2    
                     ns = int(ends[w])    
                     for m, key in survivors[s]:    
                         new[ns].append((m + bm, key | (w << (b * L))))    
@@ -337,7 +335,7 @@ class JttyDecoder:
     
         # хвостовой блок (tail < L) — план _tail_*    
         if tail:    
-            e = blk[nblocks]    
+            z = blk[nblocks]                       # (tail,4) комплексные    
             nbr_t = 1 << tail    
             new = [[] for _ in range(NSTATES)]    
             for s in range(NSTATES):    
@@ -347,9 +345,10 @@ class JttyDecoder:
                 tws = self._tail_tones[s]    
                 for w in range(nbr_t):    
                     tw = int(tws[w])    
-                    bm = 0.0    
+                    zc = 0j    
                     for i in range(tail):    
-                        bm += e[(tw >> (2 * (tail - 1 - i))) & 3]    
+                        zc += z[i, (tw >> (2 * (tail - 1 - i))) & 3]    
+                    bm = abs(zc) ** 2    
                     ns = int(ends[w])    
                     for m, key in survivors[s]:    
                         new[ns].append((m + bm, key | (w << (nblocks * L))))    
