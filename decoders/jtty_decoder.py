@@ -258,6 +258,11 @@ class JttyDecoder:
         logger.emit("JTTY_FRAME", snr=self.snr_db,  
                     tones=''.join(str(int(t)) for t in data_e.argmax(axis=1)))  
   
+        # SNR-гейт: WAVA ~55 мс, не гонять на заведомом мусоре.  
+        # Реальные декоды в логе: snr 10-12; порог с запасом ниже.  
+        if self.snr_db < 6.0:  
+            return ''  
+  
         text = ''  
         for _, bits in self._wava(data_e):  
             if self._crc12(bits):  
