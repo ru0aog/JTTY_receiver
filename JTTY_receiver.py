@@ -221,10 +221,9 @@ class WaterfallUI:
         band = sp[lo:hi]  
         if len(band) == 0:  
             return  
-        db = 10 * np.log10(band + 1e-12)  
         floor = self.floor_var.get()  
         rng = self.range_var.get()  
-        v = np.clip((db - floor) / rng * 255, 0, 255).astype(np.uint8)  
+        v = np.clip((band - floor) / rng * 255, 0, 255).astype(np.uint8)  
         row = np.interp(np.linspace(0, len(v) - 1, config.WF_W),  
                         np.arange(len(v)), v).astype(np.uint8)  
         self.wf_data[self.wf_row] = row  
@@ -246,10 +245,9 @@ class WaterfallUI:
         band = sp[lo:hi]  
         if len(band) == 0:  
             return  
-        db = 10 * np.log10(band + 1e-12)  
         floor = self.floor_var.get()  
         rng = self.range_var.get()  
-        v = np.clip((db - floor) / rng, 0, 1)  
+        v = np.clip((band - floor) / rng, 0, 1)  
         xs = np.linspace(0, config.WF_W, len(v))  
         ys = self.spec_h - v * (self.spec_h - 4)  
         pts = np.empty(len(v) * 2)  
@@ -317,7 +315,7 @@ def main():
         ui.root.mainloop()  
     finally:  
         worker._stop_event.set()  
-        src.stop()  
+        worker.src.stop()  
         logger.stop()  
   
 if __name__ == "__main__":  
