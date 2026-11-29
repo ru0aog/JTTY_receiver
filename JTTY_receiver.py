@@ -225,13 +225,14 @@ class WaterfallUI:
         # PPM P6: PhotoImage принимает бинарные данные — в ~100 раз быстрее put()  
         self._wf_ppm_hdr = (f"P6 {config.WF_W} {config.WF_H} 255 "  
                             .encode('ascii'))  
-        # палитра FLDigi: чёрный -> синий -> голубой -> зелёный -> жёлтый -> красный  
-        stops = [(0,   (0, 0, 0)),  
-                 (64,  (0, 0, 128)),  
-                 (128, (0, 128, 255)),  
-                 (170, (0, 200, 0)),  
-                 (220, (255, 255, 0)),  
-                 (255, (255, 0, 0))]  
+        # палитра из config.WF_PALETTE: [(порог 0-255, (R,G,B)), ...]  
+        stops = getattr(config, 'WF_PALETTE', [  
+            (0,   (0, 0, 0)),  
+            (64,  (0, 0, 128)),  
+            (128, (0, 128, 255)),  
+            (170, (0, 200, 0)),  
+            (220, (255, 255, 0)),  
+            (255, (255, 0, 0))])  
         xs = np.arange(256)  
         self._wf_lut = np.stack([  
             np.interp(xs, [s for s, _ in stops], [c[i] for _, c in stops])  
@@ -250,8 +251,9 @@ class WaterfallUI:
                         np.arange(len(v)), v).astype(np.uint8)  
         self.wf_data[self.wf_row] = row  
         self.wf_row = (self.wf_row + 1) % config.WF_H  
-        # рендер раз в 2 кадра — PPM дешёвый, но UI-тик всё равно ограничен  
-        self._wf_skip = (getattr(self, '_wf_skip', 0) + 1) % 2  
+        # рендер каждый N-й кадр — PPM дешёвый, но UI-тик всё равно ограничен  
+        self._wf_skip = (getattr(self, '_wf_skip', 0) + 1) % \
+            getattr(config, 'WF_RENDER_EVERY', 2)  
         if self._wf_skip:  
             return  
         img = np.concatenate((self.wf_data[self.wf_row:],  
