@@ -14,8 +14,7 @@ if errorlevel 1 goto :fail
 echo.  
 echo Done: %~dp0dist\JTTY_receiver.exe  
 echo.  
-set /p RUN="Run now? [y/N]: "  
-if /i "%RUN%"=="y" start "" "%~dp0dist\JTTY_receiver.exe"  
+start "" "%~dp0dist\JTTY_receiver.exe"  
 goto :eof  
   
 :fail  

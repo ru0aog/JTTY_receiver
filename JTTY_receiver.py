@@ -64,8 +64,8 @@ class DspWorker(threading.Thread):
         if getattr(config, 'FIXED_MODE', False):  
             if getattr(config, 'FIXED_DECODE', 'CW') == 'RTTY':  
                 self.fixed_dec = RttyDecoder(  
-                    config.FIXED_FREQ + config.RTTY_SHIFT / 2,  
-                    config.FIXED_FREQ - config.RTTY_SHIFT / 2)  
+                    config.FIXED_FREQ - config.RTTY_SHIFT / 2,   # mark = нижний тон  
+                    config.FIXED_FREQ + config.RTTY_SHIFT / 2)   # space = верхний  
             else:  
                 self.fixed_dec = CwDecoder(config.FIXED_FREQ)  
   
