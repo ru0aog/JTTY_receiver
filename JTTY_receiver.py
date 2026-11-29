@@ -10,39 +10,42 @@ from diagnostics import logger
 from audio.audio_source import AudioSource  
 from scanner.scanner import Scanner  
 from tracking.signal_manager import SignalManager  
-from tracking.signal_track import SignalTrack  
+from decoders.cw_decoder import CwDecoder  
+from decoders.rtty_decoder import RttyDecoder  
   
 # ---------------------------------------------------------------------------  
-# Декодеры — заглушки (этапы 5–8 плана V2)  
+# JTTY — заглушка (этап 8 плана V2)  
 # ---------------------------------------------------------------------------  
-class CwDecoder:  
-    def __init__(self, f0, input_rate=config.FS):  
-        self.f0, self.fs = f0, input_rate  
-    def process(self, block):  
-        return ""  
-  
-class RttyDecoder:  
+class JttyDecoder:  
     def __init__(self, mark, space, input_rate=config.FS):  
         self.mark, self.space, self.fs = mark, space, input_rate  
     def process(self, block):  
         return ""  
   
-class JttyDecoder(RttyDecoder):  
-    pass  
-  
+# ---------------------------------------------------------------------------  
+# Классификация — временная эвристика до этапа 9 (signal_analyzer + sync probe)  
+# ---------------------------------------------------------------------------  
 def classify(track, sp):  
-    pass  # TODO: этап 9 — тоны + sync probe  
+    if track.bandwidth_hz < config.CW_MAX_BW:  
+        return 'CW'  
+    if track.bandwidth_hz > config.RTTY_MIN_BW:  
+        return 'RTTY'  
+    return None  
   
 def make_decoder(track):  
     if track.mode == 'CW':  
         return CwDecoder(track.peak_hz)  
-    if track.mode in ('RTTY', 'JTTY'):  
-        cls = JttyDecoder if track.mode == 'JTTY' else RttyDecoder  
-        return cls(track.peak_hz + 85, track.peak_hz - 85)  
+    if track.mode == 'RTTY':  
+        # mark/space — временно по краям полосы трека; этап 9 даст точные тоны  
+        half = track.bandwidth_hz / 2  
+        return RttyDecoder(track.center_hz + half, track.center_hz - half)  
+    if track.mode == 'JTTY':  
+        half = track.bandwidth_hz / 2  
+        return JttyDecoder(track.center_hz + half, track.center_hz - half)  
     return None  
   
 # ---------------------------------------------------------------------------  
-# DSP Worker: аудио -> сканер -> трекинг -> декодеры -> UI events  
+# DSP Worker — единственный поток обработки (GIL-friendly, план V2 этап 11)  
 # ---------------------------------------------------------------------------  
 class DspWorker(threading.Thread):  
     def __init__(self, src, ui_q):  
@@ -51,30 +54,28 @@ class DspWorker(threading.Thread):
         self.scanner = Scanner()  
         self.manager = SignalManager()  
         self._stop_event = threading.Event()  
-        self._classified = set()   # track_id, для которых уже звали classify  
+        self._classified = set()   # треки, для которых classify уже вызван  
   
     def run(self):  
         while not self._stop_event.is_set():  
-            blk = self.src.read(timeout=0.1)  
+            blk = self.src.read()  
             if blk is None:  
                 continue  
-            candidates = self.scanner.feed(blk)  
-            tracks = self.manager.update(candidates)  
-            alive = {t.id for t in tracks}  
-            self._classified &= alive  
+            cands = self.scanner.feed(blk)  
+            tracks = self.manager.update(cands)  
             for t in tracks:  
-                # классификация — один раз при переходе в active,  
-                # а не на каждом блоке  
-                if (t.mode is None and t.state == SignalTrack.ACTIVE  
-                        and t.id not in self._classified):  
-                    self._classified.add(t.id)  
-                    classify(t, self.scanner.get_spectrum())  
-                    if t.mode:  
+                if t.decoder is None and t.id not in self._classified:  
+                    mode = classify(t, self.scanner.get_spectrum())  
+                    if mode:  
+                        t.mode = mode  
                         t.decoder = make_decoder(t)  
-                        logger.emit("DECODER_STARTED", track_id=t.id,  
+                        logger.emit("TRACK_CLASSIFIED", track_id=t.id,  
                                     state=t.mode)  
+                    self._classified.add(t.id)  
                 if t.decoder:  
                     t.text = (t.text + t.decoder.process(blk))[-4096:]  
+            live = {t.id for t in tracks}  
+            self._classified &= live  
             self._emit("frame", spectrum=self.scanner.get_spectrum(),  
                        tracks=[(t.id, t.peak_hz, t.bandwidth_hz, t.snr_db,  
                                 t.mode, t.state, t.text) for t in tracks])  
@@ -86,47 +87,49 @@ class DspWorker(threading.Thread):
             pass  # UI отстаёт — не блокируем DSP  
   
 # ---------------------------------------------------------------------------  
-# UI (Tkinter, только главный поток)  
+# UI — только потребляет события из ui_q, DSP не трогает  
 # ---------------------------------------------------------------------------  
 class WaterfallUI:  
-    LANE_H = 22  
-  
     def __init__(self, ui_q):  
         self.ui_q = ui_q  
         self.root = tk.Tk()  
-        self.root.title("RX monitor 300–3000 Hz")  
-        self.wf = tk.Canvas(self.root, width=config.WF_W,  
-                            height=config.WF_H, bg='black')  
-        self.wf.pack()  
+        self.root.title("JTTY receiver")  
+        self.cv = tk.Canvas(self.root, width=config.WF_W, height=config.WF_H,  
+                            bg='black')  
+        self.cv.pack()  
         self.lanes = tk.Text(self.root, width=110, height=config.MAX_LANES,  
-                             bg='black', fg='lightgreen',  
-                             font=('Consolas', 10))  
+                             bg='black', fg='lightgreen', font=('Consolas', 9))  
         self.lanes.pack()  
         self.wf_img = tk.PhotoImage(width=config.WF_W, height=config.WF_H)  
-        self.wf.create_image(0, 0, image=self.wf_img, anchor='nw')  
-        # кольцевая матрица водопада без np.roll всего массива  
+        self.cv.create_image(0, 0, anchor='nw', image=self.wf_img)  
+        # кольцевая матрица водопада: пишем по wf_row, без np.roll всей матрицы  
         self.wf_data = np.zeros((config.WF_H, config.WF_W), dtype=np.uint8)  
         self.wf_row = 0  
   
     def push_spectrum(self, sp):  
-        hzb = config.FS / config.FFT_N  
-        i0, i1 = int(config.BAND_LO / hzb), int(config.BAND_HI / hzb)  
-        row = np.clip((sp[i0:i1] + 90) * 2.5, 0, 255)  
-        row = np.interp(np.linspace(0, len(row) - 1, config.WF_W),  
-                        np.arange(len(row)), row).astype(np.uint8)  
-        self.wf_row = (self.wf_row + 1) % config.WF_H  
+        lo = int(config.BAND_LO / config.FS * config.FFT_N)  
+        hi = int(config.BAND_HI / config.FS * config.FFT_N)  
+        band = sp[lo:hi]  
+        if len(band) == 0:  
+            return  
+        db = 10 * np.log10(band + 1e-12)  
+        v = np.clip((db + 80) * 3, 0, 255).astype(np.uint8)  
+        row = np.interp(np.linspace(0, len(v) - 1, config.WF_W),  
+                        np.arange(len(v)), v).astype(np.uint8)  
         self.wf_data[self.wf_row] = row  
-        # временный рендер до этапа 10 (PIL.ImageTk): построчный put  
-        hexrow = '{' + ' '.join(  
-            f'#{v:02x}{v:02x}{v:02x}' for v in row) + '}'  
-        self.wf_img.put(hexrow, to=(0, self.wf_row))  
+        self.wf_row = (self.wf_row + 1) % config.WF_H  
+        # рендер: собираем кадр из кольцевого буфера  
+        img = np.roll(self.wf_data, -self.wf_row, axis=0)  
+        hex_rows = ['{' + ' '.join(f'#{p:02x}{p:02x}00' for p in r) + '}'  
+                    for r in img[::4]]  
+        self.wf_img.put(' '.join(hex_rows[::4]), to=(0, 0))  
   
     def update_lanes(self, tracks):  
         self.lanes.delete('1.0', 'end')  
         for tid, f, bw, snr, mode, state, text in tracks[:config.MAX_LANES]:  
             self.lanes.insert('end',  
-                f"#{tid:<3} {(mode or '...'):<4} {f:>7.1f} Hz "  
-                f"bw{bw:>5.0f} {snr:>5.1f} dB {state:<9} {text}\n")  
+                f"#{tid:<4} {f:7.1f} Hz  bw {bw:4.0f}  {snr:5.1f} dB  "  
+                f"{mode or '?':<5} {state:<9} | {text}\n")  
   
     def poll(self):  
         try:  
