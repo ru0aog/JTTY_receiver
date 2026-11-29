@@ -57,7 +57,15 @@ class DspWorker(threading.Thread):
         self.scanner = Scanner()  
         self.manager = SignalManager()  
         self._stop_event = threading.Event()  
-        self._classified = set()   # треки, для которых classify уже вызван  
+        self._classified = set()  
+        self.fixed_dec = None  
+        if getattr(config, 'FIXED_MODE', False):  
+            if getattr(config, 'FIXED_DECODE', 'CW') == 'RTTY':  
+                self.fixed_dec = RttyDecoder(  
+                    config.FIXED_FREQ + config.RTTY_SHIFT / 2,  
+                    config.FIXED_FREQ - config.RTTY_SHIFT / 2)  
+            else:  
+                self.fixed_dec = CwDecoder(config.FIXED_FREQ)  
   
     def set_source(self, src):  
         """Атомарно подменить источник (вызывается из UI-потока)."""  
@@ -70,6 +78,7 @@ class DspWorker(threading.Thread):
         self.scanner = Scanner()  
         self.manager = SignalManager()  
         self._classified.clear()  
+        self.fixed_text = ''  
   
     def run(self):  
         import traceback  
@@ -78,8 +87,19 @@ class DspWorker(threading.Thread):
                 blk = self.src.read()  
                 if blk is None:  
                     continue  
-                cands = self.scanner.feed(blk)  
+                cands = self.scanner.feed(blk)   # спектр для водопада  
                 sp = self.scanner.get_spectrum()  
+  
+                if self.fixed_dec is not None:  
+                    # FIXED_MODE: один канал, без трекера и классификации  
+                    self.fixed_text = (getattr(self, 'fixed_text', '') +  
+                                       self.fixed_dec.process(blk))[-4096:]  
+                    self._emit("frame", spectrum=sp, tracks=[(  
+                        0, float(config.FIXED_FREQ), 0.0, 0.0,  
+                        getattr(config, 'FIXED_DECODE', 'CW'), 'active',  
+                        self.fixed_text[-60:])])  
+                    continue  
+  
                 tracks = self.manager.update(cands)  
                 live = {t.id for t in tracks}  
                 self._classified &= live  

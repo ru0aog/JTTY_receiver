@@ -1,135 +1,186 @@
 # decoders/cw_decoder.py — CW-декодер.  
-# Тракт по refs/fldigi/cw.cxx: mix на ноль -> LPF -> огибающая ->  
-# детектор тон/пауза с гистерезисом -> адаптивный тайминг dit -> Морзе.  
+# Порт src/modes/cw_rx.cpp (RP2040_audio_dsp) — сам порт FLDigi cw.cxx.  
+# Тракт: mix -> LPF 80 Гц -> огибающая -> AGC -> гистерезис -> тайминг -> Морзе.  
 import numpy as np  
 import config  
-from decoders.morse import decode as morse_decode  
+from decoders.morse import MORSE  
+  
+# --- параметры тракта (из cw_rx.cpp) -----------------------------------------  
+CW_LP_FC_HZ   = 80.0     # полоса канального LPF  
+WIN_MS        = 5.0      # окно обработки огибающей, мс  
+START_WPM     = 20       # стартовая оценка скорости  
+SQUELCH_OPEN  = 6.0      # diff (сигнал-шум, дБ) для открытия сквелча  
+SQUELCH_CLOSE = 3.0      # diff для закрытия (гистерезис)  
+TONE_GUARD_S  = 2.0      # тон дольше — «залипшая» несущая, сброс трекинга  
+SPIKE_MS      = 10.0     # элементы короче — всплески, не тон  
+WORD_GAP_DOTS = 5        # пауза в N точек = пробел между словами  
   
   
 class CwDecoder:  
-    """Узкополосный CW-канал на частоте peak_hz трека.  
-  
-    process(block) -> str: декодированный текст.  
-    freq_offset — оценка смещения для AFC-петли SignalManager.  
-    """  
-  
-    def __init__(self, freq_hz, input_rate=config.FS):  
+    def __init__(self, f0, input_rate=config.FS):  
         self.fs = input_rate  
-        self.freq = float(freq_hz)  
+        self.f0 = f0  
         self.freq_offset = 0.0  
   
-        # --- mix на ноль ---  
+        # комплексный гетеродин: тон -> DC  
+        n = np.arange(config.BLOCK)  
+        self._mix = np.exp(-2j * np.pi * f0 / self.fs * n)  
         self._phase = 0.0  
-        self._dphase = 2.0 * np.pi * self.freq / self.fs  
   
-        # --- LPF: однополюсный IIR на комплексную огибающую ---  
-        # полоса ~ 2*baud эквивалентна ~50 Гц для 20 WPM  
-        bw = getattr(config, 'CW_CHAN_BW', 50.0)  
-        self._lp_a = np.exp(-2.0 * np.pi * bw / self.fs)  
-        self._lp = 0.0j  
+        # однополюсный LPF на огибающей  
+        dt = 1.0 / self.fs  
+        self._lp_a = dt / (dt + 1.0 / (2 * np.pi * CW_LP_FC_HZ))  
+        self._lp_y = 0.0  
   
-        # --- детектор тон/пауза ---  
-        self._env = 0.0  
-        self._noise = 1e-6          # трекер фона (квантиль-подобный)  
-        self._sig = 1e-6            # трекер уровня сигнала  
-        self._on = False  
+        # окно 5 мс  
+        self._win = max(1, int(self.fs * WIN_MS / 1000))  
+        self._wpos = 0  
+        self._wacc = 0.0  
   
-        # --- тайминг (адаптивный, в отсчётах) ---  
-        self._dit = self.fs * 60.0 / (getattr(config, 'CW_WPM', 20.0) * 1000.0)  
-        self._dit_min = self._dit * 0.5  
-        self._dit_max = self._dit * 2.0  
+        # AGC (нормализация уровня, как agc_peak/noise_floor в cw_rx)  
+        self.agc_peak = 1e-6  
+        self.noise_floor = 1e-6  
+        self.sig_avg = 0.0  
   
-        self._on_cnt = 0            # длительность текущего тона  
-        self._off_cnt = 0           # длительность текущей паузы  
-        self._pattern = ''          # накопленные dit/dah символа  
+        # сквелч  
+        self.squelch_open = False  
   
-    # ------------------------------------------------------------------  
-    def _envelope(self, x):  
-        """mix -> LPF -> |.| : огибающая тона на self.freq."""  
-        n = len(x)  
-        ph = self._phase + self._dphase * np.arange(n)  
-        self._phase = (self._phase + self._dphase * n) % (2.0 * np.pi)  
-        bb = x * np.exp(-1j * ph)  
-        # однополюсный IIR по комплексной огибающей  
-        out = np.empty(n)  
-        lp = self._lp  
-        a = self._lp_a  
-        for i in range(n):  
-            lp = a * lp + (1.0 - a) * bb[i]  
-            out[i] = abs(lp)  
-        self._lp = lp  
-        return out  
+        # состояние ключа  
+        self.key_down = False  
+        self.tone_win = 0      # длительность тона в окнах  
+        self.space_win = 0     # длительность паузы в окнах  
+  
+        # тайминг: two_dots — длительность двух точек в окнах  
+        self.two_dots = int(2 * 1200 / START_WPM / WIN_MS)  # ~24 окна @20wpm  
+        self._last_dit = 0     # длина последней точки (для пар dot->dash)  
+        self._prev_was_dit = False  
+  
+        # сборка символа  
+        self._elem = ''        # накопленные . и -  
+        self._word_started = False  
   
     # ------------------------------------------------------------------  
-    def _adapt_dit(self, dur):  
-        """Уточнение длительности dit по коротким элементам."""  
-        if self._dit_min <= dur <= self._dit_max:  
-            self._dit = 0.9 * self._dit + 0.1 * dur  
+    def _track_timing(self, dur_win):  
+        """Обновить two_dots по парам dot->dash (как в cw_rx)."""  
+        dot = self.two_dots / 2  
+        if dur_win < 1.6 * dot:                    # точка  
+            self._last_dit = dur_win  
+            self._prev_was_dit = True  
+        elif dur_win < 4.5 * dot:                  # тире  
+            if self._prev_was_dit and self._last_dit > 0:  
+                # пара точка+тире = 4 точки -> уточняем two_dots  
+                est = (self._last_dit + dur_win) / 2  
+                self.two_dots = int(0.7 * self.two_dots + 0.3 * est)  
+                self.two_dots = max(4, min(self.two_dots, 200))  
+            self._prev_was_dit = False  
+        # длиннее — не трогаем (залипание/мусор)  
   
-    def _emit_element(self, dur):  
-        """Тон закончился: классифицировать dit/dah."""  
-        if dur < self._dit * 0.5:  
-            return                    # слишком короткий — игл  
-        if dur < self._dit * 1.8:  
-            self._pattern += '.'  
-            self._adapt_dit(dur)  
-        else:  
-            self._pattern += '-'  
-            self._adapt_dit(dur / 3.0)  
+    def _end_element(self):  
+        """Тон закончился: классифицировать элемент и добавить в _elem."""  
+        dur = self.tone_win  
+        self.tone_win = 0  
+        if dur * WIN_MS < SPIKE_MS:                # всплеск — не элемент  
+            return  
+        if dur * WIN_MS > TONE_GUARD_S * 1000:     # залипшая несущая  
+            self._elem = ''  
+            self._prev_was_dit = False  
+            return  
+        self._track_timing(dur)  
+        dot = self.two_dots / 2  
+        self._elem += '.' if dur < 2 * dot else '-'  
+        self._word_started = True  
   
-    def _emit_gap(self, dur):  
-        """Пауза: межэлементная / межсимвольная / межсловная."""  
-        if dur >= self._dit * 2.5 and self._pattern:  
-            ch = morse_decode(self._pattern)  
-            self._pattern = ''  
-            if dur >= self._dit * 5.0:  
-                return ch + ' '  
-            return ch  
-        return ''  
+    def _end_char(self):  
+        """Пауза >= 3 точек: закрыть символ."""  
+        if not self._elem:  
+            return ''  
+        ch = MORSE.get(self._elem, '<ERR>')  
+        self._elem = ''  
+        return ch  
   
     # ------------------------------------------------------------------  
     def process(self, block):  
-        x = np.asarray(block.samples, dtype=np.float32)  
-        env = self._envelope(x)  
-        text = ''  
+        """block: float32 моно FS Гц -> декодированный текст (может быть '')."""  
+        x = np.asarray(block, dtype=np.float32)  
+        n = len(x)  
+        # гетеродин с продолжением фазы между блоками  
+        idx = self._phase + np.arange(n)  
+        mix = np.exp(-2j * np.pi * self.f0 / self.fs * idx)  
+        self._phase = (self._phase + n) % self.fs  
+        bb = x * mix  
   
-        for e in env:  
-            # трекеры уровней: сигнал — быстрый вверх/медленный вниз,  
-            # шум — медленный вверх/быстрый вниз  
-            if e > self._sig:  
-                self._sig += 0.05 * (e - self._sig)  
+        out = []  
+        for v in np.abs(bb):  
+            # однополюсный LPF -> огибающая  
+            self._lp_y += self._lp_a * (v - self._lp_y)  
+            self._wacc += self._lp_y  
+            self._wpos += 1  
+            if self._wpos < self._win:  
+                continue  
+            self._wpos = 0  
+            env = self._wacc / self._win  
+            self._wacc = 0.0  
+  
+            # --- AGC: пик и шумовой фон (как agc_peak/noise_floor) ---  
+            if env > self.agc_peak:  
+                self.agc_peak += 0.1 * (env - self.agc_peak)  
             else:  
-                self._sig += 0.002 * (e - self._sig)  
-            if e < self._noise:  
-                self._noise += 0.05 * (e - self._noise)  
+                self.agc_peak += 0.002 * (env - self.agc_peak)  
+            if env < self.noise_floor:  
+                self.noise_floor += 0.1 * (env - self.noise_floor)  
             else:  
-                self._noise += 0.002 * (e - self._noise)  
+                self.noise_floor += 0.002 * (env - self.noise_floor)  
+            self.agc_peak = max(self.agc_peak, 1e-6)  
+            self.noise_floor = max(self.noise_floor, 1e-6)  
   
-            # гистерезис: пороги вкл/выкл между шумом и сигналом  
-            mid = self._noise + 0.5 * (self._sig - self._noise)  
-            if not self._on:  
-                if e > mid + 0.1 * (self._sig - self._noise):  
-                    self._on = True  
-                    text += self._emit_gap(self._off_cnt)  
-                    self._on_cnt = 1  
-                    self._off_cnt = 0  
-                else:  
-                    self._off_cnt += 1  
+            diff_db = 10 * np.log10(self.agc_peak / self.noise_floor)  
+  
+            # --- сквелч с гистерезисом ---  
+            if self.squelch_open:  
+                if diff_db < SQUELCH_CLOSE:  
+                    self.squelch_open = False  
+            elif diff_db > SQUELCH_OPEN:  
+                self.squelch_open = True  
+            if not self.squelch_open:  
+                # тишина: сбросить накопленное, чтобы шум не копил элементы  
+                if self.key_down:  
+                    self.key_down = False  
+                    self.tone_win = 0  
+                self.space_win = 0  
+                continue  
+  
+            # --- нормализованная огибающая и гистерезис ключа ---  
+            sig = (env - self.noise_floor) / (self.agc_peak - self.noise_floor)  
+            self.sig_avg = sig  
+            hi, lo = 0.6, 0.4                        # асимметричный гистерезис  
+  
+            if not self.key_down and sig > hi:  
+                self.key_down = True  
+                self.tone_win = 0  
+                # пауза перед элементом -> конец символа/слова  
+                dot = self.two_dots / 2  
+                if self.space_win >= WORD_GAP_DOTS * dot and self._word_started:  
+                    ch = self._end_char()  
+                    if ch:  
+                        out.append(ch)  
+                    out.append(' ')  
+                    self._word_started = False  
+                elif self.space_win >= 3 * dot:  
+                    ch = self._end_char()  
+                    if ch:  
+                        out.append(ch)  
+                self.space_win = 0  
+            elif self.key_down and sig < lo:  
+                self.key_down = False  
+                self._end_element()  
+  
+            if self.key_down:  
+                self.tone_win += 1  
+                if self.tone_win * WIN_MS > TONE_GUARD_S * 1000:  
+                    # залипшая несущая — сброс  
+                    self.key_down = False  
+                    self._end_element()  
             else:  
-                if e < mid - 0.1 * (self._sig - self._noise):  
-                    self._on = False  
-                    self._emit_element(self._on_cnt)  
-                    self._off_cnt = 1  
-                    self._on_cnt = 0  
-                else:  
-                    self._on_cnt += 1  
+                self.space_win += 1  
   
-        # длинный тон без паузы — защита от залипания  
-        if self._on_cnt > self._dit * 20:  
-            self._on = False  
-            self._emit_element(self._on_cnt)  
-            self._on_cnt = 0  
-            self._off_cnt = 1  
-  
-        return text  
-    
+        return ''.join(out)  
