@@ -297,6 +297,20 @@ class JttyDecoder:
   
         # SNR-гейт: не гонять WAVA на заведомом мусоре.  
         if self.snr_db < getattr(config, 'JTTY_SNR_GATE_DB', 3.0):  
+            self._last_frame_end = self._frame_start + 4 * N_SYM  
+            return self._pop_out()  
+  
+        # адаптивный sync-гейт: при хорошем SNR требуем STRONG-порог —  
+        # ложные хиты score 8-9 на сильном сигнале отсекаются до WAVA  
+        split = getattr(config, 'JTTY_SYNC_SNR_SPLIT', 10.0)  
+        if self.snr_db >= split:  
+            need = getattr(config, 'JTTY_SYNC_MIN_STRONG', 10)  
+        else:  
+            need = getattr(config, 'JTTY_SYNC_MIN_WEAK', 8)  
+        if self.sync_score < need:  
+            # кадр отсечён — помечаем целиком, иначе sync на соседних  
+            # позициях будет повторно проходить сюда же (мусор в логе)  
+            self._last_frame_end = self._frame_start + 4 * N_SYM  
             return self._pop_out()  
   
         # кадр -> worker; при переполнении очереди кадр отбрасывается,  
