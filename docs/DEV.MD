@@ -152,3 +152,40 @@ BEACON K` — наш вывод совпадает. `RUOAOG` — буква O, �
   совпал с эталонным декодом WSJT-X.  
 
 
+---  
+  
+## JTTY-декодер — асинхронная архитектура (этап 4)  
+  
+### Потоки  
+- **DSP-поток** (`process`): метрики тонов -> sync-поиск -> SNR-гейт  
+  -> адаптивный sync-гейт -> `put_nowait` в `_frame_q` -> `_pop_out`.  
+  Никогда не блокируется на WAVA.  
+- **Worker-поток** (`_decode_loop`): `_frame_q.get` -> `_wava` ->  
+  CRC-12 -> TEXT5 -> `_out.append(text)`. При CRC-фейле откатывает  
+  `_last_frame_end` до `frame_start + 1`.  
+- **`close()`** — `_stop.set()` + `join(timeout=1.0)`; вызывается из  
+  `finally` главного цикла с `hasattr`-защитой (CW/RTTY без потоков).  
+  
+### Дедупликация кадров  
+- `_last_frame_end = frame_start + 4*N_SYM` ставится в `process`  
+  СРАЗУ после `put_nowait` — дубли с соседних sync-позиций  
+  отсекаются в `_find_sync` до очереди.  
+- Откат при CRC-фейле сохраняет повторные попытки на соседних  
+  позициях (смещение окна ±64 отсчётов при hop=nsps/4).  
+- Гонка на `_last_frame_end` безопасна: запись int атомарна в  
+  CPython, худший случай — одна лишняя попытка на границе.  
+  
+### Адаптивный sync-гейт  
+- `need = JTTY_SYNC_MIN_STRONG (10)` при `snr >= JTTY_SYNC_SNR_SPLIT (10 дБ)`,  
+  иначе `JTTY_SYNC_MIN_WEAK (8)`.  
+- Отсечённые гейтом хиты помечают весь кадр — без повторных  
+  `JTTY_FRAME` на соседних позициях.  
+- В логе: `JTTY_FRAME` без `CRC_FAIL`/`DECODE` = отсечено гейтом  
+  (норма); `JTTY_FRAME` + `CRC_FAIL` = дошло до WAVA, не сошёлся CRC.  
+  
+### Подтверждение  
+- 8 кадров score=13, snr 8.3–10.7 дБ, ~115 мс/кадр в worker'е,  
+  ноль AUDIO_DROP, текст без дублей: `VVV RUOAOG/B RUOAOG/B  
+  TESTING BEACON K`. Ложные хиты на шуме (score 8–9, snr < 10)  
+  корректно отбраковываются CRC.  
+
