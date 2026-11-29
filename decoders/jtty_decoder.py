@@ -330,9 +330,11 @@ class JttyDecoder:
             ns = np.broadcast_to(end[:, :, None],  
                                  (NSTATES, nb, P)).ravel()  
             mf = m_new.ravel()  
-            kf = (np.broadcast_to(key[:, None, :], (NSTATES, nb, P))  
-                  | (np.arange(nb, dtype=np.int64)[None, :, None]  
-                     << (b * Ll))).ravel()  
+            # смещение в ключе — по ОСНОВНОЙ длине блока L, а не Ll:    
+            # хвостовой блок (b=nblocks, Ll=tail) пишется в биты nblocks*L    
+            kf = (np.broadcast_to(key[:, None, :], (NSTATES, nb, P))    
+                  | (np.arange(nb, dtype=np.int64)[None, :, None]    
+                     << (b * L))).ravel()    
             # сортировка по (ns, key, -m): группы по целевому состоянию,    
             # внутри группы одинаковые ключи идут подряд, первым —    
             # кандидат с максимальной метрикой (дедуп оставляет лучший)    
