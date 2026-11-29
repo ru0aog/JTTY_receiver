@@ -1,22 +1,39 @@
 # diagnostics/logger.py — структурированные события, неблокирующая запись.  
-import logging, logging.handlers, queue, time, json  
+import logging, logging.handlers, queue, time, json, os, sys  
 import config  
   
 _q = queue.Queue(maxsize=4096)  
 _listener = None  
+_failed = False  
+  
+def _log_path():  
+    # рядом с exe (PyInstaller) или со скриптом, а не в cwd  
+    base = getattr(sys, '_MEIPASS', None)  
+    if base is None or not hasattr(sys, 'frozen'):  
+        base = os.path.dirname(os.path.abspath(sys.argv[0]))  
+    else:  
+        base = os.path.dirname(sys.executable)  
+    return os.path.join(base, config.LOG_FILE)  
   
 def _setup():  
-    global _listener  
-    h = logging.FileHandler(config.LOG_FILE, encoding='utf-8')  
-    h.setFormatter(logging.Formatter('%(message)s'))  
-    _listener = logging.handlers.QueueListener(_q, h)  
-    _listener.start()  
+    global _listener, _failed  
+    try:  
+        h = logging.FileHandler(_log_path(), encoding='utf-8')  
+        h.setFormatter(logging.Formatter('%(message)s'))  
+        _listener = logging.handlers.QueueListener(_q, h)  
+        _listener.start()  
+    except OSError:  
+        _failed = True   # нет прав на запись — работаем без лога  
   
 def emit(event, level="INFO", track_id=None, frequency=None,  
          snr=None, state=None, **details):  
     """Лёгкая запись события; безопасно вызывать из DSP-потока."""  
+    if _failed:  
+        return  
     if _listener is None:  
         _setup()  
+        if _listener is None:  
+            return  
     rec = {"ts": round(time.time(), 3), "level": level, "event": event}  
     if track_id is not None:  rec["track_id"] = track_id  
     if frequency is not None: rec["frequency"] = round(frequency, 1)  
