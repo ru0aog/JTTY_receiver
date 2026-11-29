@@ -16,7 +16,6 @@ SYM_LEN     = 0.032          # длительность символа, с
 N_SYNC      = 13  
 N_DATA      = 46  
 N_SYM       = N_SYNC + N_DATA   # 59  
-SYNC_MIN    = getattr(config, 'JTTY_SYNC_MIN_WEAK', 8)   # порог sync  
   
 # sync-вектор: индексы тонов 0..3 для 13 sync-символов.  
 SYNC = [0, 2, 2, 3, 0, 0, 3, 2, 1, 3, 1, 2, 0]   # is13 из jtty_fec.f90  
@@ -94,6 +93,7 @@ class JttyDecoder:
 
         # состояние для отладки  
         self.sync_score = 0  
+        self.sync_snr = -99.0  
         self.snr_db = 0.0  
   
         # WAVA в отдельном потоке: ~115 мс на кадр не должны  
@@ -133,34 +133,47 @@ class JttyDecoder:
         best_sc = 0                                  # лучший score для дампа  
         # старт кадра — любая позиция, где помещается кадр;  
         # позиции внутри уже декодированного кадра пропускаем  
+        smin = getattr(config, 'JTTY_SMIN_DB', 4.6)  
+        nmin = getattr(config, 'JTTY_SYNC_MIN_HARD', 6)  
         for i in range(len(q) - need + 1):  
             if base + i < self._last_frame_end:  
                 continue                             # кадр уже декодирован  
+            # когерентная метрика как в jtty_decode.f90:  
+            # pt = энергия ожидаемых sync-тонов, pa = полная энергия  
             score = 0  
+            pt = 0.0  
+            pa = 0.0  
             for j in range(N_SYNC):  
-                if np.argmax(q[i + 4 * j]) == SYNC[j]:  
+                e = q[i + 4 * j]  
+                if np.argmax(e) == SYNC[j]:  
                     score += 1  
+                pt += e[SYNC[j]]  
+                pa += e.sum()  
             if score > best_sc:  
                 best_sc = score  
-            if score >= SYNC_MIN:  
-                if best is None or score > best[1]:  
-                    best = (i, score)  
+            pn = (pa - pt) / 3.0                     # шум на тон  
+            ssnr = 10 * np.log10(pt / pn) if pn > 0 else -99.0  
+            # референс: nsync > 6 .and. snr > smin  
+            if score > nmin and ssnr > smin:  
+                if best is None or pt > best[2]:     # лучший по когерентной мощности  
+                    best = (i, score, pt, ssnr)  
         if best is None:  
             # раз в ~2 с логируем лучший score — видно, доходит ли до порога  
             if self._sym_idx % 256 < 4:  
                 logger.emit("JTTY_SYNC_MAX", score=best_sc)  
             return None  
-        i, score = best  
+        i, score, pt, ssnr = best  
         # помечаем только старт — при CRC-фейле соседние позиции  
         # останутся доступны для повторной попытки  
         self._last_frame_end = base + i + 1  
         self._frame_start = base + i          # для антидубля после декода  
         self.sync_score = score  
+        self.sync_snr = float(ssnr)  
         # контроль: захваченный кадр — argmax-тоны sync-символов  
         sync_tones = ''.join(str(int(np.argmax(q[i + 4 * j])))  
                              for j in range(N_SYNC))  
         logger.emit("JTTY_SYNC_HIT", score=score, pos=base + i,  
-                    tones=sync_tones)  
+                    ssnr=f"{ssnr:.1f}", tones=sync_tones)  
         return [q[i + 4 * j] for j in range(N_SYM)]  
   
     # -- WAVA (circular Viterbi, порт tbcc.f90) --------------------------------  
@@ -300,19 +313,6 @@ class JttyDecoder:
   
         # SNR-гейт: не гонять WAVA на заведомом мусоре.  
         if self.snr_db < getattr(config, 'JTTY_SNR_GATE_DB', 3.0):  
-            self._last_frame_end = self._frame_start + 4 * N_SYM  
-            return self._pop_out()  
-  
-        # адаптивный sync-гейт: при хорошем SNR требуем STRONG-порог —  
-        # ложные хиты score 8-9 на сильном сигнале отсекаются до WAVA  
-        split = getattr(config, 'JTTY_SYNC_SNR_SPLIT', 10.0)  
-        if self.snr_db >= split:  
-            need = getattr(config, 'JTTY_SYNC_MIN_STRONG', 10)  
-        else:  
-            need = getattr(config, 'JTTY_SYNC_MIN_WEAK', 8)  
-        if self.sync_score < need:  
-            # кадр отсечён — помечаем целиком, иначе sync на соседних  
-            # позициях будет повторно проходить сюда же (мусор в логе)  
             self._last_frame_end = self._frame_start + 4 * N_SYM  
             return self._pop_out()  
   
