@@ -594,7 +594,6 @@ class JttyDecoder:
             # иначе отмотаем пометку более позднего кадра      
             if self._last_frame_end <= frame_start + 4 * N_SYM:      
                 self._last_frame_end = frame_start + 1      
-            return ''      
             return ''    
         return text    
   
