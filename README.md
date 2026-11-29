@@ -81,13 +81,6 @@ AudioSource (sounddevice / wav)
 - `DEV.MD` — заметки для разработчиков (архитектура, отладка, сборка)  
 - `TODO.MD` — планы развития  
   
-### refs/jtty  
-  
-Эталонные исходники протокола JTTY из WSJT-X (Fortran): `jtty_decode.f90`,  
-`jtty_spec.f90`, `tbcc.f90`, `jtty_fec.f90`, `jtty_mod.f90`,  
-`jtty_source_encoding.txt`. Используются как референс для  
-`decoders/jtty_decoder.py`.  
-  
 ## Использованные порты и лицензии  
   
 - **WSJT-X** (Joe Taylor K1JT, Steve Franke K9AN и команда WSJT) —  
