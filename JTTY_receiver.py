@@ -239,7 +239,7 @@ class WaterfallUI:
         self.wf_img.put(' '.join(hex_rows), to=(0, 0))  
 
     def draw_scope(self, sp):  
-        """Линия спектра над водопадом."""  
+        """Линия спектра над водопадом + частоты двух пиков."""  
         lo = int(config.BAND_LO / config.FS * config.FFT_N)  
         hi = int(config.BAND_HI / config.FS * config.FFT_N)  
         band = sp[lo:hi]  
@@ -254,6 +254,28 @@ class WaterfallUI:
         pts[0::2], pts[1::2] = xs, ys  
         self.spec_cv.delete('trace')  
         self.spec_cv.create_line(*pts.tolist(), fill='lime', tags='trace')  
+  
+        # --- два сильнейших пика: частоты текстом + метки ---  
+        bin_hz = config.FS / config.FFT_N  
+        min_sep = int(100 / bin_hz)          # пики не ближе 100 Гц друг к другу  
+        work = band.copy()  
+        peaks = []  
+        for _ in range(2):  
+            i = int(np.argmax(work))  
+            if band[i] < floor + 6:          # пик должен быть над шумом  
+                break  
+            f_hz = (lo + i) * bin_hz  
+            peaks.append((f_hz, band[i]))  
+            a, b = max(0, i - min_sep), min(len(work), i + min_sep)  
+            work[a:b] = -1e9                 # вырезаем окрестность найденного  
+        for f_hz, lvl in peaks:  
+            x = (f_hz - config.BAND_LO) / (config.BAND_HI - config.BAND_LO) * config.WF_W  
+            self.spec_cv.create_line(x, 0, x, self.spec_h,  
+                                     fill='#884400', tags='trace')  
+            self.spec_cv.create_text(x + 3, self.spec_h - 10,  
+                                     text=f"{f_hz:.0f}", anchor='sw',  
+                                     fill='orange', font=('Consolas', 8),  
+                                     tags='trace')  
   
     def on_device(self, _ev):  
         """Переключение аудиовхода на лету."""  
