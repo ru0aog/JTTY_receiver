@@ -31,11 +31,11 @@ PAYLOAD_BITS = 34
 CRC_BITS     = 12  
 CRC_POLY     = 0x80F         # CRC-12  
   
-# TEXT5: 34 бита -> 6 символов base-42 (алфавит JT65-подобный).  
-# TODO: сверить с jtty_source_encoding.txt — порядок/алфавит.  
-TEXT5_ALPHA = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ +-./?"  
-TEXT5_BASE  = len(TEXT5_ALPHA)   # 42  
-TEXT5_LEN   = 6  
+# TEXT5 (jtty_source_encoding.txt): биты 1-30 = 5 символов по 6 бит  
+# в порядке передачи, биты 31-32 = '11', бит 33 = reserved 0, бит 34 = EOM.  
+JTTY_ALPHABET = ("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"  
+                 " +-./?!\"#$%,&*()_'=[]{}<>|:;")   # 64 символа  
+TEXT5_LEN = 5  
   
   
 def _parity(x):  
@@ -130,8 +130,9 @@ class JttyDecoder:
             for code in range(4):  
                 met[t, code] = seq[t][BITS2TONE[code]]  
   
-        tb = np.zeros((2 * N_DATA, NSTATES), dtype=np.int16)  # traceback: предок  
-        metric = np.zeros(NSTATES, dtype=np.float64)        # старт: все состояния  
+        # traceback: tb[t, s] = предок состояния s на шаге t  
+        tb = np.zeros((2 * N_DATA, NSTATES), dtype=np.int16)  
+        metric = np.zeros(NSTATES, dtype=np.float64)   # все старты равновероятны  
   
         for t in range(2 * N_DATA):  
             nm = np.full(NSTATES, -np.inf)  
@@ -143,16 +144,23 @@ class JttyDecoder:
                     m = metric[s] + met[t, _TRE_OUT[s, b]]  
                     if m > nm[ns]:  
                         nm[ns] = m  
-                        tb[t, ns] = s          # предок-состояние для traceback  
+                        tb[t, ns] = s  
             metric = nm  
   
-        # traceback от лучшего конечного состояния  
-        s = int(np.argmax(metric))  
-        bits = np.zeros(2 * N_DATA, dtype=np.int8)  
-        for t in range(2 * N_DATA - 1, -1, -1):  
-            bits[t] = s & 1          # входной бит = LSB next-состояния  
-            s = int(tb[t, s])        # предок  
-        return bits[N_DATA:]         # второй проход = чистый  
+        # tail-biting: перебираем ВСЕ стартовые состояния, traceback  
+        # должен замкнуться на то же состояние (как в tbcc.f90)  
+        order = np.argsort(metric)[::-1]          # финалы по убыванию метрики  
+        for s0 in order:  
+            s = int(s0)  
+            bits = np.zeros(2 * N_DATA, dtype=np.int8)  
+            ok = True  
+            for t in range(2 * N_DATA - 1, -1, -1):  
+                bits[t] = s & 1                  # входной бит = LSB next  
+                s = int(tb[t, s])  
+            if s != int(s0):                     # путь не замкнулся — не тот  
+                continue  
+            return bits[N_DATA:]                 # второй проход = чистый  
+        return None                              # ни один путь не замкнулся  
   
     # -- CRC-12 ---------------------------------------------------------------  
     @staticmethod  
@@ -174,14 +182,18 @@ class JttyDecoder:
     # -- TEXT5 ----------------------------------------------------------------  
     @staticmethod  
     def _unpack_text5(bits):  
-        v = 0  
-        for i in range(PAYLOAD_BITS):  
-            v = (v << 1) | int(bits[i])  
+        if not any(int(b) for b in bits[:32]):   # нулевое слово — sentinel  
+            return ''  
+        if int(bits[30]) != 1 or int(bits[31]) != 1:   # биты 31-32 != '11'  
+            return ''                            # не TEXT5-атом  
+        n30 = 0  
+        for i in range(30):  
+            n30 = (n30 << 1) | int(bits[i])  
         chars = []  
-        for _ in range(TEXT5_LEN):  
-            v, r = divmod(v, TEXT5_BASE)  
-            chars.append(TEXT5_ALPHA[r] if r < TEXT5_BASE else '?')  
-        return ''.join(reversed(chars)).strip()  
+        for j in range(TEXT5_LEN):               # первый символ = старшие 6 бит  
+            idx = (n30 >> (6 * (TEXT5_LEN - 1 - j))) & 0x3F  
+            chars.append(JTTY_ALPHABET[idx])  
+        return ''.join(chars).rstrip()  
   
     # -- основной вход ---------------------------------------------------------  
     def process(self, block):  
@@ -198,7 +210,7 @@ class JttyDecoder:
             pk.mean() / (np.median(data_e) + 1e-12) + 1e-12))  
   
         bits = self._wava(data_e)  
-        if not self._crc12(bits):  
+        if bits is None or not self._crc12(bits):  
             logger.emit("JTTY_CRC_FAIL", sync=self.sync_score,  
                         snr=f"{self.snr_db:.1f}")  
             return ''  
