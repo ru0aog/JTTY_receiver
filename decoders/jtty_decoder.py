@@ -52,6 +52,22 @@ for _s in range(NSTATES):
         _TRE_NEXT[_s, _b] = reg & 0x1FF  
         _TRE_OUT[_s, _b] = (_parity(reg & G0) << 1) | _parity(reg & G1)  
   
+# --- обратный треллис для векторного Витерби (как tbcc.f90) -------------------  
+# Для финального состояния s предки: s>>1 (dropped=0) и (s>>1)|256 (dropped=1).  
+# Тон перехода считается по 10-битному регистру: состояние + dropped-бит.  
+_PREV0 = np.arange(NSTATES, dtype=np.int32) >> 1          # предок, dropped=0  
+_PREV1 = _PREV0 | (1 << 8)                                # предок, dropped=1  
+_TONE0 = np.zeros(NSTATES, dtype=np.int8)                 # тон при dropped=0  
+_TONE1 = np.zeros(NSTATES, dtype=np.int8)                 # тон при dropped=1  
+for _s in range(NSTATES):  
+    for _d in range(2):  
+        reg = _s | (_d << 9)                              # 10-битный регистр  
+        _tone = BITS2TONE[(_parity(reg & G0) << 1) | _parity(reg & G1)]  
+        if _d:  
+            _TONE1[_s] = _tone  
+        else:  
+            _TONE0[_s] = _tone  
+  
   
 class JttyDecoder:  
     """Потоковый JTTY-декодер. process(block) -> str (может быть '')."""  
@@ -135,40 +151,42 @@ class JttyDecoder:
         return [q[i + 4 * j] for j in range(N_SYM)]  
   
     # -- WAVA (circular Viterbi, порт tbcc.f90) --------------------------------  
+    # -- WAVA (circular Viterbi, порт tbcc.f90) --------------------------------  
+    WAVA_STARTS = 64        # топ-N стартовых состояний (list_wava_optimized)  
+  
+    def _viterbi(self, met, metric):  
+        """Один векторный прогон Витерби по 92 символам.  
+        met: (92,4) энергии тонов; metric: (512,) начальные метрики.  
+        Возвращает (metric, tb) — финальные метрики и traceback-предков."""  
+        tb = np.zeros((2 * N_DATA, NSTATES), dtype=np.int16)  
+        for t in range(2 * N_DATA):  
+            e = met[t]  
+            m0 = metric[_PREV0] + e[_TONE0]   # путь через dropped=0  
+            m1 = metric[_PREV1] + e[_TONE1]   # путь через dropped=1  
+            use1 = m1 > m0  
+            metric = np.where(use1, m1, m0)  
+            tb[t] = np.where(use1, _PREV1, _PREV0)  
+        return metric, tb  
+  
     def _wava(self, sym_e):  
         """sym_e: (46,4) энергии тонов.  
-        Per-start-state Viterbi как в tbcc.f90: для каждого стартового  
-        состояния s0 метрика инициализируется только в s0 (остальные -inf),  
-        прогон по 92 символам (2 прохода), traceback должен замкнуться на s0.  
+        Как tbcc.f90: сначала общий прогон (все состояния равны) -> топ-N  
+        финальных состояний как кандидаты стартов; затем per-start-state  
+        прогоны с инициализацией только в s0 и проверкой замыкания.  
         Возвращает список (metric, bits) кандидатов по убыванию метрики."""  
-        # метрика перехода: 2-битный код -> тон -> энергия  
-        met = np.zeros((2 * N_DATA, 4), dtype=np.float64)  
         seq = np.concatenate([sym_e, sym_e])           # 92 символа (2 прохода)  
-        for t in range(2 * N_DATA):  
-            for code in range(4):  
-                met[t, code] = seq[t][BITS2TONE[code]]  
+  
+        # проход 0: все состояния допустимы -> топ-N финалов = кандидаты s0  
+        m0, _ = self._viterbi(seq, np.zeros(NSTATES))  
+        starts = np.argsort(m0)[-self.WAVA_STARTS:][::-1]  
   
         candidates = []  
-        for s0 in range(NSTATES):  
-            # метрика: только стартовое состояние допустимо (tbcc.f90)  
+        for s0 in starts:  
+            s0 = int(s0)  
             metric = np.full(NSTATES, -np.inf)  
             metric[s0] = 0.0  
-            tb = np.zeros((2 * N_DATA, NSTATES), dtype=np.int16)  
+            metric, tb = self._viterbi(seq, metric)  
   
-            for t in range(2 * N_DATA):  
-                nm = np.full(NSTATES, -np.inf)  
-                for s in range(NSTATES):  
-                    if metric[s] == -np.inf:  
-                        continue  
-                    for b in range(2):  
-                        ns = _TRE_NEXT[s, b]  
-                        m = metric[s] + met[t, _TRE_OUT[s, b]]  
-                        if m > nm[ns]:  
-                            nm[ns] = m  
-                            tb[t, ns] = s  
-                metric = nm  
-  
-            # traceback от лучшего финала; путь обязан замкнуться на s0  
             s = int(np.argmax(metric))  
             if s != s0:  
                 continue                        # лучший путь не вернулся в s0  
