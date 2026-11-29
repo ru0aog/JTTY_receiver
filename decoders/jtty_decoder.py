@@ -325,8 +325,17 @@ class JttyDecoder:
             target = self._frame_start - k * period  
             for h_start, h_e in self._frame_hist:  
                 if abs(h_start - target) <= tol:  
+                    # match-гейт: усредняем только если argmax-тоны  
+                    # совпадают >=80% — иначе это другой кадр посылки  
+                    # (соседний, delta=236) или шум, и усреднение  
+                    # размоет метрики -> CRC_FAIL  
+                    match = float(np.mean(  
+                        data_e.argmax(axis=1) == h_e.argmax(axis=1)))  
+                    if match < 0.8:  
+                        continue  
                     data_e = (data_e + h_e) / 2.0  
-                    logger.emit("JTTY_ACCUM", k=k, delta=self._frame_start - h_start)  
+                    logger.emit("JTTY_ACCUM", k=k, match=f"{match:.2f}",  
+                                delta=self._frame_start - h_start)  
                     break  
             else:  
                 continue  
