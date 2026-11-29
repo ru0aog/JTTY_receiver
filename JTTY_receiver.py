@@ -10,6 +10,7 @@ from diagnostics import logger
 from audio.audio_source import AudioSource  
 from scanner.scanner import Scanner  
 from tracking.signal_manager import SignalManager  
+from tracking.signal_track import SignalTrack  
   
 # ---------------------------------------------------------------------------  
 # Декодеры — заглушки (этапы 5–8 плана V2)  
@@ -34,10 +35,10 @@ def classify(track, sp):
   
 def make_decoder(track):  
     if track.mode == 'CW':  
-        return CwDecoder(track.center_hz)  
+        return CwDecoder(track.peak_hz)  
     if track.mode in ('RTTY', 'JTTY'):  
         cls = JttyDecoder if track.mode == 'JTTY' else RttyDecoder  
-        return cls(track.center_hz + 85, track.center_hz - 85)  
+        return cls(track.peak_hz + 85, track.peak_hz - 85)  
     return None  
   
 # ---------------------------------------------------------------------------  
@@ -50,6 +51,7 @@ class DspWorker(threading.Thread):
         self.scanner = Scanner()  
         self.manager = SignalManager()  
         self._stop_event = threading.Event()  
+        self._classified = set()   # track_id, для которых уже звали classify  
   
     def run(self):  
         while not self._stop_event.is_set():  
@@ -58,8 +60,14 @@ class DspWorker(threading.Thread):
                 continue  
             candidates = self.scanner.feed(blk)  
             tracks = self.manager.update(candidates)  
+            alive = {t.id for t in tracks}  
+            self._classified &= alive  
             for t in tracks:  
-                if t.mode is None:  
+                # классификация — один раз при переходе в active,  
+                # а не на каждом блоке  
+                if (t.mode is None and t.state == SignalTrack.ACTIVE  
+                        and t.id not in self._classified):  
+                    self._classified.add(t.id)  
                     classify(t, self.scanner.get_spectrum())  
                     if t.mode:  
                         t.decoder = make_decoder(t)  
@@ -68,7 +76,7 @@ class DspWorker(threading.Thread):
                 if t.decoder:  
                     t.text = (t.text + t.decoder.process(blk))[-4096:]  
             self._emit("frame", spectrum=self.scanner.get_spectrum(),  
-                       tracks=[(t.id, t.center_hz, t.snr_db,  
+                       tracks=[(t.id, t.peak_hz, t.bandwidth_hz, t.snr_db,  
                                 t.mode, t.state, t.text) for t in tracks])  
   
     def _emit(self, event, **data):  
@@ -115,10 +123,10 @@ class WaterfallUI:
   
     def update_lanes(self, tracks):  
         self.lanes.delete('1.0', 'end')  
-        for tid, f, snr, mode, state, text in tracks[:config.MAX_LANES]:  
+        for tid, f, bw, snr, mode, state, text in tracks[:config.MAX_LANES]:  
             self.lanes.insert('end',  
                 f"#{tid:<3} {(mode or '...'):<4} {f:>7.1f} Hz "  
-                f"{snr:>5.1f} dB {state:<9} {text}\n")  
+                f"bw{bw:>5.0f} {snr:>5.1f} dB {state:<9} {text}\n")  
   
     def poll(self):  
         try:  

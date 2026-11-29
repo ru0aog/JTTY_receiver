@@ -1,0 +1,14 @@
+
+
+Принудительно забрать изменения с гитхаб
+git reset --hard HEAD
+git clean -fd
+git pull origin main
+
+Пересборка exe
+.\build_exe.bat
+
+Залить локальные изменения на GitHub
+git add .
+git commit -m "Update"
+git push origin main

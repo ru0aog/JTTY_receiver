@@ -5,9 +5,12 @@ from diagnostics import logger
 from tracking.signal_track import SignalTrack  
 from tracking.association import associate  
   
+TRACK_UPDATED_INTERVAL = 1.0   # TRACK_UPDATED не чаще раза в секунду на трек  
+  
 class SignalManager:  
     def __init__(self):  
         self.tracks = []  
+        self._last_upd_log = {}   # track_id -> monotonic последнего TRACK_UPDATED  
   
     def update(self, candidates):  
         now = time.monotonic()  
@@ -21,8 +24,12 @@ class SignalManager:
                             frequency=track.center_hz,  
                             snr=track.snr_db, state=track.state)  
             else:  
-                logger.emit("TRACK_UPDATED", track_id=track.id,  
-                            frequency=track.center_hz, snr=track.snr_db)  
+                # троттлинг: иначе ~15 событий/с на каждый трек  
+                last = self._last_upd_log.get(track.id, 0.0)  
+                if now - last >= TRACK_UPDATED_INTERVAL:  
+                    self._last_upd_log[track.id] = now  
+                    logger.emit("TRACK_UPDATED", track_id=track.id,  
+                                frequency=track.center_hz, snr=track.snr_db)  
   
         for cand in new_cands:  
             t = SignalTrack(cand)  
@@ -46,4 +53,8 @@ class SignalManager:
         # LOST-треки удаляем сразу после события (восстановление — через  
         # повторное обнаружение рядом, реализуется позже)  
         self.tracks = [t for t in kept if t.state != SignalTrack.LOST]  
+        # чистим кэш троттлинга от удалённых треков  
+        alive = {t.id for t in self.tracks}  
+        self._last_upd_log = {k: v for k, v in self._last_upd_log.items()  
+                              if k in alive}  
         return self.tracks  
