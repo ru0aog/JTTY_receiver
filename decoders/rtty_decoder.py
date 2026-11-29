@@ -1,130 +1,200 @@
 # decoders/rtty_decoder.py — RTTY-декодер 45.45/170, ITA-2 + МТК-2.  
-# Порт ядра RP2040_audio_dsp src/modes/rtty_rx.cpp (который сам — порт  
-# fldigi rtty.cxx):  
-#   x -> mix(mark)  -> boxcar(Tбит) -> env_m  
-#     -> mix(space) -> boxcar(Tбит) -> env_s -> clipped ATC -> бит-автомат  
-# AFC: dphi между boxcar-суммами на стробах битов, кламп, k=0.25.  
+# Порт src/modes/rtty_rx.cpp (RP2040_audio_dsp) — сам порт FLDigi rtty.cxx.  
+# Тракт: x -> mix(mark) -> boxcar(Tбит) -> env_m  
+#           -> mix(space) -> boxcar(Tбит) -> env_s -> clipped ATC v3 -> бит-автомат.  
 import numpy as np  
 import config  
-from decoders.baudot import BaudotDecoder  
+from decoders.baudot import BAUDOT_LTRS, BAUDOT_FIGS, BAUDOT_RUS  
   
-# --- параметры (в config.py при необходимости переопределить) ---  
-RTTY_BAUD       = getattr(config, 'RTTY_BAUD', 45.45)  
-RTTY_SHIFT      = getattr(config, 'RTTY_SHIFT', 170.0)  
-RTTY_STOP_BITS  = getattr(config, 'RTTY_STOP_BITS', 1.5)  
-AFC_CLAMP_HZ    = getattr(config, 'RTTY_AFC_CLAMP_HZ', 22.7)  
-AFC_GAIN        = getattr(config, 'RTTY_AFC_GAIN', 0.25)  
-  
-_IDLE, _START, _DATA, _STOP = 0, 1, 2, 3  
+LTRS, FIGS = 0x1B, 0x1F   # shift-коды ITA-2  
   
   
 class RttyDecoder:  
-    """Декодер одного RTTY-канала.  
-    mark_hz/space_hz — частоты тонов (mark — верхний, как в rtty_rx.cpp).  
-    input_rate — частота дискретизации входных блоков (контракт DecoderBase).  
-    process(block) -> str: декодированные символы за блок."""  
-  
-    def __init__(self, mark_hz, space_hz, input_rate=config.FS, rus=False):  
+    def __init__(self, mark_hz, space_hz, input_rate=config.FS,  
+                 baud=config.RTTY_BAUD, rus=False, reverse=False):  
         self.fs = input_rate  
-        self.mark_hz = float(mark_hz)  
-        self.space_hz = float(space_hz)  
-        self.baud = RTTY_BAUD  
-        self.bit_len = self.fs / self.baud          # отсчётов на бит  
-        self.box_len = max(1, int(round(self.bit_len)))  
+        self.baud = baud  
+        self.bit_len = self.fs / baud          # отсчётов на бит (~352 при 16k/45.45)  
+        self.mark_hz = mark_hz  
+        self.space_hz = space_hz  
+        self.rus = rus  
+        self.rev = reverse                     # инверсия mark/space (LSB-приём)  
   
-        # NCO для mark и space  
-        self._ph_m = 0.0  
-        self._ph_s = 0.0  
-        self._dph_m = 2.0 * np.pi * self.mark_hz / self.fs  
-        self._dph_s = 2.0 * np.pi * self.space_hz / self.fs  
+        # --- миксеры (комплексный гетеродин на каждый тон) ---  
+        t = np.arange(self.fs, dtype=np.float64)   # фаза по модулю fs  
+        self._mix_m = np.exp(-2j * np.pi * mark_hz * t / self.fs)  
+        self._mix_s = np.exp(-2j * np.pi * space_hz * t / self.fs)  
+        self._ph_m = 0  
+        self._ph_s = 0  
   
-        # boxcar-буферы (кольцевые суммы длиной bit_len)  
-        self._bx_m = np.zeros(self.box_len, dtype=np.complex128)  
-        self._bx_s = np.zeros(self.box_len, dtype=np.complex128)  
-        self._bx_i = 0  
+        # --- boxcar-фильтры длиной в бит ---  
+        self._box_len = int(round(self.bit_len))  
+        self._buf_m = np.zeros(self._box_len, dtype=np.complex128)  
+        self._buf_s = np.zeros(self._box_len, dtype=np.complex128)  
         self._sum_m = 0j  
         self._sum_s = 0j  
+        self._box_i = 0  
   
-        # бит-автомат  
-        self._state = _IDLE  
-        self._bitpos = 0.0          # фаза внутри бита, отсчёты  
+        # --- трекеры уровней (clipped ATC v3) ---  
+        self.mark_env = 0.0      # пиковая огибающая mark  
+        self.space_env = 0.0     # пиковая огибающая space  
+        self.noise_floor = 0.0   # шумовой фон (медленный минимум)  
+        self._v3 = 0.0           # отфильтрованная метрика mark-space  
+  
+        # --- бит-автомат на сдвиговом регистре ---  
+        self._bit_buf = 0        # последние 2*bit_len решений (1=mark)  
+        self._bit_cnt = 0        # отсчётов с последнего решения  
+        self._bitpos = 0         # позиция строба внутри бита  
+        self._state = 'idle'     # idle -> start -> data -> stop  
         self._nbits = 0  
-        self._shiftreg = 0  
-        self._prev_sym = 0j         # предыдущий строб для ATC/AFC  
+        self._char = 0  
+        self._shift = LTRS  
   
-        self.baudot = BaudotDecoder(rus=rus)  
-        self.freq_offset = 0.0      # оценка смещения для AFC -> SignalManager  
+        # --- сквелч ---  
+        self.squelch_open = False  
+        self._sq_cnt = 0  
+  
+        # --- AFC ---  
+        self.freq_offset = 0.0   # оценка смещения, Гц (для AFC в менеджере)  
+        self._afc_acc = 0.0  
+        self._afc_n = 0  
   
     # ------------------------------------------------------------------  
-    def _retune(self):  
-        self._dph_m = 2.0 * np.pi * (self.mark_hz + self.freq_offset) / self.fs  
-        self._dph_s = 2.0 * np.pi * (self.space_hz + self.freq_offset) / self.fs  
+    def _levels(self, env_m, env_s):  
+        """Трекеры пиков/фона + clipped ATC v3. Порт строк 232-254 rtty_rx.cpp."""  
+        # пики: быстрая атака, медленный спад  
+        self.mark_env = max(env_m, self.mark_env * 0.995)  
+        self.space_env = max(env_s, self.space_env * 0.995)  
+        peak = max(self.mark_env, self.space_env, 1e-9)  
+        # фон: медленно вверх, быстро вниз  
+        lo = min(env_m, env_s)  
+        self.noise_floor = (min(self.noise_floor + peak * 1e-5, lo)  
+                            if self.noise_floor < lo else lo)  
+        # нормированная разность, клипп [-1, 1]  
+        span = max(peak - self.noise_floor, 1e-9)  
+        v = (env_m - env_s) / span  
+        v = max(-1.0, min(1.0, v))  
+        # ATC: быстрая атака к знаку, медленный возврат — устойчиво к QSB  
+        k = 0.35 if abs(v) > abs(self._v3) else 0.05  
+        self._v3 += (v - self._v3) * k  
+        return self._v3  
   
-    def _boxcar(self, x_m, x_s):  
-        """Один отсчёт через boxcar-фильтры mark/space -> (env_m, env_s, sym)."""  
-        i = self._bx_i  
-        self._sum_m += x_m - self._bx_m[i]  
-        self._sum_s += x_s - self._bx_s[i]  
-        self._bx_m[i] = x_m  
-        self._bx_s[i] = x_s  
-        self._bx_i = (i + 1) % self.box_len  
-        env_m = abs(self._sum_m) / self.box_len  
-        env_s = abs(self._sum_s) / self.box_len  
-        return env_m, env_s, self._sum_m - self._sum_s  
+    def _is_mark(self):  
+        """Решение по метрике с учётом инверсии."""  
+        b = self._v3 > 0.0  
+        return (not b) if self.rev else b  
   
-    def _afc(self, sym):  
-        """dphi между стробами -> поправка частоты (кламп, k=0.25)."""  
-        dphi = np.angle(sym * np.conj(self._prev_sym))  
-        df = dphi * self.baud / (2.0 * np.pi)  
-        df = max(-AFC_CLAMP_HZ, min(AFC_CLAMP_HZ, df))  
-        self.freq_offset = (1.0 - AFC_GAIN) * self.freq_offset + AFC_GAIN * df  
-        self._retune()  
+    def _bit_machine(self, out):  
+        """Бит-автомат: старт по фронту mark->space, строб середины бита.  
+        Порт строк 152-209 rtty_rx.cpp."""  
+        bit = 1 if self._is_mark() else 0  
+        self._bit_buf = ((self._bit_buf << 1) | bit) & 0x3FFFFF  
+        self._bit_cnt += 1  
+        bl = self.bit_len  
   
-    def _bit(self, mark):  
-        """Бит-автомат IDLE->START->DATA->STOP, LSB-first."""  
-        if self._state == _IDLE:  
-            if not mark:                       # старт-бит (space)  
-                self._state = _DATA  
+        if self._state == 'idle':  
+            # фронт mark->space: ...111000 в регистре  
+            if (self._bit_buf & 0x7) == 0 and ((self._bit_buf >> 3) & 0x7) == 0x7:  
+                self._state = 'start'  
+                self._bitpos = self._bit_cnt - int(1.5 * bl)  # фаза от фронта  
+                self._bit_cnt = 0  
+            return  
+  
+        self._bitpos += 1  
+        if self._bitpos < bl / 2:      # ждём середину бита  
+            return  
+        self._bitpos = 0  
+  
+        if self._state == 'start':  
+            if bit == 0:               # подтверждённый старт-бит  
+                self._state = 'data'  
                 self._nbits = 0  
-                self._shiftreg = 0  
-            return ''  
-        if self._state == _DATA:  
-            if mark:  
-                self._shiftreg |= (1 << self._nbits)  
+                self._char = 0  
+            else:  
+                self._state = 'idle'   # ложный фронт  
+            return  
+  
+        if self._state == 'data':  
+            self._char |= bit << self._nbits   # LSB-first  
             self._nbits += 1  
             if self._nbits >= 5:  
-                self._state = _STOP  
+                self._state = 'stop'  
+            return  
+  
+        if self._state == 'stop':  
+            if bit == 1:               # валидный стоп — символ принят  
+                out.append(self._decode_char(self._char))  
+                # AFC: накопить фазу mark-суммы для оценки смещения  
+                self._afc_acc += np.angle(self._sum_m)  
+                self._afc_n += 1  
+            self._state = 'idle'  
+  
+    def _decode_char(self, code):  
+        if code == LTRS:  
+            self._shift = LTRS  
             return ''  
-        if self._state == _STOP:  
-            self._state = _IDLE  
-            if mark:                           # стоп-бит валиден  
-                return self.baudot.decode(self._shiftreg)  
+        if code == FIGS:  
+            self._shift = FIGS  
             return ''  
-        return ''  
+        if self.rus and self._shift == FIGS:  
+            ch = BAUDOT_RUS[code]  
+        else:  
+            ch = (BAUDOT_FIGS if self._shift == FIGS else BAUDOT_LTRS)[code]  
+        return ch if ch else ''  
+  
+    def _squelch(self):  
+        """Сквелч по размаху пиков над фоном. Порт строк 257-262."""  
+        peak = max(self.mark_env, self.space_env)  
+        open_thr = self.noise_floor * 4.0    # ~12 дБ  
+        close_thr = self.noise_floor * 2.5   # ~8 дБ, гистерезис  
+        if not self.squelch_open and peak > open_thr:  
+            self._sq_cnt += 1  
+            if self._sq_cnt > int(0.3 * self.fs):   # 300 мс уверенного тона  
+                self.squelch_open = True  
+        elif self.squelch_open and peak < close_thr:  
+            self._sq_cnt += 1  
+            if self._sq_cnt > int(1.0 * self.fs):   # 1 с провала — закрыть  
+                self.squelch_open = False  
+                self._state = 'idle'  
+        else:  
+            self._sq_cnt = 0  
   
     # ------------------------------------------------------------------  
     def process(self, block):  
         x = np.asarray(getattr(block, 'samples', block), dtype=np.float64)  
         n = len(x)  
-        t = np.arange(n)  
+        idx = np.arange(n)  
   
-        # mix на mark и space (квадратурные NCO)  
-        lo_m = np.exp(-1j * (self._ph_m + self._dph_m * t))  
-        lo_s = np.exp(-1j * (self._ph_s + self._dph_s * t))  
-        self._ph_m = (self._ph_m + self._dph_m * n) % (2.0 * np.pi)  
-        self._ph_s = (self._ph_s + self._dph_s * n) % (2.0 * np.pi)  
+        # mix на mark и space с непрерывной фазой (индексы по модулю fs)  
+        im = (self._ph_m + idx) % self.fs  
+        isp = (self._ph_s + idx) % self.fs  
+        bb_m = x * self._mix_m[im]  
+        bb_s = x * self._mix_s[isp]  
+        self._ph_m = int(im[-1] + 1) % self.fs  
+        self._ph_s = int(isp[-1] + 1) % self.fs  
   
         out = []  
         for k in range(n):  
-            env_m, env_s, sym = self._boxcar(x[k] * lo_m[k], x[k] * lo_s[k])  
-            self._bitpos += 1.0  
-            if self._bitpos >= self.bit_len:   # строб в середине бита  
-                self._bitpos -= self.bit_len  
-                mark = env_m > env_s           # clipped ATC -> hard bit  
-                self._afc(sym)  
-                self._prev_sym = sym  
-                ch = self._bit(mark)  
-                if ch:  
-                    out.append(ch)  
+            # boxcar: вычесть старый отсчёт, добавить новый  
+            self._sum_m += bb_m[k] - self._buf_m[self._box_i]  
+            self._sum_s += bb_s[k] - self._buf_s[self._box_i]  
+            self._buf_m[self._box_i] = bb_m[k]  
+            self._buf_s[self._box_i] = bb_s[k]  
+            self._box_i = (self._box_i + 1) % self._box_len  
+  
+            env_m = abs(self._sum_m) / self._box_len  
+            env_s = abs(self._sum_s) / self._box_len  
+  
+            self._levels(env_m, env_s)  
+            self._squelch()  
+            if self.squelch_open:  
+                self._bit_machine(out)  
+  
+        # AFC: средняя фаза mark-суммы -> смещение частоты  
+        if self._afc_n > 0:  
+            dphi = self._afc_acc / self._afc_n  
+            self.freq_offset = dphi * self.fs / (2 * np.pi * self._box_len)  
+            self._afc_acc = 0.0  
+            self._afc_n = 0  
+  
         return ''.join(out)  
-    

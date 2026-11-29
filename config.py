@@ -67,4 +67,4 @@ PEAK_MAX_BW_HZ    = 500        # области шире — не сигнал (
 # --- FIXED CHANNEL (отладка без автопоиска) ----------------------------------  
 FIXED_MODE        = True       # True — один канал на FIXED_FREQ, сканер off  
 FIXED_FREQ        = 1000.0     # центральная частота канала, Гц  
-FIXED_DECODE      = 'CW'       # 'CW' или 'RTTY'  
+FIXED_DECODE      = 'RTTY'       # 'CW' или 'RTTY'  

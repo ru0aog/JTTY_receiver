@@ -113,8 +113,12 @@ class DspWorker(threading.Thread):
   
                 if self.fixed_dec is not None:  
                     # FIXED_MODE: один канал, без трекера и классификации  
-                    self.fixed_text = (getattr(self, 'fixed_text', '') +  
-                                       self.fixed_dec.process(samples))[-4096:]  
+                    try:  
+                        self.fixed_text = (self.fixed_text +  
+                                           self.fixed_dec.process(samples))[-4096:]  
+                    except Exception as e:  
+                        logger.emit("DECODER_ERROR", level="ERROR",  
+                                    details=repr(e))  
                     self._emit("frame", spectrum=sp, tracks=[(  
                         0, float(config.FIXED_FREQ), 0.0, 0.0,  
                         getattr(config, 'FIXED_DECODE', 'CW'), 'active',  
