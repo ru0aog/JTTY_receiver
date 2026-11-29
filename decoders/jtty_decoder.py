@@ -393,15 +393,35 @@ class JttyDecoder:
                 break    
         return out    
 
-    def _derotate(self, data_z, frame_start):  
-        """Привести фазы z к опоре sample 0: z' = z * exp(-j*w*n0).  
-        Метрика m посчитана на окне, начинающемся с сэмпла m*hop;  
-        символ t кадра = метрика frame_start + 4*(N_SYNC + t)."""  
-        idx = frame_start + 4 * (N_SYNC + np.arange(N_DATA))   # (46,)  
-        n0 = idx * self.hop                                     # (46,)  
-        ph = np.exp(-2j * np.pi *  
-                   np.outer(n0, self.freqs) / self.fs)          # (46,4)  
-        return data_z * ph  
+    def _derotate(self, data_z, frame_start, df=0.0):    
+        """Привести фазы z к опоре sample 0: z' = z * exp(-j*w*n0).    
+        Метрика m посчитана на окне, начинающемся с сэмпла m*hop;    
+        символ t кадра = метрика frame_start + 4*(N_SYNC + t).    
+        df — смещение частоты сигнала (fpk из референса): тоны    
+        фактически на f_k + df, дераотация по реальной частоте."""    
+        idx = frame_start + 4 * (N_SYNC + np.arange(N_DATA))   # (46,)    
+        n0 = idx * self.hop                                     # (46,)    
+        ph = np.exp(-2j * np.pi *    
+                   np.outer(n0, np.array(self.freqs) + df) / self.fs)    
+        return data_z * ph    
+
+    def _est_df(self, sync_z, frame_start):  
+        """Смещение частоты по фазам sync-символов (аналог fpk из  
+        sync-shifted спектра в jtty_decode.f90).  
+        Дераотируем z ожидаемого тона к опоре sample 0 — остаточная фаза  
+        растёт как 2*pi*df*n0; df = наклон фазы по времени."""  
+        n0 = (frame_start + 4 * np.arange(N_SYNC)) * self.hop   # (13,)  
+        t = np.array(SYNC)  
+        f = np.array(self.freqs)[t]                              # (13,)  
+        z = sync_z[np.arange(N_SYNC), t]                         # ожид. тоны  
+        ph = np.angle(z * np.exp(-2j * np.pi * n0 * f / self.fs))  
+        ph = np.unwrap(ph)  
+        # линейная регрессия ph ~ n0 -> df (взвешенная по |z|)  
+        w = np.abs(z)  
+        n0c = n0 - (w * n0).sum() / w.sum()  
+        phc = ph - (w * ph).sum() / w.sum()  
+        slope = (w * n0c * phc).sum() / ((w * n0c ** 2).sum() + 1e-12)  
+        return float(slope * self.fs / (2 * np.pi))              # Гц  
 
     def _list_bits(self, key):  
         """Распаковать packed-ключ в 46 бит для _crc12/_unpack_text5.  
@@ -426,15 +446,15 @@ class JttyDecoder:
         """Забирает кадры из _frame_q, гоняет WAVA+CRC, текст -> _out."""  
         while not self._stop.is_set():  
             try:  
-                data_e, snr_db, sync_score, frame_start = \
-                    self._frame_q.get(timeout=0.2)  
+                data_e, snr_db, sync_score, frame_start, df = \
+                    self._frame_q.get(timeout=0.2)    
             except queue.Empty:  
                 continue  
             try:  
                 text = ''  
                 if self._decoder == 'list':  
-                    if self._coh_metric:  
-                        data_e = self._derotate(data_e, frame_start)  
+                    if self._coh_metric:    
+                        data_e = self._derotate(data_e, frame_start, df)    
                     list_cands = [(m, self._list_bits(k))  
                                   for m, k in self._list_wava(data_e)]  
                     # отладка: есть ли правильное слово среди кандидатов —  
@@ -518,15 +538,19 @@ class JttyDecoder:
         if frame is None:    
             return self._pop_out()     # слить готовый текст из worker'а  
   
-        data_z = np.array(frame[N_SYNC:])               # (46,4) комплексные  
-        data_e = np.abs(data_z) ** 2                    # энергии для SNR/argmax  
+        data_z = np.array(frame[N_SYNC:])               # (46,4) комплексные    
+        data_e = np.abs(data_z) ** 2                    # энергии для SNR/argmax    
+        # смещение частоты по фазам sync (fpk из референса) —    
+        # нужно когерентной метрике: без учёта df фаза убегает на df*Т    
+        df = self._est_df(np.array(frame[:N_SYNC]), self._frame_start) \
+            if self._coh_metric else 0.0    
         # SNR: пиковая тон-энергия vs медиана (как pt/pn в референсе)  
         pk = data_e.max(axis=1)  
         self.snr_db = float(10 * np.log10(  
             pk.mean() / (np.median(data_e) + 1e-12) + 1e-12))  
         # контроль: argmax-тоны всех 46 data-символов до WAVA  
-        logger.emit("JTTY_FRAME", snr=self.snr_db,  
-                    tones=''.join(str(int(t)) for t in data_e.argmax(axis=1)))  
+        logger.emit("JTTY_FRAME", snr=self.snr_db, df=round(df, 2),    
+                    tones=''.join(str(int(t)) for t in data_e.argmax(axis=1)))    
   
         # SNR-гейт: не гонять WAVA на заведомом мусоре.  
         if self.snr_db < getattr(config, 'JTTY_SNR_GATE_DB', 3.0):  
@@ -560,8 +584,8 @@ class JttyDecoder:
         # кадр -> worker; при переполнении очереди кадр отбрасывается,  
         # а не копит отставание от реального времени  
         try:  
-            self._frame_q.put_nowait(  
-                (data_z, self.snr_db, self.sync_score, self._frame_start))  
+            self._frame_q.put_nowait(    
+                (data_z, self.snr_db, self.sync_score, self._frame_start, df))    
             # помечаем весь кадр СРАЗУ — иначе sync на соседних позициях  
             # (3-4 хита на кадр) поставит дубли в очередь до того, как  
             # worker успеет декодировать и пометить _last_frame_end  
