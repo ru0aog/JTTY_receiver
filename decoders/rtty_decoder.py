@@ -7,7 +7,10 @@ import config
 from diagnostics import logger  
 from decoders.baudot import BAUDOT_LTRS, BAUDOT_FIGS, BAUDOT_RUS  
   
-LTRS, FIGS = 0x1F, 0x1B   # shift-коды ITA-2: LTRS=31, FIGS=27  
+LTRS, FIGS, BLANK = 0x1F, 0x1B, 0x00   # shift-коды ITA-2 + blank  
+# регистры: LTRS — латиница, FIGS — цифры, RUS — русский (МТК-2);  
+# в референсе blank-код переводит автомат в RUS-регистр  
+RUS = -1  
   
   
 class RttyDecoder:  
@@ -41,7 +44,10 @@ class RttyDecoder:
         # --- трекеры уровней (clipped ATC v3) ---  
         self.mark_env = 0.0      # пиковая огибающая mark  
         self.space_env = 0.0     # пиковая огибающая space  
-        self.noise_floor = 0.0   # шумовой фон (медленный минимум)  
+        # стартовый фон — не 0: при 0 сквелч открывается мгновенно    
+        # (peak/1e-9 = inf). 1e-3 — типичный уровень шума АЦП, трекер    
+        # быстро подстроится (быстрый спад в _levels)    
+        self.noise_floor = 1e-3    
         self._v3 = 0.0           # отфильтрованная метрика mark-space  
         self._dc = 0.0           # DC-трекер входа (референс ~строка 230)  
   
@@ -142,17 +148,21 @@ class RttyDecoder:
                 self._state = 'stop'  
             return  
   
-        if self._state == 'stop':  
-            if sbit == 1:              # валидный стоп — символ принят  
-                out.append(self._decode_char(self._char))  
-                # AFC: приращение фазы mark-суммы за символ -> смещение  
-                ang = np.angle(self._sum_m)  
-                if self._prev_m_ang is not None:  
-                    d = (ang - self._prev_m_ang + np.pi) % (2 * np.pi) - np.pi  
-                    self._afc_acc += d  
-                    self._afc_n += 1  
-                self._prev_m_ang = ang  
-            self._state = 'idle'  
+        if self._state == 'stop':    
+            if sbit == 1:              # валидный стоп — символ принят    
+                out.append(self._decode_char(self._char))    
+                # AFC: приращение фазы mark-суммы за символ -> смещение    
+                ang = np.angle(self._sum_m)    
+                if self._prev_m_ang is not None:    
+                    d = (ang - self._prev_m_ang + np.pi) % (2 * np.pi) - np.pi    
+                    self._afc_acc += d    
+                    self._afc_n += 1    
+                self._prev_m_ang = ang    
+            else:    
+                # framing error: фазовая опора потеряна — следующая    
+                # разность была бы между несвязанными символами    
+                self._prev_m_ang = None    
+            self._state = 'idle'    
   
     def _decode_char(self, code):  
         logger.emit("RTTY_CODE", code=f"{code:05b}", dec=code)  
@@ -162,11 +172,14 @@ class RttyDecoder:
         if code == FIGS:  
             self._shift = FIGS  
             return ''  
-        if self.rus and self._shift == FIGS:  
-            ch = BAUDOT_RUS[code]  
-        else:  
-            ch = (BAUDOT_FIGS if self._shift == FIGS else BAUDOT_LTRS)[code]  
-        return ch if ch else ''  
+        if self.rus and code == BLANK:    
+            self._shift = RUS          # blank -> RUS-регистр (как rtty_rx.cpp)    
+            return ''    
+        if self._shift == RUS:    
+            ch = BAUDOT_RUS[code]    
+        else:    
+            ch = (BAUDOT_FIGS if self._shift == FIGS else BAUDOT_LTRS)[code]    
+        return ch if ch else ''    
   
     def _squelch(self):  
         """Сквелч по отношению пик/фон — порт строк 257-262 rtty_rx.cpp.  
@@ -184,10 +197,11 @@ class RttyDecoder:
             self._bbuf.fill(0)  
             self._bcount = 0  
             self._strobe_in = 0.0  
-            self._prev_m_ang = None  
-            self._afc_hz = 0.0  
-            self._afc_acc = 0.0  
-            self._afc_n = 0  
+            self._prev_m_ang = None    
+            # _afc_hz НЕ сбрасываем: станция та же, подстройка остаётся    
+            # валидной — следующая посылка стартует с уже настроенным AFC    
+            self._afc_acc = 0.0    
+            self._afc_n = 0    
   
     # ------------------------------------------------------------------  
     def process(self, block):  
@@ -232,15 +246,18 @@ class RttyDecoder:
             # автомат работает всегда (как в референсе) — сквелч глушит только вывод  
             self._bit_machine(out if self.squelch_open else self._drop)  
   
-        # AFC: средняя фаза mark-суммы -> смещение частоты -> подстройка  
+        # AFC: средняя фаза mark-суммы -> смещение частоты -> подстройка.    
+        # Только при открытом сквелче — на шуме петля крутит миксеры    
+        # по случайной фазе и уходит в насыщение ±30 Гц    
         if self._afc_n > 0:  
-            dphi = self._afc_acc / self._afc_n  
-            # dphi — приращение за символ (~7.5 бит), а не за box_len  
-            sym_len = 7.5 * self.bit_len  
-            self.freq_offset = dphi * self.fs / (2 * np.pi * sym_len)  
-            # 10% остатка за шаг, ограничение ±30 Гц — медленная петля  
-            self._afc_hz = float(np.clip(  
-                self._afc_hz + 0.1 * self.freq_offset, -30.0, 30.0))  
+            if self.squelch_open:  
+                dphi = self._afc_acc / self._afc_n  
+                sym_len = 7.5 * self.bit_len  
+                self.freq_offset = dphi * self.fs / (2 * np.pi * sym_len)  
+                self._afc_hz = float(np.clip(  
+                    self._afc_hz + 0.1 * self.freq_offset, -30.0, 30.0))  
+            # сброс в любом случае — иначе при закрытом сквелче  
+            # копится фаза за весь период тишины  
             self._afc_acc = 0.0  
             self._afc_n = 0  
   
