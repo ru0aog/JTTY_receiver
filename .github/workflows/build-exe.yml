@@ -2,8 +2,8 @@ name: Build Windows exe
   
 on:  
   push:  
-    tags: ['v*']          # сборка по тегу  
-  workflow_dispatch:      # и вручную из вкладки Actions  
+    tags: ['v*']  
+  workflow_dispatch:  
   
 jobs:  
   build:  
@@ -23,13 +23,7 @@ jobs:
           pip install -r requirements.txt  
   
       - name: Build exe  
-        shell: cmd  
-        run: |  
-          pyinstaller --noconfirm --onefile --windowed ^  
-            --name JTTY_receiver ^  
-            --collect-all sounddevice ^  
-            --collect-all soundfile ^  
-            JTTY_receiver.py  
+        run: pyinstaller --noconfirm --onefile --windowed --name JTTY_receiver --collect-all sounddevice --collect-all soundfile JTTY_receiver.py  
   
       - name: Upload artifact  
         uses: actions/upload-artifact@v4  
