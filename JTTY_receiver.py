@@ -7,7 +7,8 @@ import tkinter as tk
   
 import config  
 from diagnostics import logger  
-from audio.audio_source import AudioSource  
+from audio.audio_source import AudioSource, list_input_devices  
+import tkinter.ttk as ttk  
 from scanner.scanner import Scanner  
 from tracking.signal_manager import SignalManager  
 from decoders.cw_decoder import CwDecoder  
@@ -56,6 +57,15 @@ class DspWorker(threading.Thread):
         self._stop_event = threading.Event()  
         self._classified = set()   # треки, для которых classify уже вызван  
   
+    def set_source(self, src):  
+        """Атомарно подменить источник (вызывается из UI-потока)."""  
+        old, self.src = self.src, src  
+        old.stop()  
+        src.start()  
+        self.scanner = Scanner()  
+        self.manager = SignalManager()  
+        self._classified.clear()  
+  
     def run(self):  
         while not self._stop_event.is_set():  
             blk = self.src.read()  
@@ -94,6 +104,32 @@ class WaterfallUI:
         self.ui_q = ui_q  
         self.root = tk.Tk()  
         self.root.title("JTTY receiver")  
+        self.worker = None          # назначается из main()  
+  
+        # --- выбор аудиовхода ---  
+        top = tk.Frame(self.root)  
+        top.pack(fill='x')  
+        tk.Label(top, text="Вход:").pack(side='left')  
+        self.devices = list_input_devices()   # [(index, name), ...]  
+        names = [f"{i}: {n}" for i, n in self.devices]  
+        self.dev_var = tk.StringVar(value=names[0] if names else "")  
+        self.dev_box = ttk.Combobox(top, textvariable=self.dev_var,  
+                                    values=names, state='readonly', width=50)  
+        self.dev_box.pack(side='left', fill='x', expand=True)  
+        self.dev_box.bind('<<ComboboxSelected>>', self.on_device)  
+  
+        # --- спектроскоп (линия текущего спектра) ---  
+        self.spec_h = 80  
+        self.spec_cv = tk.Canvas(self.root, width=config.WF_W,  
+                                 height=self.spec_h, bg='black')  
+        self.spec_cv.pack()  
+        for f in range(500, config.BAND_HI, 500):   # частотная сетка  
+            x = (f - config.BAND_LO) / (config.BAND_HI - config.BAND_LO) * config.WF_W  
+            self.spec_cv.create_line(x, 0, x, self.spec_h, fill='#333333')  
+            self.spec_cv.create_text(x + 2, 6, text=str(f), anchor='nw',  
+                                     fill='#666666', font=('Consolas', 7))  
+  
+        # --- водопад ---  
         self.cv = tk.Canvas(self.root, width=config.WF_W, height=config.WF_H,  
                             bg='black')  
         self.cv.pack()  
@@ -124,7 +160,36 @@ class WaterfallUI:
         hex_rows = ['{' + ' '.join(f'#{p:02x}{p:02x}00' for p in r) + '}'  
                     for r in img[::4]]  
         self.wf_img.put(' '.join(hex_rows), to=(0, 0))  
+
+    def draw_scope(self, sp):  
+        """Линия спектра над водопадом."""  
+        lo = int(config.BAND_LO / config.FS * config.FFT_N)  
+        hi = int(config.BAND_HI / config.FS * config.FFT_N)  
+        band = sp[lo:hi]  
+        if len(band) == 0:  
+            return  
+        db = 10 * np.log10(band + 1e-12)  
+        v = np.clip((db + 80) * 3, 0, 255) / 255.0  
+        xs = np.linspace(0, config.WF_W, len(v))  
+        ys = self.spec_h - v * (self.spec_h - 4)  
+        pts = np.empty(len(v) * 2)  
+        pts[0::2], pts[1::2] = xs, ys  
+        self.spec_cv.delete('trace')  
+        self.spec_cv.create_line(*pts.tolist(), fill='lime', tags='trace')  
   
+    def on_device(self, _ev):  
+        """Переключение аудиовхода на лету."""  
+        sel = self.dev_box.current()  
+        if sel < 0 or self.worker is None:  
+            return  
+        idx = self.devices[sel][0]  
+        try:  
+            self.worker.set_source(AudioSource(device=idx))  
+            logger.emit("AUDIO_SOURCE", device=idx,  
+                        name=self.devices[sel][1])  
+        except Exception as e:  
+            logger.emit("AUDIO_ERROR", error=str(e))  
+
     def update_lanes(self, tracks):  
         self.lanes.delete('1.0', 'end')  
         for tid, f, bw, snr, mode, state, text in tracks[:config.MAX_LANES]:  
@@ -139,6 +204,7 @@ class WaterfallUI:
                 if ev["event"] == "frame":  
                     if ev["spectrum"] is not None:  
                         self.push_spectrum(ev["spectrum"])  
+                        self.draw_scope(ev["spectrum"])  
                     self.update_lanes(ev["tracks"])  
         except queue.Empty:  
             pass  
@@ -155,6 +221,12 @@ def main():
     src = AudioSource(wav=args.wav, device=args.device)  
     worker = DspWorker(src, ui_q)  
     ui = WaterfallUI(ui_q)  
+    ui.worker = worker  
+    if args.device is not None:                     # предвыбор из --device  
+        for k, (i, n) in enumerate(ui.devices):  
+            if i == args.device:  
+                ui.dev_box.current(k)  
+                break  
   
     src.start()  
     worker.start()  

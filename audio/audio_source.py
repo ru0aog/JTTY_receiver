@@ -84,3 +84,12 @@ class AudioSource:
             return self.q.get(timeout=timeout)  
         except queue.Empty:  
             return None  
+
+def list_input_devices():  
+    """Список входных устройств: [(index, name), ...]."""  
+    import sounddevice as sd  
+    out = []  
+    for i, d in enumerate(sd.query_devices()):  
+        if d['max_input_channels'] > 0:  
+            out.append((i, f"{i}: {d['name']}"))  
+    return out  
