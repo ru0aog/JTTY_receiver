@@ -104,7 +104,7 @@ class RttyDecoder:
   
     # ------------------------------------------------------------------  
     def process(self, block):  
-        x = np.asarray(block.samples, dtype=np.float64)  
+        x = np.asarray(getattr(block, 'samples', block), dtype=np.float64)  
         n = len(x)  
         t = np.arange(n)  
   
