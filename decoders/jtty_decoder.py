@@ -2,8 +2,9 @@
 # Порт WSJT-X refs/jtty: jtty_decode.f90 + jtty_spec.f90 + tbcc.f90.  
 # Сигнал (RP2040_audio_dsp jtty_tx.h): f0=953.125 Гц, 4 тона с шагом 31.25 Гц,  
 # символ 32 мс, кадр = 13 sync + 46 data, payload 34 бита + CRC-12.  
-# Тракт: x -> метрики 4 тонов (Гёрцель, окно 1 символ, hop nsps/4)  
-#        -> sync-поиск (>=8/13) -> 46 data-символов -> WAVA -> CRC12 -> TEXT5.  
+# Тракт: x -> метрики 4 тонов (Гёрцель, окно 1 символ, hop nsps/4)    
+#        -> sync-поиск (score>6, ssnr>smin) -> 46 data-символов    
+#        -> WAVA или list-WAVA (JTTY_DECODER) -> CRC12 -> TEXT5.    
 import numpy as np  
 from collections import deque  
 import queue, threading  
@@ -21,8 +22,7 @@ N_SYM       = N_SYNC + N_DATA   # 59
 SYNC = [0, 2, 2, 3, 0, 0, 3, 2, 1, 3, 1, 2, 0]   # is13 из jtty_fec.f90  
   
 # Gray-маппинг 2 бита -> тон (WSJT-X): 00->0, 01->1, 11->2, 10->3  
-BITS2TONE = [0, 1, 3, 2]  
-TONE2BITS = [0, 1, 3, 2]     # обратная: tone -> 2-бит код  
+BITS2TONE = [0, 1, 3, 2]    
   
 # TBCC: K=10, 512 состояний, генераторы из jtty_tx.h  
 G0, G1 = 0o1167, 0o1545  
@@ -375,7 +375,6 @@ class JttyDecoder:
                         for i in range(tail):    
                             bm += abs(z[i, (tw >> (2 * (tail - 1 - i))) & 3]) ** 2    
                     ns = int(ends[w])    
-                    ns = int(ends[w])    
                     for m, key in survivors[s]:    
                         new[ns].append((m + bm, key | (w << (nblocks * L))))    
             for s in range(NSTATES):    
@@ -404,18 +403,6 @@ class JttyDecoder:
             if len(out) == H:    
                 break    
         return out    
-
-    def _derotate(self, data_z, frame_start, df=0.0):    
-        """Привести фазы z к опоре sample 0: z' = z * exp(-j*w*n0).    
-        Метрика m посчитана на окне, начинающемся с сэмпла m*hop;    
-        символ t кадра = метрика frame_start + 4*(N_SYNC + t).    
-        df — смещение частоты сигнала (fpk из референса): тоны    
-        фактически на f_k + df, дераотация по реальной частоте."""    
-        idx = frame_start + 4 * (N_SYNC + np.arange(N_DATA))   # (46,)    
-        n0 = idx * self.hop                                     # (46,)    
-        ph = np.exp(-2j * np.pi *    
-                   np.outer(n0, np.array(self.freqs) + df) / self.fs)    
-        return data_z * ph    
 
     def _est_df(self, sync_z, frame_start):  
         """Смещение частоты по фазам sync-символов (аналог fpk из  
@@ -464,32 +451,11 @@ class JttyDecoder:
                 continue  
             try:  
                 text = ''  
-                if self._decoder == 'list':      
-                    cands_l = self._list_wava(data_e, df)    
-                    list_cands = [(m, self._list_bits(k))    
-                                  for m, k in cands_l]    
-                    # отладка: эталон wava + сравнение метрик декодеров    
-                    wava_cands = self._wava(data_e)    
-                    ref = next((b for _, b in wava_cands    
-                                if self._crc12(b)), None)    
-                    det = {'ncand': len(list_cands)}    
-                    if ref is not None:    
-                        det['match'] = any(np.array_equal(b, ref)    
-                                           for _, b in list_cands)    
-                    if cands_l:    
-                        det['m_list'] = round(cands_l[0][0], 1)    
-                        det['gap'] = round(    
-                            cands_l[0][0] - cands_l[1][0], 1) \
-                            if len(cands_l) > 1 else None    
-                    if wava_cands:    
-                        det['m_wava'] = round(wava_cands[0][0], 1)    
-                        det['gap_wava'] = round(    
-                            wava_cands[0][0] - wava_cands[1][0], 1) \
-                            if len(wava_cands) > 1 else None    
-                    logger.emit("JTTY_LIST_DEBUG", **det)    
-                    cands = list_cands    
-                else:    
-                    cands = self._wava(data_e)    
+                if self._decoder == 'list':        
+                    cands = [(m, self._list_bits(k))      
+                             for m, k in self._list_wava(data_e, df)]      
+                else:      
+                    cands = self._wava(data_e)      
                 for _, bits in cands:  
                     if self._crc12(bits):  
                         text = self._unpack_text5(bits)  
