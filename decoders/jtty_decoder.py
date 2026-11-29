@@ -451,16 +451,18 @@ class JttyDecoder:
                     if self._crc12(bits):  
                         text = self._unpack_text5(bits)  
                         break  
-                if not text:  
-                    # CRC не сошёлся — откатываем пометку до старта кадра,  
-                    # чтобы соседняя позиция sync могла повторить попытку  
-                    self._last_frame_end = frame_start + 1  
-                    logger.emit("JTTY_CRC_FAIL", sync=sync_score,  
-                                snr=snr_db)  
-                    continue  
-                logger.emit("JTTY_DECODE", text=text, sync=sync_score,  
-                            snr=snr_db, decoder=self._decoder)  
-                self._out.append(text)  
+                if not text:    
+                    # CRC не сошёлся — просим process откатить пометку до    
+                    # старта кадра (границу меняет только DSP-поток,    
+                    # иначе гонка: worker откатывает после того, как    
+                    # process уже пропустил соседние позиции)    
+                    self._out.append((None, frame_start))    
+                    logger.emit("JTTY_CRC_FAIL", sync=sync_score,    
+                                snr=snr_db)    
+                    continue    
+                logger.emit("JTTY_DECODE", text=text, sync=sync_score,    
+                            snr=snr_db, decoder=self._decoder)    
+                self._out.append((text, frame_start))    
             except Exception as e:  
                 logger.emit("DECODER_ERROR", mode='JTTY', details=repr(e))  
 
@@ -542,11 +544,23 @@ class JttyDecoder:
                 if abs(h_start - target) <= tol:  
                     match = float(np.mean(  
                         data_e.argmax(axis=1) == np.abs(h_z).argmax(axis=1)))  
-                    if match < 0.8:  
-                        continue  
-                    # когерентное усреднение комплексных корреляций —  
-                    # фазы сигнала складываются, шум усредняется к нулю  
-                    data_z = (data_z + h_z) / 2.0  
+                    if match < 0.8:    
+                        continue    
+                    # фазовая коррекция: кадры на расстоянии k*period имеют    
+                    # разную фазовую опору — без выравнивания (z1+z2)/2    
+                    # может вычитать сигнал. Оцениваем поворот по тонам,    
+                    # где argmax совпал: ph = angle(Σ z_cur·conj(z_hist))    
+                    t_cur = data_e.argmax(axis=1)    
+                    t_h = np.abs(h_z).argmax(axis=1)    
+                    m = t_cur == t_h    
+                    if m.sum() >= 8:    
+                        zc = data_z[m, t_cur[m]]    
+                        zh = h_z[m, t_h[m]]    
+                        ph = np.angle((zc * np.conj(zh)).sum())    
+                        h_z = h_z * np.exp(1j * ph)    
+                    # когерентное усреднение комплексных корреляций —    
+                    # фазы сигнала складываются, шум усредняется к нулю    
+                    data_z = (data_z + h_z) / 2.0    
                     logger.emit("JTTY_ACCUM", k=k, match=f"{match:.2f}",  
                                 delta=self._frame_start - h_start)  
                     break  
@@ -568,9 +582,17 @@ class JttyDecoder:
             logger.emit("JTTY_QUEUE_FULL", sync=self.sync_score)  
         return self._pop_out()  
   
-    def _pop_out(self):  
-        """Готовый текст из worker'а (может быть '')."""  
-        return self._out.popleft() if self._out else ''  
+    def _pop_out(self):    
+        """Готовый текст из worker'а (может быть '').    
+        Элементы _out: (text, frame_start); text=None — CRC-фейл,    
+        откатываем антидубль до старта кадра для повторной попытки."""    
+        if not self._out:    
+            return ''    
+        text, frame_start = self._out.popleft()    
+        if text is None:    
+            self._last_frame_end = frame_start + 1    
+            return ''    
+        return text    
   
     def close(self):  
         """Остановить worker-поток (вызывать при выходе из приложения)."""  
