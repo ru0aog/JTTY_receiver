@@ -65,8 +65,15 @@ JTTY_SNR_GATE_DB     = 3.0     # SNR-гейт перед WAVA (было 6.0)
 JTTY_WAVA_STARTS     = 128     # топ-N стартовых состояний WAVA (было 64)  
 JTTY_ACCUM_MAX_K     = 3       # искать повтор кадра до k циклов назад (0 = выкл)  
 JTTY_ACCUM_TOL       = 8       # допуск по позиции кадра, метрик (~±64 мс)
-JTTY_SMIN_DB = 4.6   # порог SNR по sync-символам (как smin в rjtty)  
-JTTY_SYNC_MIN_HARD = 6      # минимум hard-decoded sync-тонов (nsync > 6) 
+JTTY_SMIN_DB = 4.6   # порог SNR по sync-символам (как smin в rjtty)    
+JTTY_SYNC_MIN_HARD = 6      # минимум hard-decoded sync-тонов (nsync > 6)   
+  
+# list-декодер (этап 4: порт jtty_tbcc_list_decoder.f90)  
+JTTY_DECODER          = 'wava'   # 'wava' — текущий, 'list' — list-декодер  
+JTTY_LIST_COHERENT    = 4        # coherent_length: метрики по 1/2/4 символам  
+JTTY_LIST_WIDTH       = 4        # per_state_width: выживших путей на состояние  
+JTTY_LIST_WRAPS       = 2        # прогонов треллиса (wraps)  
+JTTY_LIST_HYPOTHESES  = 4        # топ-N замкнутых кандидатов -> CRC  
 
 # --- UI --------------------------------------------------------------------  
 WF_W              = 512        # ширина водопада, px  

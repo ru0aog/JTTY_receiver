@@ -59,6 +59,7 @@ _PREV0 = np.arange(NSTATES, dtype=np.int32) >> 1          # предок, droppe
 _PREV1 = _PREV0 | (1 << 8)                                # предок, dropped=1  
 _TONE0 = np.zeros(NSTATES, dtype=np.int8)                 # тон при dropped=0  
 _TONE1 = np.zeros(NSTATES, dtype=np.int8)                 # тон при dropped=1  
+
 for _s in range(NSTATES):  
     for _d in range(2):  
         reg = _s | (_d << 9)                              # 10-битный регистр  
@@ -67,7 +68,31 @@ for _s in range(NSTATES):
             _TONE1[_s] = _tone  
         else:  
             _TONE0[_s] = _tone  
+
+# --- план суперпереходов для list-декодера (build_plan из референса) ---------  
+# Для coherent_length L: блок из L символов = один суперпереход по L входным  
+# битам. branch_end_states[s][w] — финальное состояние, branch_sequence_indices  
+# [s][w] — слово из L тонов (индекс в массиве метрик блока).  
+def _build_plan(L):  
+    n_branch = 1 << L                       # L входных бит -> 2^L веток  
+    end = np.zeros((NSTATES, n_branch), dtype=np.int16)  
+    tones = np.zeros((NSTATES, n_branch), dtype=np.int16)  
+    for s in range(NSTATES):  
+        for w in range(n_branch):  
+            st = s  
+            tw = 0  
+            for i in range(L):  
+                b = (w >> (L - 1 - i)) & 1          # биты в порядке передачи  
+                reg = (st << 1) | b  
+                st = reg & 0x1FF  
+                tw = (tw << 2) | BITS2TONE[  
+                    (_parity(reg & G0) << 1) | _parity(reg & G1)]  
+            end[s, w] = st  
+            tones[s, w] = tw  
+    return end, tones  
   
+_PLAN4_END, _PLAN4_TONES = _build_plan(4)   # основной план L=4  
+_PLAN2_END, _PLAN2_TONES = _build_plan(2)   # хвост: 46 = 11*4 + 2  
   
 class JttyDecoder:  
     """Потоковый JTTY-декодер. process(block) -> str (может быть '')."""  
@@ -103,6 +128,21 @@ class JttyDecoder:
         # история метрик кадров для накопления (этап 3):  
         # (frame_start, data_e) — маяк повторяет посылку каждые ~236 метрик  
         self._frame_hist = deque(maxlen=16)  
+        # план суперпереходов для list-декодера (этап 4)  
+        self._list_coh = getattr(config, 'JTTY_LIST_COHERENT', 4)  
+        if self._list_coh == 4:  
+            self._plan_end, self._plan_tones = _PLAN4_END, _PLAN4_TONES  
+        else:  
+            self._plan_end, self._plan_tones = _build_plan(self._list_coh)  
+        # хвостовой план: 46 = 11*L + tail; для L=4 tail=2, для L=2 tail=0  
+        tail = N_DATA % self._list_coh  
+        if tail:  
+            self._tail_end, self._tail_tones = (  
+                (_PLAN2_END, _PLAN2_TONES) if tail == 2  
+                else _build_plan(tail))  
+        else:  
+            self._tail_end = self._tail_tones = None  
+  
         self._stop = threading.Event()  
         self._worker = threading.Thread(target=self._decode_loop,  
                                         daemon=True)  
@@ -114,8 +154,8 @@ class JttyDecoder:
         self._xbuf = np.concatenate([self._xbuf, block])  
         while len(self._xbuf) >= self.nsps:  
             seg = self._xbuf[:self.nsps]  
-            e = np.abs(self._tw @ seg) ** 2            # (4,) энергии тонов  
-            self._sym_q.append(e)  
+            z = self._tw @ seg                         # (4,) комплексные  
+            self._sym_q.append(z)                      # корреляции Гёрцеля  
             self._sym_idx += 1  
             self._xbuf = self._xbuf[self.hop:]  
   
@@ -144,7 +184,7 @@ class JttyDecoder:
             pt = 0.0  
             pa = 0.0  
             for j in range(N_SYNC):  
-                e = q[i + 4 * j]  
+                e = np.abs(q[i + 4 * j]) ** 2          # энергии из z  
                 if np.argmax(e) == SYNC[j]:  
                     score += 1  
                 pt += e[SYNC[j]]  
@@ -170,7 +210,7 @@ class JttyDecoder:
         self.sync_score = score  
         self.sync_snr = float(ssnr)  
         # контроль: захваченный кадр — argmax-тоны sync-символов  
-        sync_tones = ''.join(str(int(np.argmax(q[i + 4 * j])))  
+        sync_tones = ''.join(str(int(np.argmax(np.abs(q[i + 4 * j]))))  
                              for j in range(N_SYNC))  
         logger.emit("JTTY_SYNC_HIT", score=score, pos=base + i,  
                     ssnr=f"{ssnr:.1f}", tones=sync_tones)  
@@ -193,12 +233,13 @@ class JttyDecoder:
             tb[t] = np.where(use1, _PREV1, _PREV0)  
         return metric, tb  
   
-    def _wava(self, sym_e):  
-        """sym_e: (46,4) энергии тонов.  
+    def _wava(self, sym_z):  
+        """sym_z: (46,4) комплексные корреляции тонов.  
         Как tbcc.f90: сначала общий прогон (все состояния равны) -> топ-N  
         финальных состояний как кандидаты стартов; затем per-start-state  
         прогоны с инициализацией только в s0 и проверкой замыкания.  
         Возвращает список (metric, bits) кандидатов по убыванию метрики."""  
+        sym_e = np.abs(sym_z) ** 2                     # некогерентные метрики  
         seq = np.concatenate([sym_e, sym_e])           # 92 символа (2 прохода)  
   
         # проход 0: все состояния допустимы -> топ-N финалов = кандидаты s0  
@@ -293,7 +334,7 @@ class JttyDecoder:
         self._push_metrics(block)  
         # контроль: раз в ~2 с — энергии 4 тонов и argmax последней метрики  
         if self._sym_idx % 256 < 4 and self._sym_q:  
-            e = self._sym_q[-1]  
+            e = np.abs(self._sym_q[-1])  
             logger.emit("JTTY_METRIC",  
                         e0=f"{e[0]:.3f}", e1=f"{e[1]:.3f}",  
                         e2=f"{e[2]:.3f}", e3=f"{e[3]:.3f}",  
@@ -302,7 +343,8 @@ class JttyDecoder:
         if frame is None:    
             return self._pop_out()     # слить готовый текст из worker'а  
   
-        data_e = np.array(frame[N_SYNC:], dtype=np.float64)   # (46,4)  
+        data_z = np.array(frame[N_SYNC:])               # (46,4) комплексные  
+        data_e = np.abs(data_z) ** 2                    # энергии для SNR/argmax  
         # SNR: пиковая тон-энергия vs медиана (как pt/pn в референсе)  
         pk = data_e.max(axis=1)  
         self.snr_db = float(10 * np.log10(  
@@ -323,30 +365,28 @@ class JttyDecoder:
         tol = getattr(config, 'JTTY_ACCUM_TOL', 8)  
         for k in range(1, max_k + 1):  
             target = self._frame_start - k * period  
-            for h_start, h_e in self._frame_hist:  
+            for h_start, h_z in self._frame_hist:  
                 if abs(h_start - target) <= tol:  
-                    # match-гейт: усредняем только если argmax-тоны  
-                    # совпадают >=80% — иначе это другой кадр посылки  
-                    # (соседний, delta=236) или шум, и усреднение  
-                    # размоет метрики -> CRC_FAIL  
                     match = float(np.mean(  
-                        data_e.argmax(axis=1) == h_e.argmax(axis=1)))  
+                        data_e.argmax(axis=1) == np.abs(h_z).argmax(axis=1)))  
                     if match < 0.8:  
                         continue  
-                    data_e = (data_e + h_e) / 2.0  
+                    # когерентное усреднение комплексных корреляций —  
+                    # фазы сигнала складываются, шум усредняется к нулю  
+                    data_z = (data_z + h_z) / 2.0  
                     logger.emit("JTTY_ACCUM", k=k, match=f"{match:.2f}",  
                                 delta=self._frame_start - h_start)  
                     break  
             else:  
                 continue  
             break  
-        self._frame_hist.append((self._frame_start, data_e))  
+        self._frame_hist.append((self._frame_start, data_z))  
   
         # кадр -> worker; при переполнении очереди кадр отбрасывается,  
         # а не копит отставание от реального времени  
         try:  
             self._frame_q.put_nowait(  
-                (data_e, self.snr_db, self.sync_score, self._frame_start))  
+                (data_z, self.snr_db, self.sync_score, self._frame_start))  
             # помечаем весь кадр СРАЗУ — иначе sync на соседних позициях  
             # (3-4 хита на кадр) поставит дубли в очередь до того, как  
             # worker успеет декодировать и пометить _last_frame_end  
