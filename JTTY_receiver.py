@@ -64,8 +64,8 @@ class DspWorker(threading.Thread):
         if getattr(config, 'FIXED_MODE', False):  
             if getattr(config, 'FIXED_DECODE', 'CW') == 'RTTY':  
                 self.fixed_dec = RttyDecoder(  
-                    config.FIXED_FREQ - config.RTTY_SHIFT / 2,   # mark = нижний тон  
-                    config.FIXED_FREQ + config.RTTY_SHIFT / 2)   # space = верхний  
+                    config.FIXED_FREQ + config.RTTY_SHIFT / 2,   # mark = 1085 
+                    config.FIXED_FREQ - config.RTTY_SHIFT / 2)   # space = 915 
             else:  
                 self.fixed_dec = CwDecoder(config.FIXED_FREQ)  
   
@@ -188,6 +188,20 @@ class WaterfallUI:
             self.spec_cv.create_text(x + 2, 6, text=str(f), anchor='nw',  
                                      fill='#666666', font=('Consolas', 7))  
   
+        # --- регулировки уровня отображения ---  
+        adj = tk.Frame(self.root)  
+        adj.pack(fill='x')  
+        self.floor_var = tk.DoubleVar(value=getattr(config, 'WF_FLOOR_DB', -80))  
+        self.range_var = tk.DoubleVar(value=getattr(config, 'WF_RANGE_DB', 85))  
+        tk.Label(adj, text="Floor").pack(side='left')  
+        tk.Scale(adj, from_=-120, to=-20, orient='horizontal',  
+                 variable=self.floor_var, length=200,  
+                 resolution=1).pack(side='left')  
+        tk.Label(adj, text="Range").pack(side='left')  
+        tk.Scale(adj, from_=20, to=140, orient='horizontal',  
+                 variable=self.range_var, length=200,  
+                 resolution=1).pack(side='left')  
+  
         # --- водопад ---  
         self.cv = tk.Canvas(self.root, width=config.WF_W, height=config.WF_H,  
                             bg='black')  
@@ -208,7 +222,9 @@ class WaterfallUI:
         if len(band) == 0:  
             return  
         db = 10 * np.log10(band + 1e-12)  
-        v = np.clip((db + 80) * 3, 0, 255).astype(np.uint8)  
+        floor = self.floor_var.get()  
+        rng = self.range_var.get()  
+        v = np.clip((db - floor) / rng * 255, 0, 255).astype(np.uint8)  
         row = np.interp(np.linspace(0, len(v) - 1, config.WF_W),  
                         np.arange(len(v)), v).astype(np.uint8)  
         self.wf_data[self.wf_row] = row  
@@ -231,7 +247,9 @@ class WaterfallUI:
         if len(band) == 0:  
             return  
         db = 10 * np.log10(band + 1e-12)  
-        v = np.clip((db + 80) * 3, 0, 255) / 255.0  
+        floor = self.floor_var.get()  
+        rng = self.range_var.get()  
+        v = np.clip((db - floor) / rng, 0, 1)  
         xs = np.linspace(0, config.WF_W, len(v))  
         ys = self.spec_h - v * (self.spec_h - 4)  
         pts = np.empty(len(v) * 2)  

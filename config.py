@@ -68,3 +68,7 @@ PEAK_MAX_BW_HZ    = 500        # области шире — не сигнал (
 FIXED_MODE        = True       # True — один канал на FIXED_FREQ, сканер off  
 FIXED_FREQ        = 1000.0     # центральная частота канала, Гц  
 FIXED_DECODE      = 'RTTY'       # 'CW' или 'RTTY'  
+
+# водопад
+WF_FLOOR_DB       = -90        # нижняя граница окна отображения, дБ  
+WF_RANGE_DB       = 60         # ширина окна отображения, дБ  
