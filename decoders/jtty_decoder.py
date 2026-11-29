@@ -98,24 +98,32 @@ class JttyDecoder:
         need = 4 * N_SYM  
         if len(q) < need:  
             return None  
+        base = self._sym_idx - len(q)               # абсолютный индекс q[0]  
         best = None  
-        # старт кадра — любая из последних позиций, где помещается кадр  
+        best_sc = 0                                  # лучший score для дампа  
+        # старт кадра — любая позиция, где помещается кадр;  
+        # позиции внутри уже декодированного кадра пропускаем  
         for i in range(len(q) - need + 1):  
+            if base + i < self._last_frame_end:  
+                continue                             # кадр уже декодирован  
             score = 0  
             for j in range(N_SYNC):  
                 if np.argmax(q[i + 4 * j]) == SYNC[j]:  
                     score += 1  
+            if score > best_sc:  
+                best_sc = score  
             if score >= SYNC_MIN:  
                 if best is None or score > best[1]:  
                     best = (i, score)  
         if best is None:  
+            # раз в ~2 с логируем лучший score — видно, доходит ли до порога  
+            if self._sym_idx % 256 < 4:  
+                logger.emit("JTTY_SYNC_MAX", score=best_sc)  
             return None  
         i, score = best  
-        base = self._sym_idx - len(q)               # абсолютный индекс q[0]  
-        abs_i = base + i  
-        if abs_i < self._last_frame_end:  
-            return None                              # кадр уже декодирован  
-        self._last_frame_end = abs_i + 4 * N_SYM  
+        # помечаем только старт — при CRC-фейле соседние позиции  
+        # останутся доступны для повторной попытки  
+        self._last_frame_end = base + i + 1  
         self.sync_score = score  
         return [q[i + 4 * j] for j in range(N_SYM)]  
   

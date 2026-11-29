@@ -118,6 +118,7 @@ class DspWorker(threading.Thread):
                                            self.fixed_dec.process(samples))[-4096:]  
                     except Exception as e:  
                         logger.emit("DECODER_ERROR", level="ERROR",  
+                                    mode=getattr(config, 'FIXED_DECODE', 'CW'),  
                                     details=repr(e))  
                     self._emit("frame", spectrum=sp, tracks=[(  
                         0, float(config.FIXED_FREQ), 0.0, 0.0,  
@@ -138,7 +139,13 @@ class DspWorker(threading.Thread):
                                         mode=t.mode)  
                             self._classified.add(t.id)  
                     if t.decoder is not None:  
-                        t.text = (t.text + t.decoder.process(samples))[-4096:]  
+                        try:  
+                            t.text = (t.text +  
+                                      t.decoder.process(samples))[-4096:]  
+                        except Exception as e:  
+                            logger.emit("DECODER_ERROR", level="ERROR",  
+                                        track_id=t.id, mode=t.mode,  
+                                        details=repr(e))  
                 self._emit("frame", spectrum=sp, tracks=[  
                     (t.id, t.peak_hz, t.bandwidth_hz, t.snr_db,  
                      t.mode or '?', t.state, t.text[-60:])  
