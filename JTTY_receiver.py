@@ -225,7 +225,17 @@ class WaterfallUI:
         # PPM P6: PhotoImage принимает бинарные данные — в ~100 раз быстрее put()  
         self._wf_ppm_hdr = (f"P6 {config.WF_W} {config.WF_H} 255 "  
                             .encode('ascii'))  
-        self._wf_zeros = np.zeros((config.WF_H, config.WF_W), dtype=np.uint8)  
+        # палитра FLDigi: чёрный -> синий -> голубой -> зелёный -> жёлтый -> красный  
+        stops = [(0,   (0, 0, 0)),  
+                 (64,  (0, 0, 128)),  
+                 (128, (0, 128, 255)),  
+                 (170, (0, 200, 0)),  
+                 (220, (255, 255, 0)),  
+                 (255, (255, 0, 0))]  
+        xs = np.arange(256)  
+        self._wf_lut = np.stack([  
+            np.interp(xs, [s for s, _ in stops], [c[i] for _, c in stops])  
+            for i in range(3)], axis=-1).astype(np.uint8)   # (256,3)  
   
     def push_spectrum(self, sp):  
         lo = int(config.BAND_LO / config.FS * config.FFT_N)  
@@ -246,8 +256,8 @@ class WaterfallUI:
             return  
         img = np.concatenate((self.wf_data[self.wf_row:],  
                               self.wf_data[:self.wf_row]))  
-        # жёлтая палитра (R=G=p, B=0) -> бинарный PPM одним tobytes()  
-        rgb = np.stack((img, img, self._wf_zeros), axis=-1)  
+        # цветная палитра через LUT -> бинарный PPM одним tobytes()  
+        rgb = self._wf_lut[img]  
         self.wf_img = tk.PhotoImage(data=self._wf_ppm_hdr + rgb.tobytes())  
         self.cv.itemconfig(self._wf_item, image=self.wf_img)  
 
