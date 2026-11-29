@@ -273,19 +273,23 @@ class JttyDecoder:
         return candidates    
   
     # -- list-декодер (порт jtty_tbcc_list_decoder.f90) ------------------------    
-    def _list_wava(self, sym_z):    
+    def _list_wava(self, sym_z, df=0.0):    
         """List-WAVA по суперпереходам: P путей на состояние, когерентные    
         метрики блоков по L символов, дедупликация по ключу (биты+origin).    
         sym_z: (46,4) комплексные корреляции тонов.    
+        df — смещение частоты сигнала (fpk), нужно когерентной метрике.    
         Возвращает список (metric, key) замкнутых кандидатов по убыванию.    
         key: биты 0..45 — входное слово (по L бит на блок, MSB-first),    
         биты 46..55 — origin (стартовое состояние)."""    
-        L = self._list_coh  
-        P = self._list_width  
-        H = self._list_hyp  
+        L = self._list_coh    
+        P = self._list_width    
+        H = self._list_hyp    
         nbr = 1 << L    
         nblocks = N_DATA // L                      # 11 при L=4    
         tail = N_DATA - nblocks * L                # 2 при L=4    
+        # фаза, набегающая за символ на каждом тоне (CPFSK-память):    
+        # после символа тона k фаза сигнала сдвигается на w_step[k]    
+        w_step = 2 * np.pi * (np.array(self.freqs) + df) * self.nsps / self.fs     
     
         # метрики блоков храним как комплексные корреляции —    
         # когерентная метрика ветки считается по её тонам    
@@ -309,20 +313,24 @@ class JttyDecoder:
                     continue    
                 ends = self._plan_end[s]           # (nbr,) конечные состояния    
                 tws = self._plan_tones[s]          # (nbr,) слова тонов    
-                for w in range(nbr):  
-                    tw = int(tws[w])  
-                    if self._coh_metric:  
-                        # когерентная: сумма z по тонам ветки -> |sum|^2  
-                        # (требует дераотированных z и CPFSK-сигнала)  
-                        zc = 0j  
-                        for i in range(L):  
-                            zc += z[i, (tw >> (2 * (L - 1 - i))) & 3]  
-                        bm = abs(zc) ** 2  
-                    else:  
-                        # некогерентная: сумма энергий по тонам ветки  
-                        bm = 0.0  
-                        for i in range(L):  
-                            bm += abs(z[i, (tw >> (2 * (L - 1 - i))) & 3]) ** 2  
+                for w in range(nbr):    
+                    tw = int(tws[w])    
+                    if self._coh_metric:    
+                        # когерентная метрика с фазовой памятью CPFSK:    
+                        # ожидаемая фаза ветки накапливается по её тонам,    
+                        # z каждого символа дераотируется своей фазой    
+                        zc = 0j    
+                        phi = 0.0    
+                        for i in range(L):    
+                            t_i = (tw >> (2 * (L - 1 - i))) & 3    
+                            zc += z[i, t_i] * np.exp(-1j * phi)    
+                            phi += w_step[t_i]    
+                        bm = abs(zc) ** 2    
+                    else:    
+                        # некогерентная: сумма энергий по тонам ветки    
+                        bm = 0.0    
+                        for i in range(L):    
+                            bm += abs(z[i, (tw >> (2 * (L - 1 - i))) & 3]) ** 2    
                     ns = int(ends[w])    
                     for m, key in survivors[s]:    
                         new[ns].append((m + bm, key | (w << (b * L))))     
@@ -352,17 +360,21 @@ class JttyDecoder:
                     continue    
                 ends = self._tail_end[s]    
                 tws = self._tail_tones[s]    
-                for w in range(nbr_t):  
-                    tw = int(tws[w])  
-                    if self._coh_metric:  
-                        zc = 0j  
-                        for i in range(tail):  
-                            zc += z[i, (tw >> (2 * (tail - 1 - i))) & 3]  
-                        bm = abs(zc) ** 2  
-                    else:  
-                        bm = 0.0  
-                        for i in range(tail):  
-                            bm += abs(z[i, (tw >> (2 * (tail - 1 - i))) & 3]) ** 2   
+                for w in range(nbr_t):    
+                    tw = int(tws[w])    
+                    if self._coh_metric:    
+                        zc = 0j    
+                        phi = 0.0    
+                        for i in range(tail):    
+                            t_i = (tw >> (2 * (tail - 1 - i))) & 3    
+                            zc += z[i, t_i] * np.exp(-1j * phi)    
+                            phi += w_step[t_i]    
+                        bm = abs(zc) ** 2    
+                    else:    
+                        bm = 0.0    
+                        for i in range(tail):    
+                            bm += abs(z[i, (tw >> (2 * (tail - 1 - i))) & 3]) ** 2    
+                    ns = int(ends[w])    
                     ns = int(ends[w])    
                     for m, key in survivors[s]:    
                         new[ns].append((m + bm, key | (w << (nblocks * L))))    
@@ -452,11 +464,9 @@ class JttyDecoder:
                 continue  
             try:  
                 text = ''  
-                if self._decoder == 'list':  
-                    if self._coh_metric:    
-                        data_e = self._derotate(data_e, frame_start, df)    
-                    list_cands = [(m, self._list_bits(k))  
-                                  for m, k in self._list_wava(data_e)]  
+                if self._decoder == 'list':    
+                    list_cands = [(m, self._list_bits(k))    
+                                  for m, k in self._list_wava(data_e, df)]    
                     # отладка: есть ли правильное слово среди кандидатов —  
                     # гоняем wava на том же кадре и сравниваем биты  
                     ref = next((b for _, b in self._wava(data_e)  
