@@ -69,8 +69,10 @@ FIXED_MODE        = True       # True — один канал на FIXED_FREQ, �
 FIXED_FREQ        = 1000.0     # центральная частота канала, Гц  
 FIXED_MARK        = 1090.0     # измеренный верхний тон, Гц  
 FIXED_SPACE       = 906.0      # измеренный нижний тон, Гц  
-FIXED_DECODE      = 'RTTY'       # 'CW' или 'RTTY'  
+FIXED_DECODE      = 'JTTY'       # 'CW' или 'RTTY' или 'JTTY' 
+JTTY_F0           = 953.125    # нижний тон JTTY, Гц (центр ~1000)  
 
 # водопад
 WF_FLOOR_DB       = -20        # нижняя граница окна отображения, дБ  
 WF_RANGE_DB       = 80         # ширина окна отображения, дБ  
+

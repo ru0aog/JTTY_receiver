@@ -13,15 +13,7 @@ from scanner.scanner import Scanner
 from tracking.signal_manager import SignalManager  
 from decoders.cw_decoder import CwDecoder  
 from decoders.rtty_decoder import RttyDecoder  
-  
-# ---------------------------------------------------------------------------  
-# JTTY — заглушка (этап 8 плана V2)  
-# ---------------------------------------------------------------------------  
-class JttyDecoder:  
-    def __init__(self, mark, space, input_rate=config.FS):  
-        self.mark, self.space, self.fs = mark, space, input_rate  
-    def process(self, block):  
-        return ""  
+from decoders.jtty_decoder import JttyDecoder  
   
 # ---------------------------------------------------------------------------  
 # Классификация — временная эвристика до этапа 9 (signal_analyzer + sync probe)  
@@ -43,8 +35,8 @@ def make_decoder(track):
         return RttyDecoder(track.peak_hz + config.RTTY_SHIFT / 2,  
                            track.peak_hz - config.RTTY_SHIFT / 2)  
     if track.mode == 'JTTY':  
-        half = track.bandwidth_hz / 2  
-        return JttyDecoder(track.center_hz + half, track.center_hz - half)  
+        # f0 = нижний тон = центр - 1.5*шаг (4 тона, шаг 31.25 Гц)  
+        return JttyDecoder(track.center_hz - 1.5 * config.JTTY_TONE_STEP)  
     return None  
   
 # ---------------------------------------------------------------------------  
@@ -62,12 +54,18 @@ class DspWorker(threading.Thread):
         self.fixed_text = ''  
         self._pending_src = None  
         if getattr(config, 'FIXED_MODE', False):  
-            if getattr(config, 'FIXED_DECODE', 'CW') == 'RTTY':  
+            mode = getattr(config, 'FIXED_DECODE', 'CW')  
+            if mode == 'RTTY':  
                 self.fixed_dec = RttyDecoder(  
                     getattr(config, 'FIXED_MARK',  
                             config.FIXED_FREQ + config.RTTY_SHIFT / 2),  
                     getattr(config, 'FIXED_SPACE',  
                             config.FIXED_FREQ - config.RTTY_SHIFT / 2))  
+            elif mode == 'JTTY':  
+                # f0 = нижний тон; центр 1000 -> f0 = 953.125 Гц  
+                self.fixed_dec = JttyDecoder(  
+                    getattr(config, 'FIXED_JTTY_F0',  
+                            config.FIXED_FREQ - 1.5 * config.JTTY_TONE_STEP))  
             else:  
                 self.fixed_dec = CwDecoder(config.FIXED_FREQ)  
   
