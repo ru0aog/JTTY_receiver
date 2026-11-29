@@ -6,6 +6,7 @@
 #        -> sync-поиск (>=8/13) -> 46 data-символов -> WAVA -> CRC12 -> TEXT5.  
 import numpy as np  
 from collections import deque  
+import queue, threading  
 import config  
 from diagnostics import logger  
   
@@ -95,6 +96,15 @@ class JttyDecoder:
         self.sync_score = 0  
         self.snr_db = 0.0  
   
+        # WAVA в отдельном потоке: ~115 мс на кадр не должны  
+        # блокировать DSP-поток (подвисания водопада)  
+        self._frame_q = queue.Queue(maxsize=4)   # захваченные кадры  
+        self._out = deque(maxlen=8)              # готовый текст -> process()  
+        self._stop = threading.Event()  
+        self._worker = threading.Thread(target=self._decode_loop,  
+                                        daemon=True)  
+        self._worker.start()  
+  
     # -- символьные метрики ---------------------------------------------------  
     def _push_metrics(self, block):  
         """Гёрцель по 4 тонам на окне nsps с шагом hop -> очередь метрик."""  
@@ -151,7 +161,6 @@ class JttyDecoder:
         return [q[i + 4 * j] for j in range(N_SYM)]  
   
     # -- WAVA (circular Viterbi, порт tbcc.f90) --------------------------------  
-    # -- WAVA (circular Viterbi, порт tbcc.f90) --------------------------------  
     WAVA_STARTS = getattr(config, 'JTTY_WAVA_STARTS', 128)  # топ-N стартов  
   
     def _viterbi(self, met, metric):  
@@ -200,7 +209,35 @@ class JttyDecoder:
   
         candidates.sort(key=lambda c: -c[0])    # по убыванию метрики  
         return candidates  
-  
+
+    # -- поток декодирования ---------------------------------------------------  
+    def _decode_loop(self):  
+        """Забирает кадры из _frame_q, гоняет WAVA+CRC, текст -> _out."""  
+        while not self._stop.is_set():  
+            try:  
+                data_e, snr_db, sync_score, frame_start = \
+                    self._frame_q.get(timeout=0.2)  
+            except queue.Empty:  
+                continue  
+            try:  
+                text = ''  
+                for _, bits in self._wava(data_e):  
+                    if self._crc12(bits):  
+                        text = self._unpack_text5(bits)  
+                        break  
+                if not text:  
+                    logger.emit("JTTY_CRC_FAIL", sync=sync_score,  
+                                snr=snr_db)  
+                    continue  
+                # кадр декодирован — помечаем все 59 символов, чтобы не  
+                # гонять WAVA на дублях (sync бьёт на 3-4 соседних позициях)  
+                self._last_frame_end = frame_start + 4 * N_SYM  
+                logger.emit("JTTY_DECODE", text=text, sync=sync_score,  
+                            snr=snr_db)  
+                self._out.append(text)  
+            except Exception as e:  
+                logger.emit("DECODER_ERROR", mode='JTTY', details=repr(e))  
+
     # -- CRC-12 ---------------------------------------------------------------  
     @staticmethod  
     def _crc12(bits):  
@@ -258,22 +295,24 @@ class JttyDecoder:
         logger.emit("JTTY_FRAME", snr=self.snr_db,  
                     tones=''.join(str(int(t)) for t in data_e.argmax(axis=1)))  
   
-        # SNR-гейт: WAVA ~55 мс, не гонять на заведомом мусоре.  
+        # SNR-гейт: не гонять WAVA на заведомом мусоре.  
         if self.snr_db < getattr(config, 'JTTY_SNR_GATE_DB', 3.0):  
-            return ''  
+            return self._pop_out()  
   
-        text = ''  
-        for _, bits in self._wava(data_e):  
-            if self._crc12(bits):  
-                text = self._unpack_text5(bits)  
-                break  
-        if not text:  
-            logger.emit("JTTY_CRC_FAIL", sync=self.sync_score,  
-                        snr=self.snr_db)  
-            return ''  
-        # кадр декодирован — помечаем все 59 символов, чтобы не гонять  
-        # WAVA на дублях (sync срабатывает на 3-4 соседних позициях)  
-        self._last_frame_end = self._frame_start + 4 * N_SYM  
-        logger.emit("JTTY_DECODE", text=text, sync=self.sync_score,  
-                    snr=self.snr_db)  
-        return text
+        # кадр -> worker; при переполнении очереди кадр отбрасывается,  
+        # а не копит отставание от реального времени  
+        try:  
+            self._frame_q.put_nowait(  
+                (data_e, self.snr_db, self.sync_score, self._frame_start))  
+        except queue.Full:  
+            logger.emit("JTTY_QUEUE_FULL", sync=self.sync_score)  
+        return self._pop_out()  
+  
+    def _pop_out(self):  
+        """Готовый текст из worker'а (может быть '')."""  
+        return self._out.popleft() if self._out else ''  
+  
+    def close(self):  
+        """Остановить worker-поток (вызывать при выходе из приложения)."""  
+        self._stop.set()  
+        self._worker.join(timeout=1.0)  

@@ -364,6 +364,8 @@ def main():
     finally:  
         worker._stop_event.set()  
         worker.src.stop()  
+        if worker.fixed_dec is not None and hasattr(worker.fixed_dec, 'close'):  
+            worker.fixed_dec.close()  
         logger.stop()  
   
 if __name__ == "__main__":  
