@@ -12,6 +12,7 @@ class SignalTrack:
         now = time.monotonic()  
         self.id = SignalTrack._id  
         self.center_hz = cand.center_hz  
+        self.peak_hz = cand.peak_hz       # частота максимума (несущая для CW/AFC)  
         self.bandwidth_hz = cand.bandwidth_hz  
         self.peak_db = cand.peak_db  
         self.snr_db = cand.snr_db  
@@ -30,6 +31,7 @@ class SignalTrack:
         now = time.monotonic()  
         a = config.FREQ_SMOOTH  
         self.center_hz = (1 - a) * self.center_hz + a * cand.center_hz  
+        self.peak_hz = (1 - a) * self.peak_hz + a * cand.peak_hz  
         self.bandwidth_hz = (1 - a) * self.bandwidth_hz + a * cand.bandwidth_hz  
         b = config.SNR_SMOOTH  
         self.snr_db = (1 - b) * self.snr_db + b * cand.snr_db  
