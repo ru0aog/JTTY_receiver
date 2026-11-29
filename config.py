@@ -92,7 +92,7 @@ FIXED_MODE        = True       # True — один канал на FIXED_FREQ, �
 FIXED_FREQ        = 1000.0     # центральная частота канала, Гц  
 FIXED_MARK        = 1090.0     # измеренный верхний тон, Гц  
 FIXED_SPACE       = 906.0      # измеренный нижний тон, Гц  
-FIXED_DECODE      = 'JTTY'       # 'CW' или 'RTTY' или 'JTTY'   
+FIXED_DECODE      = 'RTTY'       # 'CW' или 'RTTY' или 'JTTY'   
 
 # --- Waterfall UI ------------------------------------------------------------  
 WF_FLOOR_DB   = -20        # дефолтный Floor (нижний порог отображения, дБ)  

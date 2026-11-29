@@ -158,11 +158,14 @@ class RttyDecoder:
                     self._afc_acc += d    
                     self._afc_n += 1    
                 self._prev_m_ang = ang    
-            else:    
-                # framing error: фазовая опора потеряна — следующая    
-                # разность была бы между несвязанными символами    
-                self._prev_m_ang = None    
-            self._state = 'idle'    
+            else:      
+                # framing error: фазовая опора потеряна — следующая      
+                # разность была бы между несвязанными символами      
+                self._prev_m_ang = None      
+                # поток мусорный — сбрасываем регистр в LTRS, иначе      
+                # случайный blank залипает декодер в RUS до конца посылки      
+                self._shift = LTRS      
+            self._state = 'idle'      
   
     def _decode_char(self, code):  
         logger.emit("RTTY_CODE", code=f"{code:05b}", dec=code)  
