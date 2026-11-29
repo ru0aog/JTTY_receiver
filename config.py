@@ -75,7 +75,7 @@ JTTY_LIST_WIDTH       = 4        # per_state_width: выживших путей 
 JTTY_LIST_WRAPS       = 2        # прогонов треллиса (wraps)  
 JTTY_LIST_HYPOTHESES  = 4        # топ-N замкнутых кандидатов -> CRC  
 
-JTTY_COHERENT_METRIC = False  # True: дераотация z + когерентная метрика |Σz|²  
+JTTY_COHERENT_METRIC = True   # True: дераотация z + когерентная метрика |Σz|²  
                               # (только для CPFSK-передатчиков с непрерывной фазой)  
 
 # --- UI --------------------------------------------------------------------  
