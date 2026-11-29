@@ -36,9 +36,9 @@ def make_decoder(track):
     if track.mode == 'CW':  
         return CwDecoder(track.peak_hz)  
     if track.mode == 'RTTY':  
-        # mark/space — временно по краям полосы трека; этап 9 даст точные тоны  
-        half = track.bandwidth_hz / 2  
-        return RttyDecoder(track.center_hz + half, track.center_hz - half)  
+        # временно: стандартный shift 170 вокруг несущей; этап 9 даст точные тоны  
+        return RttyDecoder(track.peak_hz + config.RTTY_SHIFT / 2,  
+                           track.peak_hz - config.RTTY_SHIFT / 2)  
     if track.mode == 'JTTY':  
         half = track.bandwidth_hz / 2  
         return JttyDecoder(track.center_hz + half, track.center_hz - half)  
@@ -70,8 +70,8 @@ class DspWorker(threading.Thread):
                         t.mode = mode  
                         t.decoder = make_decoder(t)  
                         logger.emit("TRACK_CLASSIFIED", track_id=t.id,  
-                                    state=t.mode)  
-                    self._classified.add(t.id)  
+                                    mode=t.mode)  
+                        self._classified.add(t.id)  
                 if t.decoder:  
                     t.text = (t.text + t.decoder.process(blk))[-4096:]  
             live = {t.id for t in tracks}  
@@ -119,10 +119,11 @@ class WaterfallUI:
         self.wf_data[self.wf_row] = row  
         self.wf_row = (self.wf_row + 1) % config.WF_H  
         # рендер: собираем кадр из кольцевого буфера  
-        img = np.roll(self.wf_data, -self.wf_row, axis=0)  
+        img = np.concatenate((self.wf_data[self.wf_row:],  
+                              self.wf_data[:self.wf_row]))  
         hex_rows = ['{' + ' '.join(f'#{p:02x}{p:02x}00' for p in r) + '}'  
                     for r in img[::4]]  
-        self.wf_img.put(' '.join(hex_rows[::4]), to=(0, 0))  
+        self.wf_img.put(' '.join(hex_rows), to=(0, 0))  
   
     def update_lanes(self, tracks):  
         self.lanes.delete('1.0', 'end')  
