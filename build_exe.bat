@@ -1,13 +1,14 @@
 @echo off  
 cd /d "%~dp0"  
   
-echo === Installing dependencies ===  
-python -m pip install --upgrade pip  
-python -m pip install pyinstaller sounddevice soundfile numpy pillow  
-if errorlevel 1 goto :fail  
+if "%1"=="deps" (  
+    echo === Installing dependencies ===  
+    python -m pip install pyinstaller sounddevice soundfile numpy pillow  
+    if errorlevel 1 goto :fail  
+)  
   
 echo === Building exe ===  
-python -m PyInstaller --onefile --windowed --name JTTY_receiver --clean --collect-all sounddevice --collect-all soundfile JTTY_receiver.py  
+python -m PyInstaller --noconfirm --onefile --windowed --name JTTY_receiver --collect-all sounddevice --collect-all soundfile JTTY_receiver.py  
 if errorlevel 1 goto :fail  
   
 echo.  

@@ -27,6 +27,8 @@ class JttyDecoder:
 # Классификация — временная эвристика до этапа 9 (signal_analyzer + sync probe)  
 # ---------------------------------------------------------------------------  
 def classify(track, sp):  
+    if track.snr_db < config.CLASSIFY_MIN_SNR:  
+        return None  
     if track.bandwidth_hz < config.CW_MAX_BW:  
         return 'CW'  
     if track.bandwidth_hz > config.RTTY_MIN_BW:  
@@ -67,28 +69,35 @@ class DspWorker(threading.Thread):
         self._classified.clear()  
   
     def run(self):  
+        import traceback  
         while not self._stop_event.is_set():  
-            blk = self.src.read()  
-            if blk is None:  
-                continue  
-            cands = self.scanner.feed(blk)  
-            tracks = self.manager.update(cands)  
-            for t in tracks:  
-                if t.decoder is None and t.id not in self._classified:  
-                    mode = classify(t, self.scanner.get_spectrum())  
-                    if mode:  
-                        t.mode = mode  
-                        t.decoder = make_decoder(t)  
-                        logger.emit("TRACK_CLASSIFIED", track_id=t.id,  
-                                    mode=t.mode)  
-                        self._classified.add(t.id)  
-                if t.decoder:  
-                    t.text = (t.text + t.decoder.process(blk))[-4096:]  
-            live = {t.id for t in tracks}  
-            self._classified &= live  
-            self._emit("frame", spectrum=self.scanner.get_spectrum(),  
-                       tracks=[(t.id, t.peak_hz, t.bandwidth_hz, t.snr_db,  
-                                t.mode, t.state, t.text) for t in tracks])  
+            try:  
+                blk = self.src.read()  
+                if blk is None:  
+                    continue  
+                cands = self.scanner.feed(blk)  
+                sp = self.scanner.get_spectrum()  
+                tracks = self.manager.update(cands)  
+                live = {t.id for t in tracks}  
+                self._classified &= live  
+                for t in tracks:  
+                    if t.decoder is None and t.id not in self._classified:  
+                        mode = classify(t, sp)  
+                        if mode:  
+                            t.mode = mode  
+                            t.decoder = make_decoder(t)  
+                            logger.emit("TRACK_CLASSIFIED", track_id=t.id,  
+                                        mode=t.mode)  
+                            self._classified.add(t.id)  
+                    if t.decoder is not None:  
+                        t.text = (t.text + t.decoder.process(blk))[-4096:]  
+                self._emit("frame", spectrum=sp, tracks=[  
+                    (t.id, t.peak_hz, t.bandwidth_hz, t.snr_db,  
+                     t.mode or '?', t.state, t.text[-60:])  
+                    for t in tracks[:config.MAX_LANES]])  
+            except Exception:  
+                logger.emit("DSP_ERROR", level="ERROR",  
+                            details=traceback.format_exc())  
   
     def _emit(self, event, **data):  
         try:  
@@ -111,7 +120,7 @@ class WaterfallUI:
         top.pack(fill='x')  
         tk.Label(top, text="Вход:").pack(side='left')  
         self.devices = list_input_devices()   # [(index, name), ...]  
-        names = [f"{i}: {n}" for i, n in self.devices]  
+        names = [n for i, n in self.devices]  
         self.dev_var = tk.StringVar(value=names[0] if names else "")  
         self.dev_box = ttk.Combobox(top, textvariable=self.dev_var,  
                                     values=names, state='readonly', width=50)  
@@ -191,11 +200,14 @@ class WaterfallUI:
             logger.emit("AUDIO_ERROR", error=str(e))  
 
     def update_lanes(self, tracks):  
-        self.lanes.delete('1.0', 'end')  
-        for tid, f, bw, snr, mode, state, text in tracks[:config.MAX_LANES]:  
-            self.lanes.insert('end',  
-                f"#{tid:<4} {f:7.1f} Hz  bw {bw:4.0f}  {snr:5.1f} dB  "  
-                f"{mode or '?':<5} {state:<9} | {text}\n")  
+        lines = ''.join(  
+            f"#{tid:<4} {f:7.1f} Hz  bw {bw:4.0f}  {snr:5.1f} dB  "  
+            f"{mode or '?':<5} {state:<9} | {text}\n"  
+            for tid, f, bw, snr, mode, state, text in tracks[:config.MAX_LANES])  
+        if lines != getattr(self, '_lanes_cache', None):  
+            self._lanes_cache = lines  
+            self.lanes.delete('1.0', 'end')  
+            self.lanes.insert('end', lines)  
   
     def poll(self):  
         try:  
