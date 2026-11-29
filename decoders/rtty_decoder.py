@@ -4,6 +4,7 @@
 #           -> mix(space) -> boxcar(Tбит) -> env_s -> clipped ATC v3 -> бит-автомат.  
 import numpy as np  
 import config  
+from diagnostics import logger  
 from decoders.baudot import BAUDOT_LTRS, BAUDOT_FIGS, BAUDOT_RUS  
   
 LTRS, FIGS = 0x1B, 0x1F   # shift-коды ITA-2  
@@ -154,6 +155,7 @@ class RttyDecoder:
             self._state = 'idle'  
   
     def _decode_char(self, code):  
+        logger.emit("RTTY_CODE", code=f"{code:05b}", dec=code)  
         if code == LTRS:  
             self._shift = LTRS  
             return ''  
@@ -220,7 +222,6 @@ class RttyDecoder:
             self._sum_s += xs - self._buf_s[self._box_i]  
             self._buf_m[self._box_i] = xm  
             self._buf_s[self._box_i] = xs  
-            self._sum_s += bb_s[k] - self._buf_s[self._box_i]  
             self._box_i = (self._box_i + 1) % self._box_len  
   
             env_m = abs(self._sum_m) / self._box_len  
