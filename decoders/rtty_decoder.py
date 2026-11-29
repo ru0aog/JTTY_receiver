@@ -95,9 +95,9 @@ class RttyDecoder:
         bit = 1 if self._is_mark() else 0  
   
         # кольцевое окно последних blen решений + бегущий счёт mark  
-        self._bcount += bit - self._bbuf[self._bbuf_i]  
+        oldest = int(self._bbuf[self._bbuf_i])     # вытесняемый = самый старый  
+        self._bcount += bit - oldest  
         self._bbuf[self._bbuf_i] = bit  
-        oldest = self._bbuf[self._bbuf_i]          # вытесненный = самый старый  
         self._bbuf_i = (self._bbuf_i + 1) % self._blen  
         bl = self.bit_len  
   
