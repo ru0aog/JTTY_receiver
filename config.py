@@ -57,11 +57,8 @@ JTTY_TONE_STEP    = 31.25      # шаг тонов, Гц
 JTTY_SYM_S        = 0.032      # длительность символа, с  
 FIXED_JTTY_F0     = 953.125    # нижний тон при FIXED_FREQ=1000  
   
-# weak-signal режим (этап 1: снятие искусственных ограничений)  
-JTTY_SYNC_MIN_STRONG = 10      # порог sync при хорошем SNR (отсев ложных хитов)  
-JTTY_SYNC_MIN_WEAK   = 8       # порог sync при слабом сигнале  
-JTTY_SYNC_SNR_SPLIT  = 10.0    # граница SNR для выбора порога, дБ  
-JTTY_SNR_GATE_DB     = 3.0     # SNR-гейт перед WAVA (было 6.0)  
+# weak-signal режим (этап 1: снятие искусственных ограничений)    
+JTTY_SNR_GATE_DB     = 3.0     # SNR-гейт перед WAVA (было 6.0)    
 JTTY_WAVA_STARTS     = 128     # топ-N стартовых состояний WAVA (было 64)  
 JTTY_ACCUM_MAX_K     = 3       # искать повтор кадра до k циклов назад (0 = выкл)  
 JTTY_ACCUM_TOL       = 8       # допуск по позиции кадра, метрик (~±64 мс)
@@ -71,12 +68,13 @@ JTTY_SYNC_MIN_HARD = 6      # минимум hard-decoded sync-тонов (nsync
 # list-декодер (этап 4: порт jtty_tbcc_list_decoder.f90)  
 JTTY_DECODER          = 'list'   # 'wava' — текущий, 'list' — list-декодер  
 JTTY_LIST_COHERENT    = 4        # coherent_length: метрики по 1/2/4 символам  
-JTTY_LIST_WIDTH       = 4        # per_state_width: выживших путей на состояние  
-JTTY_LIST_WRAPS       = 2        # прогонов треллиса (wraps)  
-JTTY_LIST_HYPOTHESES  = 4        # топ-N замкнутых кандидатов -> CRC  
+JTTY_LIST_WIDTH       = 4        # per_state_width: выживших путей на состояние    
+JTTY_LIST_HYPOTHESES  = 4        # топ-N замкнутых кандидатов -> CRC    
 
-JTTY_COHERENT_METRIC = True   # True: дераотация z + когерентная метрика |Σz|²  
-                              # (только для CPFSK-передатчиков с непрерывной фазой)  
+JTTY_COHERENT_METRIC = True   # когерентная метрика |Σz|² с per-branch фазой    
+                              # (phi += w_step[tone]) + df из sync-символов.    
+                              # Корректна для CPFSK (jtty_tx: фаза непрерывна).    
+                              # False — некогерентная Σ|z|² (универсальная).    
 
 # --- UI --------------------------------------------------------------------  
 WF_W              = 512        # ширина водопада, px  
@@ -95,8 +93,7 @@ FIXED_MODE        = True       # True — один канал на FIXED_FREQ, �
 FIXED_FREQ        = 1000.0     # центральная частота канала, Гц  
 FIXED_MARK        = 1090.0     # измеренный верхний тон, Гц  
 FIXED_SPACE       = 906.0      # измеренный нижний тон, Гц  
-FIXED_DECODE      = 'JTTY'       # 'CW' или 'RTTY' или 'JTTY' 
-JTTY_F0           = 953.125    # нижний тон JTTY, Гц (центр ~1000)  
+FIXED_DECODE      = 'JTTY'       # 'CW' или 'RTTY' или 'JTTY'   
 
 # --- Waterfall UI ------------------------------------------------------------  
 WF_FLOOR_DB   = -20        # дефолтный Floor (нижний порог отображения, дБ)  

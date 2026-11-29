@@ -212,3 +212,26 @@ BEACON K` — наш вывод совпадает. `RUOAOG` — буква O, �
   ноль AUDIO_DROP, текст без дублей и пропусков.  
 
 
+## Этап 4: JTTY list-декодер (завершён, коммит 8cea02b)  
+  
+Порт `jtty_tbcc_list_decoder.f90` в `decoders/jtty_decoder.py`:  
+  
+- `_list_wava` — Витерби по суперпереходам (L=4 символа/блок, 16 веток),  
+  P=`JTTY_LIST_WIDTH` путей на состояние, packed_survivor (метрика + 46 бит +  
+  origin в int64), дедупликация по ключу, замыкание TBCC (origin == конечное  
+  состояние), топ-`JTTY_LIST_HYPOTHESES` кандидатов → CRC-12 → TEXT5.  
+- План треллиса `_build_plan(L)`: `branch_end_states`/`branch_sequence_indices`  
+  для L=4 (основной) и L=2 (хвост, 46 = 11×4 + 2).  
+- Когерентная метрика ветки `|Σ z·exp(-j·phi)|²` с per-branch фазой  
+  (`phi += ω_tone·nsps`) и df-коррекцией (`_est_df` по sync-символам).  
+  Под флагом `JTTY_COHERENT_METRIC` (True). Некогерентный fallback `Σ|z|²`.  
+- Комплексные метрики: `_push_metrics` возвращает `z` Гёрцеля; `_wava` берёт  
+  `|z|²` внутри (поведение не изменилось). ACCUM — когерентное усреднение z.  
+- Конфиг: `JTTY_DECODER` ('wava'/'list'), `JTTY_LIST_COHERENT` (4),  
+  `JTTY_LIST_WIDTH` (4), `JTTY_LIST_HYPOTHESES` (4), `JTTY_COHERENT_METRIC`.  
+- Поле `decoder=` и `df=` в логах `JTTY_DECODE`/`JTTY_FRAME`.  
+  
+Статус: 8/8 кадров на сигнале маяка, ~425 мс/кадр, паритет с wava подтверждён.  
+Тест на слабом сигнале отложен (см. TODO).  
+
+
