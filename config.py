@@ -69,7 +69,7 @@ JTTY_SMIN_DB = 4.6   # порог SNR по sync-символам (как smin в
 JTTY_SYNC_MIN_HARD = 6      # минимум hard-decoded sync-тонов (nsync > 6)   
   
 # list-декодер (этап 4: порт jtty_tbcc_list_decoder.f90)  
-JTTY_DECODER          = 'wava'   # 'wava' — текущий, 'list' — list-декодер  
+JTTY_DECODER          = 'list'   # 'wava' — текущий, 'list' — list-декодер  
 JTTY_LIST_COHERENT    = 4        # coherent_length: метрики по 1/2/4 символам  
 JTTY_LIST_WIDTH       = 4        # per_state_width: выживших путей на состояние  
 JTTY_LIST_WRAPS       = 2        # прогонов треллиса (wraps)  
