@@ -125,6 +125,11 @@ class JttyDecoder:
         # останутся доступны для повторной попытки  
         self._last_frame_end = base + i + 1  
         self.sync_score = score  
+        # контроль: захваченный кадр — argmax-тоны sync-символов  
+        sync_tones = ''.join(str(int(np.argmax(q[i + 4 * j])))  
+                             for j in range(N_SYNC))  
+        logger.emit("JTTY_SYNC_HIT", score=score, pos=base + i,  
+                    tones=sync_tones)  
         return [q[i + 4 * j] for j in range(N_SYM)]  
   
     # -- WAVA (circular Viterbi, 2 прохода по 46 символам) ---------------------  
@@ -207,7 +212,14 @@ class JttyDecoder:
     def process(self, block):  
         block = np.asarray(block, dtype=np.float32)  
         self._push_metrics(block)  
-        frame = self._find_sync()  
+        # контроль: раз в ~2 с — энергии 4 тонов и argmax последней метрики  
+        if self._sym_idx % 256 < 4 and self._sym_q:  
+            e = self._sym_q[-1]  
+            logger.emit("JTTY_METRIC",  
+                        e0=f"{e[0]:.3f}", e1=f"{e[1]:.3f}",  
+                        e2=f"{e[2]:.3f}", e3=f"{e[3]:.3f}",  
+                        tone=int(np.argmax(e)))  
+        frame = self._find_sync()   
         if frame is None:  
             return ''  
   
@@ -216,6 +228,9 @@ class JttyDecoder:
         pk = data_e.max(axis=1)  
         self.snr_db = float(10 * np.log10(  
             pk.mean() / (np.median(data_e) + 1e-12) + 1e-12))  
+        # контроль: argmax-тоны всех 46 data-символов до WAVA  
+        logger.emit("JTTY_FRAME", snr=f"{self.snr_db:.1f}",  
+                    tones=''.join(str(int(t)) for t in data_e.argmax(axis=1)))  
   
         bits = self._wava(data_e)  
         if bits is None or not self._crc12(bits):  
