@@ -589,8 +589,12 @@ class JttyDecoder:
         if not self._out:    
             return ''    
         text, frame_start = self._out.popleft()    
-        if text is None:    
-            self._last_frame_end = frame_start + 1    
+        if text is None:      
+            # откат только если граница ещё внутри этого кадра —      
+            # иначе отмотаем пометку более позднего кадра      
+            if self._last_frame_end <= frame_start + 4 * N_SYM:      
+                self._last_frame_end = frame_start + 1      
+            return ''      
             return ''    
         return text    
   
