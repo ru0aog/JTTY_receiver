@@ -62,8 +62,11 @@ class DspWorker(threading.Thread):
     def set_source(self, src):  
         """Атомарно подменить источник (вызывается из UI-потока)."""  
         old, self.src = self.src, src  
-        old.stop()  
-        src.start()  
+        try:  
+            old.stop()  
+        except Exception:  
+            pass  
+        src.start()   # исключение уйдёт в on_device -> AUDIO_ERROR  
         self.scanner = Scanner()  
         self.manager = SignalManager()  
         self._classified.clear()  
@@ -163,7 +166,10 @@ class WaterfallUI:
                         np.arange(len(v)), v).astype(np.uint8)  
         self.wf_data[self.wf_row] = row  
         self.wf_row = (self.wf_row + 1) % config.WF_H  
-        # рендер: собираем кадр из кольцевого буфера  
+        # рендер не чаще раза в 4 кадра — put() дорогой  
+        self._wf_skip = (getattr(self, '_wf_skip', 0) + 1) % 4  
+        if self._wf_skip:  
+            return  
         img = np.concatenate((self.wf_data[self.wf_row:],  
                               self.wf_data[:self.wf_row]))  
         hex_rows = ['{' + ' '.join(f'#{p:02x}{p:02x}00' for p in r) + '}'  
@@ -240,15 +246,22 @@ def main():
                 ui.dev_box.current(k)  
                 break  
   
-    src.start()  
     worker.start()  
     ui.root.after(config.UI_TICK_MS, ui.poll)  
+    ui.root.after(100, lambda: _start_audio(src))   # открыть вход после mainloop  
     try:  
         ui.root.mainloop()  
     finally:  
         worker._stop_event.set()  
         src.stop()  
         logger.stop()  
+  
+def _start_audio(src):  
+    try:  
+        src.start()  
+        logger.emit("AUDIO_OPENED")  
+    except Exception as e:  
+        logger.emit("AUDIO_ERROR", level="ERROR", error=str(e))  
   
 if __name__ == "__main__":  
     main()  
