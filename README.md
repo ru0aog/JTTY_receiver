@@ -3,7 +3,7 @@
 Многоканальный аудиоприёмник/декодер любительских цифровых видов связи  
 (CW, RTTY, JTTY) с графическим интерфейсом на Tkinter.
 
-![ADV](doc/JTTY_receiver_01.png)
+![JTTY_receiver](doc/JTTY_receiver_01.png)
   
 ## Возможности  
   
