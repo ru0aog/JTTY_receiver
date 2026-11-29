@@ -217,10 +217,15 @@ class WaterfallUI:
                              bg='black', fg='lightgreen', font=('Consolas', 9))  
         self.lanes.pack()  
         self.wf_img = tk.PhotoImage(width=config.WF_W, height=config.WF_H)  
-        self.cv.create_image(0, 0, anchor='nw', image=self.wf_img)  
+        self._wf_item = self.cv.create_image(0, 0, anchor='nw',  
+                                             image=self.wf_img)  
         # кольцевая матрица водопада: пишем по wf_row, без np.roll всей матрицы  
         self.wf_data = np.zeros((config.WF_H, config.WF_W), dtype=np.uint8)  
         self.wf_row = 0  
+        # PPM P6: PhotoImage принимает бинарные данные — в ~100 раз быстрее put()  
+        self._wf_ppm_hdr = (f"P6 {config.WF_W} {config.WF_H} 255 "  
+                            .encode('ascii'))  
+        self._wf_zeros = np.zeros((config.WF_H, config.WF_W), dtype=np.uint8)  
   
     def push_spectrum(self, sp):  
         lo = int(config.BAND_LO / config.FS * config.FFT_N)  
@@ -235,15 +240,16 @@ class WaterfallUI:
                         np.arange(len(v)), v).astype(np.uint8)  
         self.wf_data[self.wf_row] = row  
         self.wf_row = (self.wf_row + 1) % config.WF_H  
-        # рендер не чаще раза в 4 кадра — put() дорогой  
+        # рендер раз в 2 кадра — PPM дешёвый, но UI-тик всё равно ограничен  
         self._wf_skip = (getattr(self, '_wf_skip', 0) + 1) % 2  
         if self._wf_skip:  
             return  
         img = np.concatenate((self.wf_data[self.wf_row:],  
                               self.wf_data[:self.wf_row]))  
-        hex_rows = ['{' + ' '.join(f'#{p:02x}{p:02x}00' for p in r) + '}'  
-                    for r in img]  
-        self.wf_img.put(' '.join(hex_rows), to=(0, 0))  
+        # жёлтая палитра (R=G=p, B=0) -> бинарный PPM одним tobytes()  
+        rgb = np.stack((img, img, self._wf_zeros), axis=-1)  
+        self.wf_img = tk.PhotoImage(data=self._wf_ppm_hdr + rgb.tobytes())  
+        self.cv.itemconfig(self._wf_item, image=self.wf_img)  
 
     def draw_scope(self, sp):  
         """Линия спектра над водопадом + частоты двух пиков."""  
