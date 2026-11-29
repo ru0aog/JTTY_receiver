@@ -98,13 +98,14 @@ class RttyDecoder:
             if (self._bit_buf & 0x7) == 0 and ((self._bit_buf >> 3) & 0x7) == 0x7:  
                 self._state = 'start'  
                 # строб середины старт-бита: полбита от фронта минус уже прошедшие ~3  
-                self._strobe_in = max(1, int(bl / 2) - 3)  
+                self._strobe_in = max(1.0, bl / 2 - 3)  
             return  
   
         self._strobe_in -= 1  
         if self._strobe_in > 0:        # ждём середины бита  
             return  
-        self._strobe_in = int(round(bl))   # следующий строб через бит  
+        self._strobe_in += bl          # следующий строб через бит,  
+                                       # дробный остаток сохраняется  
   
         if self._state == 'start':  
             if bit == 0:               # подтверждённый старт-бит  
