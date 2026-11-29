@@ -165,6 +165,7 @@ class RttyDecoder:
             if self._sq_cnt > int(1.0 * self.fs):   # 1 с провала — закрыть  
                 self.squelch_open = False  
                 self._state = 'idle'  
+                self._prev_m_ang = None           # фаза через паузу невалидна  
         else:  
             self._sq_cnt = 0  
   
@@ -211,9 +212,9 @@ class RttyDecoder:
             # dphi — приращение за символ (~7.5 бит), а не за box_len  
             sym_len = 7.5 * self.bit_len  
             self.freq_offset = dphi * self.fs / (2 * np.pi * sym_len)  
-            # половина остатка за шаг, ограничение ±60 Гц — без самовозбуждения  
+            # 10% остатка за шаг, ограничение ±30 Гц — медленная петля  
             self._afc_hz = float(np.clip(  
-                self._afc_hz + 0.5 * self.freq_offset, -60.0, 60.0))  
+                self._afc_hz + 0.1 * self.freq_offset, -30.0, 30.0))  
             self._afc_acc = 0.0  
             self._afc_n = 0  
   
