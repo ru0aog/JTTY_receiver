@@ -15,13 +15,19 @@ from tracking.signal_manager import SignalManager
 # Декодеры — заглушки (этапы 5–8 плана V2)  
 # ---------------------------------------------------------------------------  
 class CwDecoder:  
-    def __init__(self, f0, input_rate=config.FS): self.f0, self.fs = f0, input_rate  
-    def process(self, block): return ""  
+    def __init__(self, f0, input_rate=config.FS):  
+        self.f0, self.fs = f0, input_rate  
+    def process(self, block):  
+        return ""  
+  
 class RttyDecoder:  
     def __init__(self, mark, space, input_rate=config.FS):  
         self.mark, self.space, self.fs = mark, space, input_rate  
-    def process(self, block): return ""  
-class JttyDecoder(RttyDecoder): pass  
+    def process(self, block):  
+        return ""  
+  
+class JttyDecoder(RttyDecoder):  
+    pass  
   
 def classify(track, sp):  
     pass  # TODO: этап 9 — тоны + sync probe  
@@ -43,10 +49,10 @@ class DspWorker(threading.Thread):
         self.src, self.ui_q = src, ui_q  
         self.scanner = Scanner()  
         self.manager = SignalManager()  
-        self._stop = threading.Event()  
+        self._stop_event = threading.Event()  
   
     def run(self):  
-        while not self._stop.is_set():  
+        while not self._stop_event.is_set():  
             blk = self.src.read(timeout=0.1)  
             if blk is None:  
                 continue  
@@ -60,7 +66,7 @@ class DspWorker(threading.Thread):
                         logger.emit("DECODER_STARTED", track_id=t.id,  
                                     state=t.mode)  
                 if t.decoder:  
-                    t.text += t.decoder.process(blk)  
+                    t.text = (t.text + t.decoder.process(blk))[-4096:]  
             self._emit("frame", spectrum=self.scanner.get_spectrum(),  
                        tracks=[(t.id, t.center_hz, t.snr_db,  
                                 t.mode, t.state, t.text) for t in tracks])  
@@ -76,6 +82,7 @@ class DspWorker(threading.Thread):
 # ---------------------------------------------------------------------------  
 class WaterfallUI:  
     LANE_H = 22  
+  
     def __init__(self, ui_q):  
         self.ui_q = ui_q  
         self.root = tk.Tk()  
@@ -101,7 +108,10 @@ class WaterfallUI:
                         np.arange(len(row)), row).astype(np.uint8)  
         self.wf_row = (self.wf_row + 1) % config.WF_H  
         self.wf_data[self.wf_row] = row  
-        # TODO: этап 10 — рендер через PIL.ImageTk, маркеры треков  
+        # временный рендер до этапа 10 (PIL.ImageTk): построчный put  
+        hexrow = '{' + ' '.join(  
+            f'#{v:02x}{v:02x}{v:02x}' for v in row) + '}'  
+        self.wf_img.put(hexrow, to=(0, self.wf_row))  
   
     def update_lanes(self, tracks):  
         self.lanes.delete('1.0', 'end')  
@@ -140,7 +150,7 @@ def main():
     try:  
         ui.root.mainloop()  
     finally:  
-        worker._stop.set()  
+        worker._stop_event.set()  
         src.stop()  
         logger.stop()  
   
