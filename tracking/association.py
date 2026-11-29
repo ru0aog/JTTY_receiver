@@ -1,13 +1,23 @@
 # tracking/association.py — сопоставление кандидатов и треков.  
-# Hard gate по частоте, затем стоимость C = w_f*D_f + w_b*D_b + w_s*D_s,  
+# Hard gate: по центру ИЛИ по перекрытию полос (фрагменты одного сигнала —  
+# юбка сильного CW — могут иметь центры дальше ASSOC_GATE_HZ).  
+# Затем стоимость C = w_f*D_f + w_b*D_b + w_s*D_s,  
 # жадное назначение по возрастанию стоимости.  
 import config  
   
 def _cost(track, cand):  
     df = abs(track.center_hz - cand.center_hz)  
-    if df > config.ASSOC_GATE_HZ:                    # hard gate  
+    # перекрытие полос трека и кандидата  
+    t_lo = track.center_hz - track.bandwidth_hz / 2  
+    t_hi = track.center_hz + track.bandwidth_hz / 2  
+    c_lo = cand.center_hz - cand.bandwidth_hz / 2  
+    c_hi = cand.center_hz + cand.bandwidth_hz / 2  
+    overlap = min(t_hi, c_hi) - max(t_lo, c_lo)  
+    if df > config.ASSOC_GATE_HZ and overlap <= 0:   # hard gate  
         return None  
-    d_f = df / config.ASSOC_GATE_HZ  
+    # при перекрытии полос частотная составляющая стоимости ослабляется:  
+    # центроид широкой области гуляет с ключением сигнала  
+    d_f = min(df, max(0.0, -overlap)) / config.ASSOC_GATE_HZ  
     bw = max(track.bandwidth_hz, 1.0)  
     d_b = abs(track.bandwidth_hz - cand.bandwidth_hz) / bw  
     d_s = abs(track.snr_db - cand.snr_db) / 30.0     # 30 дБ — шкала SNR  
