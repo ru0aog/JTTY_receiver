@@ -134,48 +134,54 @@ class JttyDecoder:
                     tones=sync_tones)  
         return [q[i + 4 * j] for j in range(N_SYM)]  
   
-    # -- WAVA (circular Viterbi, 2 прохода по 46 символам) ---------------------  
+    # -- WAVA (circular Viterbi, порт tbcc.f90) --------------------------------  
     def _wava(self, sym_e):  
-        """sym_e: (46,4) энергии тонов. Возвращает 46 бит payload+CRC."""  
-        # метрика перехода: для 2-битного выхода -> тон -> энергия  
-        # met[t][code] = энергия тона, соответствующего коду  
+        """sym_e: (46,4) энергии тонов.  
+        Per-start-state Viterbi как в tbcc.f90: для каждого стартового  
+        состояния s0 метрика инициализируется только в s0 (остальные -inf),  
+        прогон по 92 символам (2 прохода), traceback должен замкнуться на s0.  
+        Возвращает список (metric, bits) кандидатов по убыванию метрики."""  
+        # метрика перехода: 2-битный код -> тон -> энергия  
         met = np.zeros((2 * N_DATA, 4), dtype=np.float64)  
         seq = np.concatenate([sym_e, sym_e])           # 92 символа (2 прохода)  
         for t in range(2 * N_DATA):  
             for code in range(4):  
                 met[t, code] = seq[t][BITS2TONE[code]]  
   
-        # traceback: tb[t, s] = предок состояния s на шаге t  
-        tb = np.zeros((2 * N_DATA, NSTATES), dtype=np.int16)  
-        metric = np.zeros(NSTATES, dtype=np.float64)   # все старты равновероятны  
+        candidates = []  
+        for s0 in range(NSTATES):  
+            # метрика: только стартовое состояние допустимо (tbcc.f90)  
+            metric = np.full(NSTATES, -np.inf)  
+            metric[s0] = 0.0  
+            tb = np.zeros((2 * N_DATA, NSTATES), dtype=np.int16)  
   
-        for t in range(2 * N_DATA):  
-            nm = np.full(NSTATES, -np.inf)  
-            for s in range(NSTATES):  
-                if metric[s] == -np.inf:  
-                    continue  
-                for b in range(2):  
-                    ns = _TRE_NEXT[s, b]  
-                    m = metric[s] + met[t, _TRE_OUT[s, b]]  
-                    if m > nm[ns]:  
-                        nm[ns] = m  
-                        tb[t, ns] = s  
-            metric = nm  
+            for t in range(2 * N_DATA):  
+                nm = np.full(NSTATES, -np.inf)  
+                for s in range(NSTATES):  
+                    if metric[s] == -np.inf:  
+                        continue  
+                    for b in range(2):  
+                        ns = _TRE_NEXT[s, b]  
+                        m = metric[s] + met[t, _TRE_OUT[s, b]]  
+                        if m > nm[ns]:  
+                            nm[ns] = m  
+                            tb[t, ns] = s  
+                metric = nm  
   
-        # tail-biting: перебираем ВСЕ стартовые состояния, traceback  
-        # должен замкнуться на то же состояние (как в tbcc.f90)  
-        order = np.argsort(metric)[::-1]          # финалы по убыванию метрики  
-        for s0 in order:  
-            s = int(s0)  
+            # traceback от лучшего финала; путь обязан замкнуться на s0  
+            s = int(np.argmax(metric))  
+            if s != s0:  
+                continue                        # лучший путь не вернулся в s0  
             bits = np.zeros(2 * N_DATA, dtype=np.int8)  
-            ok = True  
             for t in range(2 * N_DATA - 1, -1, -1):  
-                bits[t] = s & 1                  # входной бит = LSB next  
+                bits[t] = s & 1                 # входной бит = LSB next  
                 s = int(tb[t, s])  
-            if s != int(s0):                     # путь не замкнулся — не тот  
-                continue  
-            return bits[N_DATA:]                 # второй проход = чистый  
-        return None                              # ни один путь не замкнулся  
+            if s != s0:  
+                continue                        # путь не замкнулся  
+            candidates.append((float(metric[s0]), bits[N_DATA:]))  
+  
+        candidates.sort(key=lambda c: -c[0])    # по убыванию метрики  
+        return candidates  
   
     # -- CRC-12 ---------------------------------------------------------------  
     @staticmethod  
@@ -234,12 +240,15 @@ class JttyDecoder:
         logger.emit("JTTY_FRAME", snr=self.snr_db,  
                     tones=''.join(str(int(t)) for t in data_e.argmax(axis=1)))  
   
-        bits = self._wava(data_e)  
-        if bits is None or not self._crc12(bits):  
+        text = ''  
+        for _, bits in self._wava(data_e):  
+            if self._crc12(bits):  
+                text = self._unpack_text5(bits)  
+                break  
+        if not text:  
             logger.emit("JTTY_CRC_FAIL", sync=self.sync_score,  
                         snr=self.snr_db)  
             return ''  
-        text = self._unpack_text5(bits)  
         # кадр декодирован — помечаем все 59 символов, чтобы не гонять  
         # WAVA на дублях (sync срабатывает на 3-4 соседних позициях)  
         self._last_frame_end = self._frame_start + 4 * N_SYM  
