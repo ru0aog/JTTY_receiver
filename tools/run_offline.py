@@ -1,0 +1,85 @@
+#!/usr/bin/env python3  
+# tools/run_offline.py — офлайн-прогон WAV через декодер без UI.  
+# Метрики: декодировано кадров/символов, тексты, df, время до первого декода.  
+# Использование:  
+#   python tools/run_offline.py tools/jtty_snr-15.wav --mode jtty --f0 953.125  
+#   python tools/run_offline.py tools/rtty.wav --mode rtty --mark 1090 --space 906 --rus  
+#   python tools/run_offline.py tools/cw.wav --mode cw --freq 800  
+import sys, os, argparse, json  
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  
+  
+import numpy as np  
+import soundfile as sf  
+import config  
+from diagnostics import logger  
+  
+  
+def read_wav(path):  
+    x, fr = sf.read(path, dtype='float32', always_2d=True)  
+    x = x[:, 0]  
+    if fr != config.FS:  
+        n_out = int(len(x) * config.FS / fr)  
+        x = np.interp(np.linspace(0, len(x) - 1, n_out),  
+                      np.arange(len(x)), x).astype(np.float32)  
+    return x  
+  
+  
+def run(path, mode, **kw):  
+    x = read_wav(path)  
+    dur = len(x) / config.FS  
+  
+    if mode == 'jtty':  
+        from decoders.jtty_decoder import JttyDecoder  
+        dec = JttyDecoder(kw.get('f0', config.FIXED_JTTY_F0))  
+    elif mode == 'rtty':  
+        from decoders.rtty_decoder import RttyDecoder  
+        dec = RttyDecoder(kw.get('mark', config.FIXED_MARK),  
+                          kw.get('space', config.FIXED_SPACE),  
+                          rus=kw.get('rus', getattr(config, 'RTTY_RUS', False)))  
+    elif mode == 'cw':  
+        from decoders.cw_decoder import CwDecoder  
+        dec = CwDecoder(kw.get('freq', config.FIXED_FREQ))  
+    else:  
+        raise ValueError(mode)  
+  
+    texts, first_decode_t = [], None  
+    t = 0.0  
+    for off in range(0, len(x) - config.BLOCK + 1, config.BLOCK):  
+        blk = x[off:off + config.BLOCK]  
+        t = off / config.FS  
+        out = dec.feed(blk)  
+        if out:  
+            if first_decode_t is None:  
+                first_decode_t = t  
+            texts.append((round(t, 2), out))  
+  
+    if hasattr(dec, 'close'):  
+        dec.close()  
+  
+    return {  
+        'file': path, 'mode': mode, 'dur_s': round(dur, 1),  
+        'first_decode_s': first_decode_t,  
+        'n_outputs': len(texts),  
+        'text': ''.join(o for _, o in texts),  
+        'outputs': texts,  
+    }  
+  
+  
+if __name__ == '__main__':  
+    ap = argparse.ArgumentParser()  
+    ap.add_argument('wav')  
+    ap.add_argument('--mode', required=True, choices=['jtty', 'rtty', 'cw'])  
+    ap.add_argument('--f0', type=float)  
+    ap.add_argument('--mark', type=float)  
+    ap.add_argument('--space', type=float)  
+    ap.add_argument('--freq', type=float)  
+    ap.add_argument('--rus', action='store_true')  
+    ap.add_argument('--json', action='store_true', help='полный JSON с outputs')  
+    a = ap.parse_args()  
+  
+    r = run(a.wav, a.mode, f0=a.f0, mark=a.mark, space=a.space,  
+            freq=a.freq, rus=a.rus)  
+    if not a.json:  
+        r.pop('outputs')  
+    print(json.dumps(r, ensure_ascii=False, indent=1))  
+    logger.stop()  
