@@ -110,9 +110,12 @@ class JttyProbeManager:
                 continue  
             t = (s.origin_sample + r['frame_start'] * s.dec.hop) \
                 / config.FS  
-            s.hits.append({'t': t, 'score': r['score'],  
-                           'ssnr': r['ssnr'], 'offset': r['offset']})  
-            s.last_hit_s = t  
+            s.hits.append({'t': t, 'score': r['score'],    
+                           'ssnr': r['ssnr'], 'offset': r['offset']})    
+            if len(s.hits) > getattr(config, 'MAX_PROBE_HITS', 32):    
+                s.hits = s.hits[-getattr(config, 'MAX_PROBE_HITS', 32):]    
+            s.last_hit_s = now_s   # единая шкала с assigned_s/now_s —    
+                                   # время аудиопотока, не время hit    
             ok, reason, diag = confirm_candidate(  
                 s.hits,  
                 getattr(config, 'CONFIRM_JTTY_MIN_HITS', 3),  
@@ -131,10 +134,12 @@ class JttyProbeManager:
         return confirmed  
   
     # -- внутреннее ----------------------------------------------------  
-    def _candidate(self, s):  
-        d = s.diag  
+    def _candidate(self, s):    
+        d = s.diag    
+        # offset_intercept/slope/t_min/t_max выставляются в jtty_confirm    
+        # одним блоком (при offset_n >= 4) — либо все есть, либо все None    
         f0i = s.f0 + d['offset_intercept'] \
-            if d.get('offset_intercept') is not None else s.f0  
+            if d.get('offset_intercept') is not None else s.f0    
         slope = d.get('offset_slope') or 0.0  
         return {'track_id': s.track_id, 'f0': s.f0,  
                 'f0_initial': f0i,  
