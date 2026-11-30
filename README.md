@@ -83,7 +83,13 @@ AudioSource (sounddevice / wav)
 - `BUGS.MD` — журнал выявленных и исправленных багов  
 - `DEV.MD` — заметки для разработчиков (архитектура, отладка, сборка)  
 - `TODO.MD` — планы развития  
-  
+
+## Офлайн-инструменты
+  tools/scan_jtty_grid.py WAV --f0 F — сканер сетки f0:  
+  проба на каждой точке PROBE_JTTY_F0_STEPS, группировка  
+  соседних обнаружений, JSON с кандидатами (f0, hits,  
+  offset_med, f0_est). Без полного декода.  
+
 ## Использованные порты и лицензии  
   
 - **WSJT-X** (Joe Taylor K1JT, Steve Franke K9AN и команда WSJT) —  
