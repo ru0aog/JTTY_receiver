@@ -171,8 +171,9 @@ class DspWorker(threading.Thread):
                                 # сетка пробников вокруг пика трека;  
                                 # полный декодер — после sync_confirmed (7D)  
                                 # PROBE_JTTY_F0_STEPS — список смещений f0, Гц  
-                                steps = getattr(config, 'PROBE_JTTY_F0_STEPS',  
-                                                [-16, -8, 0, 8, 16])  
+                                steps = getattr(config,  
+                                                'LIVE_JTTY_F0_STEPS',  
+                                                [-8, 0, 8])  
                                 f0c = getattr(t, 'center_hz',  
                                               t.peak_hz) \
                                     - 1.5 * config.JTTY_TONE_STEP  

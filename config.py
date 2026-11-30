@@ -80,7 +80,9 @@ JTTY_OFFSET_DEBUG    = False   # сохранять пары (nominal, shifted) 
                                # в _offset_debug для диагностики    
 
 # --- JTTY SCANNER (offline grid probe) -------------------------------------    
-PROBE_JTTY_F0_STEPS = [-16, -8, 0, 8, 16]   # сетка вокруг базовой f0, Гц    
+# PROBE_JTTY_F0_STEPS = [-16, -8, 0, 8, 16]   # сетка вокруг базовой f0, Гц
+PROBE_JTTY_F0_STEPS = [-16, -8, 0, 8, 16]   # офлайн-сканер (не трогать)  
+LIVE_JTTY_F0_STEPS  = [-8, 0, 8]            # live-менеджер, сетка вокруг пика  
 PROBE_JTTY_MIN_HITS = 1                      # минимум hits для подтверждения точки    
   
 # --- JTTY CONFIRM (кандидат -> подтверждённый сигнал) ------------------------    
@@ -105,11 +107,11 @@ CONFIRM_JTTY_OFFSET_RESIDUAL_MAD = 2.0   # макс. MAD остатков offset
 RING_BUFFER_S = 30        # shared PCM ring buffer, с (~1 МБ float32 при 16 кГц)    
                           # для protocol confirmation и диагностики    
 
-# --- JTTY live probe manager (коммит 7B) ---  
-MAX_JTTY_PROBES = 8            # глобальный бюджет probe_only-декодеров  
-JTTY_PROBES_PER_TRACK = 5      # макс. пробников на одну активную область  
-JTTY_PROBE_TIMEOUT_S = 12.0    # слот освобождается, если нет hits дольше  
-JTTY_PROBE_MIN_HOLD_S = 5.0    # минимальное время удержания слота  
+# --- JTTY live probe manager (коммит 7B) ---    
+MAX_JTTY_PROBES = 16           # глобальный бюджет probe_only-декодеров    
+JTTY_PROBES_PER_TRACK = 3      # макс. пробников на одну активную область    
+JTTY_PROBE_TIMEOUT_S = 12.0    # слот освобождается, если нет hits дольше    
+JTTY_PROBE_MIN_HOLD_S = 5.0    # минимальное время удержания слота    
 
 MAX_PROBE_HITS = 32            # макс. история hits на слот (последние N)  
 
