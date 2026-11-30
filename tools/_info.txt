@@ -66,6 +66,13 @@ python JTTY_receiver.py --wav tools/jtty_snr-17.wav
   python tools/run_offline.py tools/jtty_snr$_.wav --mode jtty  
 }  
 
+матрица по расстройке:
+5,15,30 | % {  
+  python tools/gen_jtty_wav.py --snr -10 --df $_ --out tools/jtty_df$_.wav  
+  python tools/run_offline.py tools/jtty_df$_.wav --mode jtty  
+}  
+
+
 
 
 # частотная расстройка — проверка _est_df  
