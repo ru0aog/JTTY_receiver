@@ -520,28 +520,15 @@ class JttyDecoder:
         if frame is None:    
             return self._pop_out()     # слить готовый текст из worker'а  
   
-        data_z = np.array(frame[N_SYNC:])               # (46,4) комплексные      
-        data_e = np.abs(data_z) ** 2                    # энергии для SNR/argmax      
-        # смещение частоты по фазам sync (fpk из референса).      
-        # Нужно всегда, не только когерентной метрике: при df>2-3 Гц      
-        # фаза убегает на df*T за кадр и ломает и когерентную метрику,      
-        # и накопление повторов.      
-        df = self._est_df(np.array(frame[:N_SYNC]), self._frame_start)      
-        df = float(np.clip(df, -20.0, 20.0))            # защита от шумной оценки      
-        if abs(df) > 1.5:        
-            # дераотация z к опоре sample 0: измеренная корреляция тона        
-            # при расстройке df имеет фазу 2*pi*df*(n0+nsps/2)/fs,        
-            # где n0 — абсолютный сэмпл начала окна метрики.        
-            # Снимаем её — дальше кадр обрабатывается как df=0.        
-            # data-символы кадра: метрики frame_start + 4*j, j = 13..58        
-            m_idx = self._frame_start + 4 * np.arange(N_SYNC, N_SYM)  # (46,)        
-            n0 = m_idx * self.hop + self.nsps / 2                     # (46,)        
-            data_z = data_z * np.exp(        
-                -2j * np.pi * df * n0[:, None] / self.fs)        
-            data_e = np.abs(data_z) ** 2        
-            df_used = 0.0        
-        else:      
-            df_used = df    # малая расстройка — оставляем для w_step      
+        data_z = np.array(frame[N_SYNC:])               # (46,4) комплексные        
+        data_e = np.abs(data_z) ** 2                    # энергии для SNR/argmax        
+        # смещение частоты по фазам sync (fpk из референса).        
+        # Оцениваем всегда — df нужен для логирования и w_step        
+        # когерентной метрики. Дераотации data_z нет: для некогерентной        
+        # метрики (|z|^2) поворот фазы бесполезен, а для когерентной        
+        # расстройка учитывается через df в _list_wava.        
+        df = self._est_df(np.array(frame[:N_SYNC]), self._frame_start)        
+        df = float(np.clip(df, -20.0, 20.0))            # защита от шумной оценки        
         # SNR: пиковая тон-энергия vs медиана (как pt/pn в референсе)  
         pk = data_e.max(axis=1)  
         self.snr_db = float(10 * np.log10(  
@@ -596,9 +583,9 @@ class JttyDecoder:
         # кадр -> worker; при переполнении очереди кадр отбрасывается,  
         # а не копит отставание от реального времени  
         try:  
-            self._frame_q.put_nowait(      
-                (data_z, self.snr_db, self.sync_score,      
-                 self._frame_start, df_used))      
+            self._frame_q.put_nowait(        
+                (data_z, self.snr_db, self.sync_score,        
+                 self._frame_start, df)) 
             # помечаем весь кадр СРАЗУ — иначе sync на соседних позициях  
             # (3-4 хита на кадр) поставит дубли в очередь до того, как  
             # worker успеет декодировать и пометить _last_frame_end  
@@ -609,9 +596,9 @@ class JttyDecoder:
             # В реальном времени ветка почти недостижима (worker успевает).    
             self._last_frame_end = self._frame_start + 4 * N_SYM      
             logger.emit("JTTY_QUEUE_FULL", sync=self.sync_score)      
-            self._decode_frame(      
-                (data_z, self.snr_db, self.sync_score,      
-                 self._frame_start, df_used))      
+            self._decode_frame(        
+                (data_z, self.snr_db, self.sync_score,        
+                 self._frame_start, df))  
         return self._pop_out()  
   
     def _pop_out(self):    
