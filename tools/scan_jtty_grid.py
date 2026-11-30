@@ -154,9 +154,9 @@ def scan(path, f0_base, diag=False):
     c_period = getattr(config, 'CONFIRM_JTTY_BEACON_PERIOD', 2.496)  
     c_tol = getattr(config, 'CONFIRM_JTTY_TIMING_TOL', 0.25)  
     c_mad = getattr(config, 'CONFIRM_JTTY_OFFSET_RESIDUAL_MAD', 2.0)  
-    for c in detected:          
-        ok, reason, cd = confirm_candidate(          
-            c, c_min_hits, c_period, c_tol, c_mad)          
+    for c in detected:            
+        ok, reason, cd = confirm_candidate(            
+            c['hits_detail'], c_min_hits, c_period, c_tol, c_mad)
         c['sync_confirmed'] = ok          
         c['reject_reason'] = reason                
         # диагностика confirm — из того же прохода, что и проверка    
