@@ -121,9 +121,12 @@ class JttyProbeManager:
                 self._check_timeout(s, now_s)  
                 continue  
             t = (s.origin_sample + r['frame_start'] * s.dec.hop) \
-                / config.FS  
-            s.hits.append({'t': t, 'score': r['score'],    
-                           'ssnr': r['ssnr'], 'offset': r['offset']})    
+                / config.FS    
+            s.hits.append({'t': t, 'score': r['score'],      
+                           'ssnr': r['ssnr'], 'offset': r['offset']})      
+            logger.emit('JTTY_PROBE_HIT', track=s.track_id, f0=s.f0,  
+                        t=round(t, 3), score=r['score'],  
+                        ssnr=r['ssnr'], offset=round(r['offset'], 2))  
             if len(s.hits) > getattr(config, 'MAX_PROBE_HITS', 32):    
                 s.hits = s.hits[-getattr(config, 'MAX_PROBE_HITS', 32):]    
             s.last_hit_s = now_s   # единая шкала с assigned_s/now_s —    
@@ -142,7 +145,13 @@ class JttyProbeManager:
                 logger.emit('JTTY_SYNC_CONFIRMED', track=s.track_id,  
                             f0=s.f0, n_unique=diag['n_unique'])  
             else:  
-                self._check_timeout(s, now_s)  
+                if reason != 'insufficient_hits' or len(s.hits) >= 3:  
+                    logger.emit('JTTY_CONFIRM_REJECT', track=s.track_id,  
+                                f0=s.f0, reason=reason,  
+                                n_unique=diag.get('n_unique'),  
+                                timing_err=diag.get('timing_max_err'),  
+                                offset_mad=diag.get('offset_mad'))  
+                self._check_timeout(s, now_s)    
         return confirmed  
   
     # -- внутреннее ----------------------------------------------------  
