@@ -117,19 +117,33 @@ def main():
                     help='постоянное смещение частоты, Гц')    
     ap.add_argument('--df', type=float, default=0.0,    
                     help='линейный дрейф частоты, Гц/с')    
-    ap.add_argument('--repeat', type=int, default=1)  
-    ap.add_argument('--gap', type=float, default=0.5, help='пауза между посылками, с')  
-    ap.add_argument('--seed', type=int, default=0)  
-    ap.add_argument('--out', default='jtty_test.wav')  
-    a = ap.parse_args()  
-  
-    frames = message_frames(a.text) * a.repeat  
-    sig = synth(frames, a.f0, offset=a.offset, drift=a.df, gap_s=a.gap)    
-    sig = add_noise(sig, a.snr, a.seed)  
-    write_wav(a.out, sig)  
-    print(f"{a.out}: {len(sig)/FS:.1f} с, {len(frames)} кадров, "    
-          f"f0={a.f0} Гц, offset={a.offset} Гц, drift={a.df} Гц/с, "    
-          f"SNR={a.snr} дБ")    
+    ap.add_argument('--repeat', type=int, default=1)    
+    ap.add_argument('--gap', type=float, default=0.5, help='пауза между посылками, с')    
+    ap.add_argument('--no-signal', action='store_true',    
+                    help='только шум, без JTTY-сигнала (для теста ложных sync)')    
+    ap.add_argument('--dur', type=float, default=0.0,    
+                    help='длительность noise-only файла, с (0 = как у сигнала)')    
+    ap.add_argument('--seed', type=int, default=0)    
+    ap.add_argument('--out', default='jtty_test.wav')    
+    a = ap.parse_args()    
+    
+    if a.no_signal:    
+        # чистый AWGN без сигнала — для проверки ложных sync-детекций.    
+        # Длительность: --dur или дефолт 18 с (как у стандартного файла).    
+        dur = a.dur if a.dur > 0 else 18.0    
+        rng = np.random.default_rng(a.seed)    
+        sig = (rng.standard_normal(int(FS * dur)) * 0.1).astype(np.float32)    
+        write_wav(a.out, sig)    
+        print(f"{a.out}: {dur:.1f} с, noise-only (без сигнала), seed={a.seed}")    
+        return    
+    
+    frames = message_frames(a.text) * a.repeat    
+    sig = synth(frames, a.f0, offset=a.offset, drift=a.df, gap_s=a.gap)      
+    sig = add_noise(sig, a.snr, a.seed)    
+    write_wav(a.out, sig)    
+    print(f"{a.out}: {len(sig)/FS:.1f} с, {len(frames)} кадров, "      
+          f"f0={a.f0} Гц, offset={a.offset} Гц, drift={a.df} Гц/с, "      
+          f"SNR={a.snr} дБ")      
   
   
 if __name__ == '__main__':  
