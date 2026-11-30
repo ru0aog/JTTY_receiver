@@ -56,6 +56,18 @@ python JTTY_receiver.py --wav tools/jtty_snr-17.wav
 
 
 
+перегенерируем файлы:
+-15,-17,-20 | % {  
+  python tools/gen_jtty_wav.py --snr $_ --out tools/jtty_snr$_.wav  
+}  
+
+прогон:
+-15,-17,-20 | % {  
+  python tools/run_offline.py tools/jtty_snr$_.wav --mode jtty  
+}  
+
+
+
 # частотная расстройка — проверка _est_df  
 python tools/gen_jtty_wav.py --df 15 --out tools/jtty_df15.wav  
   

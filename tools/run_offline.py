@@ -47,23 +47,20 @@ def run(path, mode, **kw):
     for off in range(0, len(x) - config.BLOCK + 1, config.BLOCK):  
         blk = x[off:off + config.BLOCK]  
         t = off / config.FS  
-        out = dec.feed(blk)  
+        out = dec.process(blk) if mode == 'jtty' else dec.feed(blk)    
         if out:  
             if first_decode_t is None:  
                 first_decode_t = t  
             texts.append((round(t, 2), out))  
   
-    # JttyDecoder асинхронный: feed() кладёт блоки в worker-поток.    
-    # Без паузы close() оборвёт обработку хвоста файла — последний    
-    # кадр (~2.5 с аудио) потеряется в метриках.    
-    if mode == 'jtty':      
-        import time      
-        time.sleep(3.0)      
-        out = dec.feed(np.zeros(config.BLOCK, dtype=np.float32))      
-        if out:      
-            if first_decode_t is None:    
-                first_decode_t = t    
-            texts.append((round(t, 2), out))        
+    # JttyDecoder синхронный: добиваем хвост нулевым блоком,      
+    # чтобы _find_sync увидел последний кадр целиком.      
+    if mode == 'jtty':        
+        out = dec.process(np.zeros(config.BLOCK, dtype=np.float32))        
+        if out:        
+            if first_decode_t is None:      
+                first_decode_t = t      
+            texts.append((round(t, 2), out))          
     
     if hasattr(dec, 'close'):    
         dec.close()    
