@@ -18,20 +18,22 @@ from decoders.jtty_confirm import confirm_candidate
 FREE, PROBING, SYNC_CONFIRMED = 'free', 'probing', 'sync_confirmed'  
   
   
-class _Slot:  
-    __slots__ = ('state', 'track_id', 'f0', 'dec', 'origin_sample',  
-                 'hits', 'assigned_s', 'last_hit_s', 'diag')  
-  
-    def __init__(self):  
-        self.state = FREE  
-        self.track_id = None  
-        self.f0 = None  
-        self.dec = None  
-        self.origin_sample = None  
-        self.hits = []  
-        self.assigned_s = 0.0  
-        self.last_hit_s = None  
-        self.diag = None  
+class _Slot:    
+    __slots__ = ('state', 'track_id', 'f0', 'snr', 'dec',    
+                 'origin_sample', 'hits', 'assigned_s', 'last_hit_s',    
+                 'diag')    
+    
+    def __init__(self):    
+        self.state = FREE    
+        self.track_id = None    
+        self.f0 = None    
+        self.snr = 0.0    
+        self.dec = None    
+        self.origin_sample = None    
+        self.hits = []    
+        self.assigned_s = 0.0    
+        self.last_hit_s = None    
+        self.diag = None    
   
     def release(self):  
         if self.dec is not None:  
@@ -66,27 +68,37 @@ class JttyProbeManager:
         self.slots = [_Slot() for _ in range(self.max_probes)]  
   
     # -- назначение ---------------------------------------------------  
-    def assign(self, track_id, f0_hz, now_s):  
-        """Назначить свободный слот треку на частоту f0_hz.  
-        Возвращает True/False (нет бюджета / лимит на трек)."""  
-        if self._track_slots(track_id) >= self.per_track:  
-            return False  
-        if self._has(track_id, f0_hz):  
-            return False                      # дубликат не создаём  
-        slot = self._free_slot()  
-        if slot is None:  
-            return False  
-        slot.state = PROBING  
-        slot.track_id = track_id  
-        slot.f0 = f0_hz  
-        slot.dec = JttyDecoder(f0_hz=f0_hz, probe_only=True)  
-        slot.origin_sample = None             # до первого блока  
-        slot.hits = []  
-        slot.assigned_s = now_s  
-        slot.last_hit_s = None  
-        slot.diag = None  
-        logger.emit('JTTY_PROBE_ASSIGN', track=track_id, f0=f0_hz)  
-        return True  
+    def assign(self, track_id, f0_hz, now_s, snr=0.0):    
+        """Назначить слот треку на частоту f0_hz.    
+        При исчерпании бюджета вытесняет PROBING-слот с наименьшим    
+        snr, если он слабее нового трека и min_hold истёк.    
+        SYNC_CONFIRMED не вытесняется никогда.    
+        Возвращает True/False."""    
+        if self._track_slots(track_id) >= self.per_track:    
+            return False    
+        if self._has(track_id, f0_hz):    
+            return False                      # дубликат не создаём    
+        slot = self._free_slot()    
+        if slot is None:    
+            slot = self._evictable(snr, now_s)    
+            if slot is None:    
+                return False    
+            logger.emit('JTTY_PROBE_EVICT', track=slot.track_id,    
+                        f0=slot.f0, snr=slot.snr, new_snr=snr)    
+            slot.release()    
+        slot.state = PROBING    
+        slot.track_id = track_id    
+        slot.f0 = f0_hz    
+        slot.snr = snr    
+        slot.dec = JttyDecoder(f0_hz=f0_hz, probe_only=True)    
+        slot.origin_sample = None             # до первого блока    
+        slot.hits = []    
+        slot.assigned_s = now_s    
+        slot.last_hit_s = None    
+        slot.diag = None    
+        logger.emit('JTTY_PROBE_ASSIGN', track=track_id, f0=f0_hz,    
+                    snr=snr)    
+        return True    
   
     def release_track(self, track_id):  
         """TRACK_LOST: освободить все слоты трека."""  
@@ -174,7 +186,17 @@ class JttyProbeManager:
             if s.state == FREE:  
                 return s  
         return None  
-  
+
+    def _evictable(self, new_snr, now_s):    
+        """Слабейший PROBING-слот, который можно вытеснить:    
+        snr ниже нового трека и min_hold истёк.    
+        SYNC_CONFIRMED не вытесняется."""    
+        cands = [s for s in self.slots    
+                 if s.state == PROBING    
+                 and s.snr < new_snr    
+                 and now_s - s.assigned_s > self.min_hold_s]    
+        return min(cands, key=lambda s: s.snr) if cands else None    
+
     def close(self):  
         for s in self.slots:  
             s.release()
