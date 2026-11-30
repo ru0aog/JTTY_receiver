@@ -13,6 +13,7 @@ import config
 from diagnostics import logger  
 from run_offline import read_wav  
 from decoders.jtty_decoder import JttyDecoder  
+from decoders.jtty_confirm import unique_hit_times, confirm_candidate  
   
   
 def group_candidates(grid_results, step, min_hits, f0_base):  
@@ -55,90 +56,7 @@ def group_candidates(grid_results, step, min_hits, f0_base):
             'hits_detail': best.get('hits_detail', []),    
         })    
     out.sort(key=lambda c: c['f0'])  
-    return out  
-
-def unique_hit_times(hits, frame_period):  
-    """Времена hits без повторных детекций одного кадра.  
-    Hits ближе 0.5·frame_period друг к другу сливаются в один  
-    (сравнение с последней СОХРАНЁННОЙ отметкой, не исходной).  
-    Возвращает отсортированный список уникальных времён."""  
-    ts = sorted(h['t'] for h in hits)  
-    out = []  
-    for t in ts:  
-        if not out or t - out[-1] > 0.5 * frame_period:  
-            out.append(t)  
-    return out  
-
-def confirm_candidate(cand, min_hits, frame_period, timing_tol, offset_mad):      
-    """Подтверждение кандидата по hits_detail победившей точки.      
-    Чистая функция: не знает про WAV/декодер, не мутирует вход.      
-    Критерии (детерминированный приоритет отказа):      
-      1. insufficient_hits — уникальных времён < min_hits      
-         (повторные детекции одного кадра не считаются)      
-      2. timing_fail — интервал между уникальными отметками не кратен  
-         frame_period ± timing_tol (при <2 уникальных — пропускается;  
-         при штатном min_hits=3 недостижимо)  
-      3. offset_fail — MAD остатков offsets после линейного  
-         детренда по времени > offset_mad. Пары (t, offset)  
-         дедуплицируются по временным кластерам (один кадр =  
-         одно измерение). При <4 точек — пропуск (insufficient_data).  
-    Возвращает (confirmed, reject_reason, diag) — diag:      
-    {'n_unique', 'dts', 'timing_max_err', 'offset_n', 'offset_mad'}."""      
-    hits = cand.get('hits_detail', [])      
-      
-    # дедупликация ДО проверки min_hits: три детекции одного кадра    
-    # не должны проходить как три независимых наблюдения    
-    ts = unique_hit_times(hits, frame_period)        
-    diag = {'n_unique': len(ts), 'dts': [],        
-            'timing_max_err': None, 'offset_n': 0, 'offset_mad': None,    
-            'offset_slope': None, 'offset_intercept': None,  
-            'offset_t_min': None, 'offset_t_max': None}          
-    if len(ts) < min_hits:      
-        return False, 'insufficient_hits', diag      
-      
-    # timing: каждый интервал кратен периоду (Δt ≈ k·T ± tol·T);    
-    # при <2 уникальных отметок интервалов нет — критерий пропускается    
-    dts = [b - a for a, b in zip(ts, ts[1:])]  
-    errs = [abs(dt / frame_period - round(dt / frame_period))  
-            for dt in dts]  
-    diag['dts'] = [round(dt, 3) for dt in dts]  
-    max_err = max(errs, default=0.0)  
-    diag['timing_max_err'] = round(max_err, 3)  
-    if max_err > timing_tol:  
-        return False, 'timing_fail', diag  
-      
-    # offset: MAD остатков после линейного детренда по времени.  
-    # Дрейф частоты — законное поведение сигнала; шумовые offsets  
-    # случайны и детренд их не упорядочит.  
-    # Пары (t, offset) дедуплицируются по тем же временным кластерам,  
-    # что и timing: один кадр = одно измерение offset.  
-    # Тренд по реальному времени h['t'], не по номеру hit —  
-    # неравномерные интервалы не искажают оценку наклона.  
-    # При <4 точек аппроксимация ненадёжна — критерий пропускается.  
-    pairs = []  # (t, offset) по уникальным временным кластерам  
-    for h in sorted(hits, key=lambda h: h['t']):  
-        if not (h['offset_ok'] and h['offset'] is not None):  
-            continue  
-        if pairs and h['t'] - pairs[-1][0] <= 0.5 * frame_period:  
-            continue                    # тот же кадр — пропуск  
-        pairs.append((h['t'], h['offset']))  
-    diag['offset_n'] = len(pairs)    
-    if len(pairs) >= 4:    
-        tt = np.array([p[0] for p in pairs])  
-        oo = np.array([p[1] for p in pairs])  
-        slope, intercept = np.polyfit(tt, oo, 1)   # Гц/с; intercept при t=0  
-        resid = oo - (slope * tt + intercept)    
-        med = float(np.median(resid))    
-        mad = float(np.median(np.abs(resid - med)))    
-        diag['offset_slope'] = round(float(slope), 3)    
-        diag['offset_intercept'] = round(float(intercept), 3)  
-        diag['offset_t_min'] = round(float(tt.min()), 3)  
-        diag['offset_t_max'] = round(float(tt.max()), 3)  
-        diag['offset_mad'] = round(mad, 3)    
-        if mad > offset_mad:  
-            return False, 'offset_fail', diag  
-  
-    return True, None, diag  
+    return out
 
 def protocol_check(path, f0_hz):  
     """Полный декод WAV на f0_hz с per-frame CRC через обёртку _pop_out.  
