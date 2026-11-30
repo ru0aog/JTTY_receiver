@@ -93,16 +93,14 @@ def confirm_candidate(cand, min_hits, frame_period, timing_tol, offset_mad):
       
     # timing: каждый интервал кратен периоду (Δt ≈ k·T ± tol·T);    
     # при <2 уникальных отметок интервалов нет — критерий пропускается    
-    max_err = 0.0    
-    for dt in (b - a for a, b in zip(ts, ts[1:])):    
-        diag['dts'].append(round(dt, 3))    
-        k = dt / frame_period    
-        err = abs(k - round(k))    
-        max_err = max(max_err, err)    
-        if err > timing_tol:    
-            diag['timing_max_err'] = round(max_err, 3)    
-            return False, 'timing_fail', diag    
-    diag['timing_max_err'] = round(max_err, 3)    
+    dts = [b - a for a, b in zip(ts, ts[1:])]  
+    errs = [abs(dt / frame_period - round(dt / frame_period))  
+            for dt in dts]  
+    diag['dts'] = [round(dt, 3) for dt in dts]  
+    max_err = max(errs, default=0.0)  
+    diag['timing_max_err'] = round(max_err, 3)  
+    if max_err > timing_tol:  
+        return False, 'timing_fail', diag  
       
     # offset: MAD по валидным оценкам; <2 значений — пропуск      
     offs = [h['offset'] for h in hits if h['offset_ok']      
