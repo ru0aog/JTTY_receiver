@@ -77,8 +77,10 @@ def confirm_candidate(cand, min_hits, frame_period, timing_tol, offset_mad):
       2. timing_fail — интервал между уникальными отметками не кратен  
          frame_period ± timing_tol (при <2 уникальных — пропускается;  
          при штатном min_hits=3 недостижимо)  
-      3. offset_fail — MAD валидных offsets > offset_mad.      
-         При <2 валидных offsets — пропуск (insufficient_data).      
+      3. offset_fail — MAD остатков offsets после линейного  
+         детренда по времени > offset_mad. Пары (t, offset)  
+         дедуплицируются по временным кластерам (один кадр =  
+         одно измерение). При <4 точек — пропуск (insufficient_data).  
     Возвращает (confirmed, reject_reason, diag) — diag:      
     {'n_unique', 'dts', 'timing_max_err', 'offset_n', 'offset_mad'}."""      
     hits = cand.get('hits_detail', [])      
@@ -102,16 +104,36 @@ def confirm_candidate(cand, min_hits, frame_period, timing_tol, offset_mad):
     if max_err > timing_tol:  
         return False, 'timing_fail', diag  
       
-    # offset: MAD по валидным оценкам; <2 значений — пропуск      
-    offs = [h['offset'] for h in hits if h['offset_ok']      
-            and h['offset'] is not None]      
-    diag['offset_n'] = len(offs)    
-    if len(offs) >= 2:      
-        med = float(np.median(offs))      
-        mad = float(np.median([abs(o - med) for o in offs]))      
-        diag['offset_mad'] = round(mad, 3)    
-        if mad > offset_mad:      
-            return False, 'offset_fail', diag      
+    # offset: MAD остатков после линейного детренда по времени.  
+    # Дрейф частоты — законное поведение сигнала; шумовые offsets  
+    # случайны и детренд их не упорядочит.  
+    # Пары (t, offset) дедуплицируются по тем же временным кластерам,  
+    # что и timing: один кадр = одно измерение offset.  
+    # Тренд по реальному времени h['t'], не по номеру hit —  
+    # неравномерные интервалы не искажают оценку наклона.  
+    # При <4 точек аппроксимация ненадёжна — критерий пропускается.  
+    pairs = []  # (t, offset) по уникальным временным кластерам  
+    for h in sorted(hits, key=lambda h: h['t']):  
+        if not (h['offset_ok'] and h['offset'] is not None):  
+            continue  
+        if pairs and h['t'] - pairs[-1][0] <= 0.5 * frame_period:  
+            continue                    # тот же кадр — пропуск  
+        pairs.append((h['t'], h['offset']))  
+    diag['offset_n'] = len(pairs)  
+    diag['offset_slope'] = None  
+    if len(pairs) >= 4:  
+        tt = np.array([p[0] for p in pairs])  
+        oo = np.array([p[1] for p in pairs])  
+        slope, intercept = np.polyfit(tt, oo, 1)   # Гц/с  
+        resid = oo - (slope * tt + intercept)  
+        med = float(np.median(resid))  
+        mad = float(np.median(np.abs(resid - med)))  
+        diag['offset_slope'] = round(float(slope), 3)  
+        diag['offset_mad'] = round(mad, 3)  
+        if mad > offset_mad:  
+            return False, 'offset_fail', diag  
+  
+    return True, None, diag  
       
     return True, None, diag      
   
@@ -165,9 +187,9 @@ def scan(path, f0_base, diag=False):
     # confirm-ступень: кандидаты без подтверждения остаются    
     # в выводе с confirmed=false и причиной отказа    
     c_min_hits = getattr(config, 'CONFIRM_JTTY_MIN_HITS', 3)    
-    c_period = getattr(config, 'CONFIRM_JTTY_BEACON_PERIOD', 2.5)      
-    c_tol = getattr(config, 'CONFIRM_JTTY_TIMING_TOL', 0.35)    
-    c_mad = getattr(config, 'CONFIRM_JTTY_OFFSET_MAD', 2.0)    
+    c_period = getattr(config, 'CONFIRM_JTTY_BEACON_PERIOD', 2.496)  
+    c_tol = getattr(config, 'CONFIRM_JTTY_TIMING_TOL', 0.25)  
+    c_mad = getattr(config, 'CONFIRM_JTTY_OFFSET_RESIDUAL_MAD', 2.0)  
     for c in detected:        
         ok, reason, cd = confirm_candidate(        
             c, c_min_hits, c_period, c_tol, c_mad)        
@@ -180,8 +202,9 @@ def scan(path, f0_base, diag=False):
         c['confirm_n_unique'] = cd['n_unique']    
         c['confirm_dts'] = cd['dts']    
         c['confirm_timing_max_err'] = cd['timing_max_err']    
-        c['confirm_offset_n'] = cd['offset_n']    
-        c['confirm_offset_mad'] = cd['offset_mad']    
+        c['confirm_offset_n'] = cd['offset_n']  
+        c['confirm_offset_mad'] = cd['offset_mad']  
+        c['confirm_offset_slope'] = cd['offset_slope']  
         offs = [h['offset'] for h in hd    
                 if h['offset_ok'] and h['offset'] is not None]    
         c['confirm_offsets'] = [round(o, 2) for o in offs]    
