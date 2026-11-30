@@ -56,42 +56,66 @@ def group_candidates(grid_results, step, min_hits, f0_base):
     out.sort(key=lambda c: c['f0'])  
     return out  
 
-def confirm_candidate(cand, min_hits, frame_period, timing_tol, offset_mad):    
-    """Подтверждение кандидата по hits_detail победившей точки.    
-    Чистая функция: не знает про WAV/декодер, не мутирует вход.    
-    Критерии (детерминированный приоритет отказа):    
-      1. insufficient_hits — hits < min_hits    
-      2. timing_fail — интервалы между hits не кратны периоду кадра    
-         (Δt ≈ k·T ± timing_tol·T; пропуски кадров допустимы)    
-      3. offset_fail — MAD валидных offsets > offset_mad    
-    Недостаток валидных offsets (<2) — не отказ: критерий    
-    пропускается (insufficient_data).    
-    Возвращает (confirmed: bool, reject_reason: str|None)."""    
-    hits = cand.get('hits_detail', [])    
-    if len(hits) < min_hits:    
-        return False, 'insufficient_hits'    
-    
-    # timing: дедупликация — hits ближе половины периода считаем      
-    # повторной детекцией одного кадра и сливаем; затем каждый      
-    # интервал должен быть кратен периоду (Δt ≈ k·T ± tol·T)      
-    ts = sorted(h['t'] for h in hits)      
-    ts = [t for i, t in enumerate(ts)      
-          if i == 0 or t - ts[i - 1] > 0.5 * frame_period]      
-    for dt in (b - a for a, b in zip(ts, ts[1:])):      
-        k = dt / frame_period      
-        if abs(k - round(k)) > timing_tol:      
-            return False, 'timing_fail'      
-    
-    # offset: MAD по валидным оценкам; <2 значений — пропуск    
-    offs = [h['offset'] for h in hits if h['offset_ok']    
-            and h['offset'] is not None]    
-    if len(offs) >= 2:    
-        med = float(np.median(offs))    
-        mad = float(np.median([abs(o - med) for o in offs]))    
-        if mad > offset_mad:    
-            return False, 'offset_fail'    
-    
-    return True, None    
+def unique_hit_times(hits, frame_period):  
+    """Времена hits без повторных детекций одного кадра.  
+    Hits ближе 0.5·frame_period друг к другу сливаются в один  
+    (сравнение с последней СОХРАНЁННОЙ отметкой, не исходной).  
+    Возвращает отсортированный список уникальных времён."""  
+    ts = sorted(h['t'] for h in hits)  
+    out = []  
+    for t in ts:  
+        if not out or t - out[-1] > 0.5 * frame_period:  
+            out.append(t)  
+    return out  
+
+def confirm_candidate(cand, min_hits, frame_period, timing_tol, offset_mad):      
+    """Подтверждение кандидата по hits_detail победившей точки.      
+    Чистая функция: не знает про WAV/декодер, не мутирует вход.      
+    Критерии (детерминированный приоритет отказа):      
+      1. insufficient_hits — уникальных времён < min_hits      
+         (повторные детекции одного кадра не считаются)      
+      2. timing_fail — интервалы между уникальными hits не кратны      
+         периоду маяка (Δt ≈ k·T ± timing_tol·T; пропуски кадров      
+         допустимы). При <2 уникальных отметок — пропуск.      
+      3. offset_fail — MAD валидных offsets > offset_mad.      
+         При <2 валидных offsets — пропуск (insufficient_data).      
+    Возвращает (confirmed, reject_reason, diag) — diag:      
+    {'n_unique', 'dts', 'timing_max_err', 'offset_n', 'offset_mad'}."""      
+    hits = cand.get('hits_detail', [])      
+      
+    # дедупликация ДО проверки min_hits: три детекции одного кадра    
+    # не должны проходить как три независимых наблюдения    
+    ts = unique_hit_times(hits, frame_period)    
+    diag = {'n_unique': len(ts), 'dts': [],    
+            'timing_max_err': None, 'offset_n': 0, 'offset_mad': None}    
+    if len(ts) < min_hits:      
+        return False, 'insufficient_hits', diag      
+      
+    # timing: каждый интервал кратен периоду (Δt ≈ k·T ± tol·T);    
+    # при <2 уникальных отметок интервалов нет — критерий пропускается    
+    max_err = 0.0    
+    for dt in (b - a for a, b in zip(ts, ts[1:])):    
+        diag['dts'].append(round(dt, 3))    
+        k = dt / frame_period    
+        err = abs(k - round(k))    
+        max_err = max(max_err, err)    
+        if err > timing_tol:    
+            diag['timing_max_err'] = round(max_err, 3)    
+            return False, 'timing_fail', diag    
+    diag['timing_max_err'] = round(max_err, 3)    
+      
+    # offset: MAD по валидным оценкам; <2 значений — пропуск      
+    offs = [h['offset'] for h in hits if h['offset_ok']      
+            and h['offset'] is not None]      
+    diag['offset_n'] = len(offs)    
+    if len(offs) >= 2:      
+        med = float(np.median(offs))      
+        mad = float(np.median([abs(o - med) for o in offs]))      
+        diag['offset_mad'] = round(mad, 3)    
+        if mad > offset_mad:      
+            return False, 'offset_fail', diag      
+      
+    return True, None, diag      
   
 def scan(path, f0_base, diag=False):    
     x = read_wav(path)          # уже моно и ресемплировано до config.FS    
@@ -104,31 +128,29 @@ def scan(path, f0_base, diag=False):
     grid = []    
     for s in steps:    
         f = f0_base + s    
-        dec = JttyDecoder(f0_hz=f, input_rate=fs, probe_only=True)    
-        hits, offsets, first_s = 0, [], None    
-        hits_detail = []    
-        for i in range(0, len(x) - config.BLOCK + 1, config.BLOCK):    
-            r = dec.probe(x[i:i + config.BLOCK])    
-            if r['sync']:    
-                hits += 1    
-                # t — секунды от начала WAV по абсолютной позиции    
-                # кадра; frame_start — в единицах метрик (hop-сетка)    
-                t = r['frame_start'] * dec.hop / fs    
-                if first_s is None:    
-                    first_s = t    
-                if r['offset_ok'] and r['offset'] is not None:    
-                    offsets.append(r['offset'])    
-                # собираем всегда — нужен для confirm-ступени;      
-                # в JSON попадает только при --diag      
-                hits_detail.append({      
-                    't': t,      
-                    'frame_start': r['frame_start'],      
-                    'score': r.get('score'),      
-                    'ssnr': r.get('ssnr'),      
-                    'offset': r['offset'],      
-                    'offset_ok': r['offset_ok'],      
-                })      
-        dec.close()    
+        dec = JttyDecoder(f0_hz=f, input_rate=fs, probe_only=True)      
+        hits, offsets, first_s = 0, [], None      
+        hits_detail = []      
+        try:    
+            for i in range(0, len(x) - config.BLOCK + 1, config.BLOCK):      
+                r = dec.probe(x[i:i + config.BLOCK])      
+                if r['sync']:      
+                    hits += 1      
+                    t = r['frame_start'] * dec.hop / fs      
+                    if first_s is None:      
+                        first_s = t      
+                    if r['offset_ok'] and r['offset'] is not None:      
+                        offsets.append(r['offset'])      
+                    hits_detail.append({        
+                        't': t,        
+                        'frame_start': r['frame_start'],        
+                        'score': r.get('score'),        
+                        'ssnr': r.get('ssnr'),        
+                        'offset': r['offset'],        
+                        'offset_ok': r['offset_ok'],        
+                    })        
+        finally:    
+            dec.close()      
         entry = {      
             'f0': f,      
             'probe_hits': hits,      
@@ -148,21 +170,34 @@ def scan(path, f0_base, diag=False):
     c_period = getattr(config, 'CONFIRM_JTTY_BEACON_PERIOD', 2.5)      
     c_tol = getattr(config, 'CONFIRM_JTTY_TIMING_TOL', 0.35)    
     c_mad = getattr(config, 'CONFIRM_JTTY_OFFSET_MAD', 2.0)    
-    for c in detected:      
-        ok, reason = confirm_candidate(      
-            c, c_min_hits, c_period, c_tol, c_mad)      
-        c['confirmed'] = ok      
-        c['reject_reason'] = reason      
-        # диагностика confirm: фактические значения критериев      
-        hd = c.get('hits_detail', [])      
-        ts = sorted(h['t'] for h in hd)      
-        c['confirm_n_hits'] = len(hd)      
-        c['confirm_dts'] = [round(b - a, 3)      
-                            for a, b in zip(ts, ts[1:])]      
-        offs = [h['offset'] for h in hd      
-                if h['offset_ok'] and h['offset'] is not None]      
-        c['confirm_offsets'] = [round(o, 2) for o in offs]      
-        c.pop('hits_detail', None)   # служебное поле, в JSON не нужно      
+    for c in detected:        
+        ok, reason, cd = confirm_candidate(        
+            c, c_min_hits, c_period, c_tol, c_mad)        
+        c['confirmed'] = ok        
+        c['reject_reason'] = reason        
+        # диагностика confirm — из того же прохода, что и проверка    
+        # (единый источник: уникальные отметки, те же интервалы)    
+        hd = c.get('hits_detail', [])    
+        c['confirm_n_hits'] = len(hd)    
+        c['confirm_n_unique'] = cd['n_unique']    
+        c['confirm_dts'] = cd['dts']    
+        c['confirm_timing_max_err'] = cd['timing_max_err']    
+        c['confirm_offset_n'] = cd['offset_n']    
+        c['confirm_offset_mad'] = cd['offset_mad']    
+        offs = [h['offset'] for h in hd    
+                if h['offset_ok'] and h['offset'] is not None]    
+        c['confirm_offsets'] = [round(o, 2) for o in offs]    
+        # score/ssnr статистики — диагностика для решения о    
+        # score_med-критерии; порогов пока нет, только сбор    
+        scores = [h['score'] for h in hd if h.get('score') is not None]    
+        ssnrs = [h['ssnr'] for h in hd if h.get('ssnr') is not None]    
+        if scores:    
+            c['confirm_score_med'] = float(np.median(scores))    
+            c['confirm_score_min'] = min(scores)    
+        if ssnrs:    
+            c['confirm_ssnr_med'] = round(float(np.median(ssnrs)), 2)    
+            c['confirm_ssnr_min'] = round(min(ssnrs), 2)    
+        c.pop('hits_detail', None)   # служебное поле, в JSON не нужно    
     
     if not diag:      
         for e in grid:      
