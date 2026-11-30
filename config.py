@@ -82,9 +82,9 @@ JTTY_OFFSET_DEBUG    = False   # сохранять пары (nominal, shifted) 
 # --- JTTY SCANNER (offline grid probe) -------------------------------------    
 # PROBE_JTTY_F0_STEPS = [-16, -8, 0, 8, 16]   # сетка вокруг базовой f0, Гц
 PROBE_JTTY_F0_STEPS = [-16, -8, 0, 8, 16]   # офлайн-сканер (не трогать)  
-LIVE_JTTY_F0_STEPS  = [-8, 0, 8]            # live-менеджер, сетка вокруг пика  
+LIVE_JTTY_F0_STEPS  = [-32, -16, 0, 16, 32]  # покрывает ±32 Гц разброса центра трека  
 PROBE_JTTY_MIN_HITS = 1                      # минимум hits для подтверждения точки    
-  
+
 # --- JTTY CONFIRM (кандидат -> подтверждённый сигнал) ------------------------    
 # Ступень после group_candidates: отсекает ложные кандидатов от шумовых    
 # sync (диагностика: ~1 ложный sync на 4-5 с чистого шума, score 7-9,    
@@ -109,7 +109,7 @@ RING_BUFFER_S = 30        # shared PCM ring buffer, с (~1 МБ float32 при 1
 
 # --- JTTY live probe manager (коммит 7B) ---      
 MAX_JTTY_PROBES = 16           # глобальный бюджет probe_only-декодеров      
-JTTY_PROBES_PER_TRACK = 3      # макс. пробников на одну активную область      
+JTTY_PROBES_PER_TRACK = 5      # макс. пробников на одну активную область          
 JTTY_PROBE_TIMEOUT_S = 12.0    # слот освобождается, если нет hits дольше      
 JTTY_PROBE_MIN_HOLD_S = 5.0    # минимальное время удержания слота      
   
