@@ -29,19 +29,13 @@ def confirm_candidate(hits, min_hits, frame_period, timing_tol, offset_mad):
       3. offset_fail — MAD остатков offsets после линейного детренда  
          по времени > offset_mad (пропуск при <4 точек)  
     Возвращает (confirmed, reject_reason, diag)."""  
-    if len(hits) < min_hits:  
-        return False, 'insufficient_hits', {'n_unique': 0, 'dts': [],  
-            'timing_max_err': None, 'offset_n': 0, 'offset_mad': None,  
-            'offset_slope': None, 'offset_intercept': None,  
-            'offset_t_min': None, 'offset_t_max': None}  
-  
-    ts = unique_hit_times(hits, frame_period)  
-    diag = {'n_unique': len(ts), 'dts': [],  
-            'timing_max_err': None, 'offset_n': 0, 'offset_mad': None,  
-            'offset_slope': None, 'offset_intercept': None,  
-            'offset_t_min': None, 'offset_t_max': None}  
-    if len(ts) < min_hits:  
-        return False, 'insufficient_hits', diag  
+    ts = unique_hit_times(hits, frame_period)    
+    diag = {'n_unique': len(ts), 'dts': [],    
+            'timing_max_err': None, 'offset_n': 0, 'offset_mad': None,    
+            'offset_slope': None, 'offset_intercept': None,    
+            'offset_t_min': None, 'offset_t_max': None}    
+    if len(ts) < min_hits:    
+        return False, 'insufficient_hits', diag    
   
     # timing: интервалы кратны frame_period ± timing_tol  
     dts = [b - a for a, b in zip(ts, ts[1:])]  
