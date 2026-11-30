@@ -30,15 +30,15 @@ def run(path, mode, **kw):
   
     if mode == 'jtty':  
         from decoders.jtty_decoder import JttyDecoder  
-        dec = JttyDecoder(kw.get('f0', config.FIXED_JTTY_F0))  
+        dec = JttyDecoder(kw.get('f0') or config.FIXED_JTTY_F0)  
     elif mode == 'rtty':  
         from decoders.rtty_decoder import RttyDecoder  
-        dec = RttyDecoder(kw.get('mark', config.FIXED_MARK),  
-                          kw.get('space', config.FIXED_SPACE),  
-                          rus=kw.get('rus', getattr(config, 'RTTY_RUS', False)))  
-    elif mode == 'cw':  
-        from decoders.cw_decoder import CwDecoder  
-        dec = CwDecoder(kw.get('freq', config.FIXED_FREQ))  
+        dec = RttyDecoder(kw.get('mark') or config.FIXED_MARK,    
+                          kw.get('space') or config.FIXED_SPACE,    
+                          rus=kw.get('rus', getattr(config, 'RTTY_RUS', False)))    
+    elif mode == 'cw':    
+        from decoders.cw_decoder import CwDecoder    
+        dec = CwDecoder(kw.get('freq') or config.FIXED_FREQ)    
     else:  
         raise ValueError(mode)  
   
@@ -53,8 +53,20 @@ def run(path, mode, **kw):
                 first_decode_t = t  
             texts.append((round(t, 2), out))  
   
-    if hasattr(dec, 'close'):  
-        dec.close()  
+    # JttyDecoder асинхронный: feed() кладёт блоки в worker-поток.    
+    # Без паузы close() оборвёт обработку хвоста файла — последний    
+    # кадр (~2.5 с аудио) потеряется в метриках.    
+    if mode == 'jtty':      
+        import time      
+        time.sleep(3.0)      
+        out = dec.feed(np.zeros(config.BLOCK, dtype=np.float32))      
+        if out:      
+            if first_decode_t is None:    
+                first_decode_t = t    
+            texts.append((round(t, 2), out))        
+    
+    if hasattr(dec, 'close'):    
+        dec.close()    
   
     return {  
         'file': path, 'mode': mode, 'dur_s': round(dur, 1),  
