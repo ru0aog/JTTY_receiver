@@ -119,7 +119,10 @@ class JttyDecoder:
         # Размер: кадр + запас на hop-сдвиг sync-позиции.    
         self._raw = np.zeros(N_SYM * self.nsps + 2 * config.BLOCK,      
                              dtype=np.float32)      
-        self._offset_debug = None   # (data_z_nominal, data_z_shifted) — диагностика      
+        # диагностика offset-компенсации: пара (nominal, shifted) метрик    
+        # сохраняется только при JTTY_OFFSET_DEBUG=True в config    
+        self._offset_debug = None    
+        self._offset_debug_on = getattr(config, 'JTTY_OFFSET_DEBUG', False)    
         self._sample_idx = 0    # абсолютный индекс следующего сэмпла    
         self._raw_begin = 0     # абсолютный индекс _raw[0]    
         self._last_frame_end = -1                      # антидубль кадров  
@@ -134,9 +137,11 @@ class JttyDecoder:
         # блокировать DSP-поток (подвисания водопада)  
         self._frame_q = queue.Queue(maxsize=4)   # захваченные кадры  
         self._out = deque(maxlen=8)              # готовый текст -> process()  
-        # история метрик кадров для накопления (этап 3):  
-        # (frame_start, data_e) — маяк повторяет посылку каждые ~236 метрик  
-        self._frame_hist = deque(maxlen=16)  
+        # история метрик кадров для накопления (этап 3):    
+        # (frame_start, data_z, applied_offset, offset_valid) —    
+        # маяк повторяет посылку каждые ~236 метрик; offset-поля нужны,    
+        # чтобы не усреднять метрики, посчитанные на разных частотных сетках    
+        self._frame_hist = deque(maxlen=16)    
         # план суперпереходов для list-декодера (этап 4)  
         self._list_coh = getattr(config, 'JTTY_LIST_COHERENT', 4)  
         if self._list_coh == 4:  
@@ -166,18 +171,30 @@ class JttyDecoder:
     def _push_metrics(self, block):    
         """Гёрцель по 4 тонам на окне nsps с шагом hop -> очередь метрик.    
         Параллельно пишет сэмплы в _raw (кольцевой, абсолютная нумерация)."""    
-        # запись в кольцевой буфер с учётом wrap-around    
-        n = len(block)    
-        size = len(self._raw)    
-        pos = self._sample_idx % size    
-        first = min(n, size - pos)    
-        self._raw[pos:pos + first] = block[:first]    
-        if first < n:    
-            self._raw[:n - first] = block[first:]    
-        self._sample_idx += n    
-        self._raw_begin = max(0, self._sample_idx - size)    
-  
-        self._xbuf = np.concatenate([self._xbuf, block])    
+        # запись в кольцевой буфер с учётом wrap-around.        
+        # ВАЖНО: обрезка только для _raw — в _xbuf идёт ПОЛНЫЙ блок,        
+        # иначе метрики теряют начало блока, а _sym_idx*hop        
+        # рассинхронизируется с абсолютной шкалой _raw.        
+        n = len(block)          
+        size = len(self._raw)          
+        raw_blk = block          
+        if n > size:          
+            # блок больше буфера — в кольце сохраняем только хвост,          
+            # но _sample_idx инкрементируем на ПОЛНУЮ длину:          
+            # абсолютная нумерация соответствует реальному потоку          
+            skipped = n - size          
+            raw_blk = block[skipped:]          
+            self._sample_idx += skipped          
+            n = size          
+        pos = self._sample_idx % size          
+        first = min(n, size - pos)          
+        self._raw[pos:pos + first] = raw_blk[:first]          
+        if first < n:          
+            self._raw[:n - first] = raw_blk[first:]          
+        self._sample_idx += n          
+        self._raw_begin = max(0, self._sample_idx - size)          
+    
+        self._xbuf = np.concatenate([self._xbuf, block])   # полный блок      
         while len(self._xbuf) >= self.nsps:    
             seg = self._xbuf[:self.nsps]    
             z = self._tw @ seg                         # (4,) комплексные    
@@ -204,18 +221,27 @@ class JttyDecoder:
         """Ищем кадр: позиция метрики i — старт, если >=SYNC_MIN из 13 sync  
         совпадают по argmax тона. Метрики идут с шагом hop=nsps/4,  
         поэтому символ j кадра = метрика i + 4*j."""  
-        q = self._sym_q  
-        need = 4 * N_SYM  
-        if len(q) < need:  
-            return None  
-        base = self._sym_idx - len(q)               # абсолютный индекс q[0]  
-        best = None  
-        best_sc = 0                                  # лучший score для дампа  
-        # старт кадра — любая позиция, где помещается кадр;  
-        # позиции внутри уже декодированного кадра пропускаем  
-        smin = getattr(config, 'JTTY_SMIN_DB', 4.6)  
-        nmin = getattr(config, 'JTTY_SYNC_MIN_HARD', 6)  
-        for i in range(len(q) - need + 1):  
+        q = self._sym_q    
+        # кадр = 59 символов по 4 hop: последний символ начинается    
+        # на 4*(N_SYM-1) — достаточно 4*(N_SYM-1)+1 метрик, не 4*N_SYM    
+        need = 4 * (N_SYM - 1) + 1    
+        if len(q) < need:    
+            return None    
+        base = self._sym_idx - len(q)               # абсолютный индекс q[0]    
+        # ограничение поиска диапазоном, доступным в _raw: кадр,    
+        # чьи сэмплы уже перезаписаны, всё равно не получит коррекцию —    
+        # не тратим на него sync-поиск и не ставим ложный RAW_MISS    
+        raw_hi = self._raw_begin // self.hop        # метрика, чьё окно    
+                                                  # ещё в пределах _raw    
+        best = None    
+        best_sc = 0                                  # лучший score для дампа    
+        # старт кадра — любая позиция, где помещается кадр;    
+        # позиции внутри уже декодированного кадра пропускаем    
+        smin = getattr(config, 'JTTY_SMIN_DB', 4.6)    
+        nmin = getattr(config, 'JTTY_SYNC_MIN_HARD', 6)    
+        for i in range(len(q) - need + 1):    
+            if base + i < raw_hi:    
+                continue                    # сэмплы кадра уже перезаписаны    
             if base + i < self._last_frame_end:  
                 continue                             # кадр уже декодирован  
             # когерентная метрика как в jtty_decode.f90:  
@@ -456,7 +482,7 @@ class JttyDecoder:
         Двухэтапный поиск: грубая сетка 2.5 Гц -> параболическая      
         интерполяция по трём точкам вокруг пика.      
         Возвращает (offset, ok, boundary, peak_ratio):      
-        ok=False — оценка ненадёжна (пик < 1.5× медианы вне ±4 Гц      
+        ok=False — оценка ненадёжна (пик < 1.5× медианы вне ±5 Гц        
         или максимум на краю диапазона), boundary — максимум      
         на крайней точке сетки (оценка за пределами поиска)."""      
         n = np.arange(self.nsps)      
@@ -464,10 +490,12 @@ class JttyDecoder:
         # окна sync-символов: символ j начинается с j*nsps      
         segs = [frame_raw[j * self.nsps:(j + 1) * self.nsps]      
                 for j in range(N_SYNC)]      
-        # нормировка на энергию кадра — защита от масштаба сигнала      
-        energy = float(sum(np.sum(s * s) for s in segs))      
-        if energy < 1e-12:      
-            return 0.0, False, False, 0.0      
+        # нормировка на энергию кадра — защита от масштаба сигнала.        
+        # NaN/Inf в сэмплах (клипы, сбой источника) делают score мусором —        
+        # отклоняем кадр до поиска, иначе ложная коррекция хуже её отсутствия        
+        energy = float(sum(np.sum(s * s) for s in segs))        
+        if not np.isfinite(energy) or energy < 1e-12:        
+            return 0.0, False, False, 0.0        
     
         def score(delta):      
             tw = np.exp(-2j * np.pi *    
@@ -489,24 +517,31 @@ class JttyDecoder:
         # этап 2: параболическая интерполяция по трём точкам вокруг пика.        
         # s_peak — значение в ВЕРШИНЕ параболы, не y1: при смещённом        
         # пике y1 занижает оценку и ratio.        
-        y0, y1, y2 = vals[i - 1], vals[i], vals[i + 1]        
-        denom = y0 - 2 * y1 + y2        
-        shift = 0.5 * (y0 - y2) / denom if abs(denom) > 1e-12 else 0.0        
-        shift = float(np.clip(shift, -1.0, 1.0))   # не дальше соседних точек        
-        offset = float(grid[i] + shift * 2.5)        
-        s_peak = y1 - 0.25 * (y0 - y2) * shift     # вершина параболы        
+        y0, y1, y2 = vals[i - 1], vals[i], vals[i + 1]          
+        denom = y0 - 2 * y1 + y2          
+        raw_shift = (0.5 * (y0 - y2) / denom          
+                     if abs(denom) > 1e-12 else 0.0)          
+        # вершина дальше половины шага от центра — локальная парабола      
+        # не описывает пик (асимметрия/шум): оценку отклоняем,      
+        # а не клиппим — клиппинг дал бы систематически смещённый offset      
+        if abs(raw_shift) > 0.5:      
+            return float(grid[i]), False, False, 0.0      
+        shift = float(raw_shift)      
+        offset = float(grid[i] + shift * 2.5)          
+        s_peak = y1 - 0.25 * (y0 - y2) * shift     # вершина параболы          
       
-        # достоверность: пик vs МЕДИАНА вне окрестности ±4 Гц.        
-        # Исключение по ИНДЕКСАМ сетки (±2 точки при шаге 2.5 Гц),        
-        # не по значениям — при дублях/краях значения ненадёжны.        
-        # Максимум нельзя — на шуме это второй пик, завышает s_ref        
-        # и режет валидные оценки.        
-        lo, hi = max(0, i - 2), min(len(vals), i + 3)        
-        far = np.r_[vals[:lo], vals[hi:]]        
-        s_ref = float(np.median(far)) if len(far) else 0.0        
-        ratio = s_peak / s_ref if s_ref > 0 else np.inf        
-        ok = ratio > 1.5        
-        return offset, ok, False, float(ratio)        
+        # достоверность: пик vs МЕДИАНА вне окрестности ±5 Гц            
+        # (±2 точки сетки при шаге 2.5 Гц).            
+        # Исключение по ИНДЕКСАМ сетки (±2 точки при шаге 2.5 Гц),          
+        # не по значениям — при дублях/краях значения ненадёжны.          
+        # Максимум нельзя — на шуме это второй пик, завышает s_ref          
+        # и режет валидные оценки.          
+        lo, hi = max(0, i - 2), min(len(vals), i + 3)          
+        far = np.r_[vals[:lo], vals[hi:]]          
+        s_ref = float(np.median(far)) if len(far) else 0.0          
+        ratio = s_peak / s_ref if s_ref > 0 else np.inf          
+        ok = np.isfinite(ratio) and ratio > 1.5          
+        return offset, ok, False, float(ratio)             
   
     def _retune_data_z(self, frame_raw, offset):    
         """Пересчёт метрик 46 data-символов на сетке freqs+offset.    
@@ -640,21 +675,27 @@ class JttyDecoder:
         # --- offset-компенсация: пересчёт data-метрик на сдвинутой сетке ---    
         # Кадр копируется из _raw только при ПОЛНОМ поступлении —    
         # иначе прежний путь (data_z из _sym_q) без коррекции.    
-        frame_start_smp = self._frame_start * self.hop    
-        frame_raw = self._raw_copy(frame_start_smp, N_SYM * self.nsps)    
-        if frame_raw is None:    
-            logger.emit("JTTY_RAW_MISS", pos=self._frame_start)    
-        else:      
-            offset, ok, boundary, ratio = self._est_offset(frame_raw)      
-            logger.emit("JTTY_OFFSET", offset=round(offset, 2),      
-                        ok=bool(ok), boundary=bool(boundary),      
-                        peak_ratio=round(ratio, 2),      
-                        pos=self._frame_start)      
-            if ok and abs(offset) > 1.5:      
-                data_z_new = self._retune_data_z(frame_raw, offset)      
-                self._offset_debug = (data_z, data_z_new)  # nominal/shifted      
-                data_z = data_z_new      
-                df = offset          # точная оценка заменяет грубую      
+        self._offset_debug = None   # сброс — пара только для текущего кадра        
+        applied_offset = 0.0        # фактически применённая коррекция        
+        offset_valid = False        # оценка прошла проверку достоверности        
+        frame_start_smp = self._frame_start * self.hop        
+        frame_raw = self._raw_copy(frame_start_smp, N_SYM * self.nsps)        
+        if frame_raw is None:      
+            logger.emit("JTTY_RAW_MISS", pos=self._frame_start)      
+        else:        
+            offset, ok, boundary, ratio = self._est_offset(frame_raw)        
+            logger.emit("JTTY_OFFSET", offset=round(offset, 2),        
+                        ok=bool(ok), boundary=bool(boundary),        
+                        peak_ratio=round(ratio, 2),        
+                        pos=self._frame_start)        
+            offset_valid = bool(ok)      
+            if ok and abs(offset) > 1.5:          
+                data_z_new = self._retune_data_z(frame_raw, offset)          
+                if self._offset_debug_on:          
+                    self._offset_debug = (data_z, data_z_new)  # nominal/shifted          
+                data_z = data_z_new          
+                applied_offset = offset      
+                df = offset          # точная оценка заменяет грубую          
   
         data_e = np.abs(data_z) ** 2                    # энергии для SNR/argmax 
         # SNR: пиковая тон-энергия vs медиана (как pt/pn в референсе)  
@@ -665,49 +706,67 @@ class JttyDecoder:
         logger.emit("JTTY_FRAME", snr=self.snr_db, df=round(df, 2),    
                     tones=''.join(str(int(t)) for t in data_e.argmax(axis=1)))    
   
-        # SNR-гейт: не гонять WAVA на заведомом мусоре.  
-        if self.snr_db < getattr(config, 'JTTY_SNR_GATE_DB', 3.0):  
-            self._last_frame_end = self._frame_start + 4 * N_SYM  
-            return self._pop_out()  
-  
-        # накопление: если кадр с такой же позицией (mod период 4*N_SYM)  
-        # уже был — усредняем метрики, SNR растёт ~на 3 дБ на кадр  
-        period = 4 * N_SYM      
-        max_k = getattr(config, 'JTTY_ACCUM_MAX_K', 3)      
-        for k in range(1, max_k + 1):      
-            target = self._frame_start - k * period      
-            for h_start, h_z in self._frame_hist:         
-                # накопление только при точном совпадении позиции:      
-                # любое смещение — усреднение разных символов кадра      
-                if h_start != target:      
+        # накопление: если кадр с такой же позицией (mod период 4*N_SYM)    
+        # уже был — усредняем метрики, SNR растёт ~на 3 дБ на кадр.    
+        # Гейт ПОСЛЕ накопления: слабый кадр, усреднённый с прошлыми    
+        # повторами маяка, может подняться выше порога.    
+        period = 4 * N_SYM        
+        max_k = getattr(config, 'JTTY_ACCUM_MAX_K', 3)        
+        for k in range(1, max_k + 1):          
+            target = self._frame_start - k * period          
+            for h_start, h_z, h_off, h_ok in self._frame_hist:             
+                # накопление только при точном совпадении позиции:          
+                # любое смещение — усреднение разных символов кадра          
+                if h_start != target:          
+                    continue          
+                # метрики на разных частотных сетках усреднять нельзя:      
+                # кадр с коррекцией — только с кадром той же коррекции      
+                # (±1 Гц допуск на шум оценки), кадр без валидной      
+                # оценки — только с таким же нескорректированным      
+                if h_ok != offset_valid:      
                     continue      
-                match = float(np.mean(    
-                    data_e.argmax(axis=1) == np.abs(h_z).argmax(axis=1)))    
-                if match < 0.8:        
-                    continue     
-                # фазовая коррекция: кадры на расстоянии k*period имеют      
-                # разную фазовую опору — без выравнивания (z1+z2)/2      
-                # может вычитать сигнал. Оцениваем поворот по тонам,      
-                # где argmax совпал: ph = angle(Σ z_cur·conj(z_hist))      
-                t_cur = data_e.argmax(axis=1)      
-                t_h = np.abs(h_z).argmax(axis=1)      
-                m = t_cur == t_h      
-                if m.sum() >= 8:      
-                    zc = data_z[m, t_cur[m]]      
-                    zh = h_z[m, t_h[m]]      
-                    ph = np.angle((zc * np.conj(zh)).sum())      
-                    h_z = h_z * np.exp(1j * ph)      
-                # когерентное усреднение комплексных корреляций —      
-                # фазы сигнала складываются, шум усредняется к нулю      
-                data_z = (data_z + h_z) / 2.0      
-                logger.emit("JTTY_ACCUM", k=k, match=f"{match:.2f}",    
-                            delta=self._frame_start - h_start)    
-                break    
-            else:  
-                continue  
-            break  
-        self._frame_hist.append((self._frame_start, data_z))  
-  
+                if offset_valid and abs(h_off - applied_offset) > 1.0:      
+                    continue      
+                match = float(np.mean(        
+                    data_e.argmax(axis=1) == np.abs(h_z).argmax(axis=1)))        
+                if match < 0.8:            
+                    continue         
+                # фазовая коррекция: кадры на расстоянии k*period имеют        
+                # разную фазовую опору — без выравнивания (z1+z2)/2        
+                # может вычитать сигнал. Оцениваем поворот по тонам,        
+                # где argmax совпал: ph = angle(Σ z_cur·conj(z_hist))        
+                t_cur = data_e.argmax(axis=1)        
+                t_h = np.abs(h_z).argmax(axis=1)        
+                m = t_cur == t_h        
+                if m.sum() >= 8:        
+                    zc = data_z[m, t_cur[m]]        
+                    zh = h_z[m, t_h[m]]        
+                    ph = np.angle((zc * np.conj(zh)).sum())        
+                    h_z = h_z * np.exp(1j * ph)        
+                # когерентное усреднение комплексных корреляций —        
+                # фазы сигнала складываются, шум усредняется к нулю        
+                data_z = (data_z + h_z) / 2.0        
+                data_e = np.abs(data_z) ** 2   # энергии после усреднения        
+                logger.emit("JTTY_ACCUM", k=k, match=f"{match:.2f}",      
+                            delta=self._frame_start - h_start)      
+                break      
+            else:    
+                continue    
+            break    
+        self._frame_hist.append(      
+            (self._frame_start, data_z, applied_offset, offset_valid))  
+      
+        # SNR-гейт: не гонять WAVA на заведомом мусоре.      
+        # После накопления — пересчитываем snr_db по усреднённым      
+        # энергиям: слабый кадр, поднятый повторами маяка, должен      
+        # пройти гейт.      
+        pk = data_e.max(axis=1)      
+        self.snr_db = float(10 * np.log10(      
+            pk.mean() / (np.median(data_e) + 1e-12) + 1e-12))      
+        if self.snr_db < getattr(config, 'JTTY_SNR_GATE_DB', 3.0):      
+            self._last_frame_end = self._frame_start + 4 * N_SYM    
+            return self._pop_out()    
+
         # кадр -> worker; при переполнении очереди кадр отбрасывается,  
         # а не копит отставание от реального времени  
         try:  
