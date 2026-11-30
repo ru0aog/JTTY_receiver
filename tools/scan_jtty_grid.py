@@ -87,9 +87,10 @@ def confirm_candidate(cand, min_hits, frame_period, timing_tol, offset_mad):
       
     # дедупликация ДО проверки min_hits: три детекции одного кадра    
     # не должны проходить как три независимых наблюдения    
-    ts = unique_hit_times(hits, frame_period)    
-    diag = {'n_unique': len(ts), 'dts': [],    
-            'timing_max_err': None, 'offset_n': 0, 'offset_mad': None}    
+    ts = unique_hit_times(hits, frame_period)      
+    diag = {'n_unique': len(ts), 'dts': [],      
+            'timing_max_err': None, 'offset_n': 0, 'offset_mad': None,  
+            'offset_slope': None}      
     if len(ts) < min_hits:      
         return False, 'insufficient_hits', diag      
       
@@ -119,9 +120,8 @@ def confirm_candidate(cand, min_hits, frame_period, timing_tol, offset_mad):
         if pairs and h['t'] - pairs[-1][0] <= 0.5 * frame_period:  
             continue                    # тот же кадр — пропуск  
         pairs.append((h['t'], h['offset']))  
-    diag['offset_n'] = len(pairs)  
-    diag['offset_slope'] = None  
-    if len(pairs) >= 4:  
+    diag['offset_n'] = len(pairs)    
+    if len(pairs) >= 4:    
         tt = np.array([p[0] for p in pairs])  
         oo = np.array([p[1] for p in pairs])  
         slope, intercept = np.polyfit(tt, oo, 1)   # Гц/с  
@@ -134,8 +134,6 @@ def confirm_candidate(cand, min_hits, frame_period, timing_tol, offset_mad):
             return False, 'offset_fail', diag  
   
     return True, None, diag  
-      
-    return True, None, diag      
   
 def scan(path, f0_base, diag=False):    
     x = read_wav(path)          # уже моно и ресемплировано до config.FS    
