@@ -1,7 +1,8 @@
 #!/usr/bin/env python3  
 # tools/scan_jtty_grid.py — офлайн-сканер сетки f0 для JTTY.  
-# Один WAV -> проба на каждой точке сетки -> группировка соседних  
-# обнаружений -> JSON с кандидатами. Полный декод не запускается.  
+# Один WAV -> проба на каждой точке сетки -> группировка соседних    
+# обнаружений -> sync-confirm -> полный декод (CRC-12) для    
+# sync-подтверждённых кандидатов -> JSON.    
 # Использование:  
 #   python tools/scan_jtty_grid.py tools/jtty_snr-15.wav --f0 953.125  
 import sys, os, argparse, json  
@@ -87,10 +88,11 @@ def confirm_candidate(cand, min_hits, frame_period, timing_tol, offset_mad):
       
     # дедупликация ДО проверки min_hits: три детекции одного кадра    
     # не должны проходить как три независимых наблюдения    
-    ts = unique_hit_times(hits, frame_period)      
-    diag = {'n_unique': len(ts), 'dts': [],      
-            'timing_max_err': None, 'offset_n': 0, 'offset_mad': None,  
-            'offset_slope': None}      
+    ts = unique_hit_times(hits, frame_period)        
+    diag = {'n_unique': len(ts), 'dts': [],        
+            'timing_max_err': None, 'offset_n': 0, 'offset_mad': None,    
+            'offset_slope': None, 'offset_intercept': None,  
+            'offset_t_min': None, 'offset_t_max': None}          
     if len(ts) < min_hits:      
         return False, 'insufficient_hits', diag      
       
@@ -124,17 +126,63 @@ def confirm_candidate(cand, min_hits, frame_period, timing_tol, offset_mad):
     if len(pairs) >= 4:    
         tt = np.array([p[0] for p in pairs])  
         oo = np.array([p[1] for p in pairs])  
-        slope, intercept = np.polyfit(tt, oo, 1)   # Гц/с  
-        resid = oo - (slope * tt + intercept)  
-        med = float(np.median(resid))  
-        mad = float(np.median(np.abs(resid - med)))  
-        diag['offset_slope'] = round(float(slope), 3)  
-        diag['offset_mad'] = round(mad, 3)  
+        slope, intercept = np.polyfit(tt, oo, 1)   # Гц/с; intercept при t=0  
+        resid = oo - (slope * tt + intercept)    
+        med = float(np.median(resid))    
+        mad = float(np.median(np.abs(resid - med)))    
+        diag['offset_slope'] = round(float(slope), 3)    
+        diag['offset_intercept'] = round(float(intercept), 3)  
+        diag['offset_t_min'] = round(float(tt.min()), 3)  
+        diag['offset_t_max'] = round(float(tt.max()), 3)  
+        diag['offset_mad'] = round(mad, 3)    
         if mad > offset_mad:  
             return False, 'offset_fail', diag  
   
     return True, None, diag  
-  
+
+def protocol_check(path, f0_hz):  
+    """Полный декод WAV на f0_hz с per-frame CRC через обёртку _pop_out.  
+    _pop_out вызывается на каждый process() и молча выбрасывает  
+    CRC-fail элементы (text=None -> ''), поэтому чтение _out после  
+    прогона невозможно — только перехват в момент извлечения.  
+    Дедупликация по frame_start: один кадр = одно измерение.  
+    Возвращает {'decoded_frames', 'crc_ok', 'crc_fail',  
+                'first_crc_frame_start', 'last_crc_frame_start', 'texts'}."""  
+    x = read_wav(path)  
+    dec = JttyDecoder(f0_hz=f0_hz, input_rate=config.FS)  
+    recorded = []  
+    orig_pop = dec._pop_out  
+    def recording_pop():  
+        if dec._out:  
+            recorded.append(dec._out[0])  
+        return orig_pop()  
+    dec._pop_out = recording_pop  
+    try:  
+        for i in range(0, len(x) - config.BLOCK + 1, config.BLOCK):  
+            dec.process(x[i:i + config.BLOCK])  
+        # дренаж worker'а — как в run_offline.py  
+        dec.process(np.zeros(config.BLOCK, dtype=np.float32))  
+        import time  
+        t0 = time.time()  
+        while not dec._frame_q.empty() and time.time() - t0 < 5.0:  
+            time.sleep(0.01)  
+        for _ in range(64):  
+            if not dec.process(np.zeros(config.BLOCK, dtype=np.float32)):  
+                break  
+    finally:  
+        dec.close()  
+    frames = {}  
+    for text, frame_start in recorded:  
+        if frame_start not in frames:  
+            frames[frame_start] = text  
+    crc_ok = [fs_ for fs_, t in frames.items() if t]  
+    return {'decoded_frames': len(frames),  
+            'crc_ok': len(crc_ok),  
+            'crc_fail': len(frames) - len(crc_ok),  
+            'first_crc_frame_start': min(crc_ok) if crc_ok else None,  
+            'last_crc_frame_start': max(crc_ok) if crc_ok else None,  
+            'texts': [t for t in frames.values() if t]}  
+
 def scan(path, f0_base, diag=False):    
     x = read_wav(path)          # уже моно и ресемплировано до config.FS    
     fs = config.FS    
@@ -188,11 +236,11 @@ def scan(path, f0_base, diag=False):
     c_period = getattr(config, 'CONFIRM_JTTY_BEACON_PERIOD', 2.496)  
     c_tol = getattr(config, 'CONFIRM_JTTY_TIMING_TOL', 0.25)  
     c_mad = getattr(config, 'CONFIRM_JTTY_OFFSET_RESIDUAL_MAD', 2.0)  
-    for c in detected:        
-        ok, reason, cd = confirm_candidate(        
-            c, c_min_hits, c_period, c_tol, c_mad)        
-        c['confirmed'] = ok        
-        c['reject_reason'] = reason        
+    for c in detected:          
+        ok, reason, cd = confirm_candidate(          
+            c, c_min_hits, c_period, c_tol, c_mad)          
+        c['sync_confirmed'] = ok          
+        c['reject_reason'] = reason                
         # диагностика confirm — из того же прохода, что и проверка    
         # (единый источник: уникальные отметки, те же интервалы)    
         hd = c.get('hits_detail', [])    
@@ -202,7 +250,22 @@ def scan(path, f0_base, diag=False):
         c['confirm_timing_max_err'] = cd['timing_max_err']    
         c['confirm_offset_n'] = cd['offset_n']  
         c['confirm_offset_mad'] = cd['offset_mad']  
-        c['confirm_offset_slope'] = cd['offset_slope']  
+        c['confirm_offset_slope'] = cd['offset_slope']    
+        c['confirm_offset_intercept'] = cd['offset_intercept']  
+        # частоты по абсолютной модели offset(t) = intercept + slope·t:  
+        # f0_initial — при t=0 (старт записи), f0_start/f0_end — на  
+        # границах измеренных offsets. Для декода всего WAV — f0_initial.  
+        if cd['offset_intercept'] is not None:  
+            f_grid = c['f0']  
+            c['f0_initial'] = round(f_grid + cd['offset_intercept'], 2)  
+            c['f0_start'] = round(f_grid + cd['offset_intercept']  
+                                  + cd['offset_slope'] * cd['offset_t_min'], 2)  
+            c['f0_end'] = round(f_grid + cd['offset_intercept']  
+                                + cd['offset_slope'] * cd['offset_t_max'], 2)  
+        else:  
+            c['f0_initial'] = c['f0_est']  
+            c['f0_start'] = c['f0_est']  
+            c['f0_end'] = c['f0_est']  
         offs = [h['offset'] for h in hd    
                 if h['offset_ok'] and h['offset'] is not None]    
         c['confirm_offsets'] = [round(o, 2) for o in offs]    
@@ -216,7 +279,35 @@ def scan(path, f0_base, diag=False):
         if ssnrs:    
             c['confirm_ssnr_med'] = round(float(np.median(ssnrs)), 2)    
             c['confirm_ssnr_min'] = round(min(ssnrs), 2)    
-        c.pop('hits_detail', None)   # служебное поле, в JSON не нужно    
+        c.pop('hits_detail', None)   # служебное поле, в JSON не нужно      
+  
+        # protocol-ступень: полный декод только для sync_confirmed.  
+        # null-семантика: не проверено != проверено и отклонено.  
+        c['protocol_confirmed'] = None  
+        c['protocol_reject_reason'] = None  
+        c['decoded_frames'] = None  
+        c['crc_ok'] = None  
+        c['text'] = None  
+        if ok and c['f0_initial'] is not None:  
+            try:  
+                pr = protocol_check(path, c['f0_initial'])  
+                c['decoded_frames'] = pr['decoded_frames']  
+                c['crc_ok'] = pr['crc_ok']  
+                c['text'] = ''.join(pr['texts']) or None  
+                if pr['crc_ok'] >= 2:  
+                    c['protocol_confirmed'] = True  
+                elif pr['crc_ok'] == 1:  
+                    c['protocol_confirmed'] = False  
+                    c['protocol_reject_reason'] = 'protocol_weak'  
+                elif pr['decoded_frames'] > 0:  
+                    c['protocol_confirmed'] = False  
+                    c['protocol_reject_reason'] = 'protocol_fail'  
+                else:  
+                    c['protocol_confirmed'] = False  
+                    c['protocol_reject_reason'] = 'no_frames'  
+            except Exception:  
+                c['protocol_confirmed'] = False  
+                c['protocol_reject_reason'] = 'decoder_error'  
     
     if not diag:      
         for e in grid:      
