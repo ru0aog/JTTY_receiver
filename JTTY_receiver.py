@@ -225,8 +225,15 @@ class DspWorker(threading.Thread):
                                     reason='decoder_budget')  
                         continue  
                     tr = next((t for t in tracks if t.id == tid), None)  
-                    if tr is None or tr.decoder is not None:  
-                        continue            # трек умер или уже декодируется  
+                    if tr is None:  
+                        continue            # трек умер  
+                    if tr.decoder is not None:  
+                        # sync-confirm сильнее классификации по bw:  
+                        # заменяем RTTY-декодер на JTTY  
+                        if hasattr(tr.decoder, 'close'):  
+                            tr.decoder.close()  
+                        logger.emit("JTTY_DECODER_REPLACE",  
+                                    track_id=tid, old_mode=tr.mode)  
                     dec = JttyDecoder(cand['f0_initial'])  
                     tr.decoder = dec        # общий цикл кормит process()  
                     tr.mode = 'JTTY'  
