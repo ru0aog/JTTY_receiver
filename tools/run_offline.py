@@ -72,14 +72,27 @@ def run(path, mode, **kw):
                 first_decode_t = t  
             texts.append((round(t, 2), out))  
   
-    # JttyDecoder синхронный: добиваем хвост нулевым блоком,      
-    # чтобы _find_sync увидел последний кадр целиком.      
     if mode == 'jtty':        
+        import time      
+        # добиваем хвост нулевым блоком — _find_sync видит последний кадр      
         out = dec.process(np.zeros(config.BLOCK, dtype=np.float32))        
         if out:        
             if first_decode_t is None:      
                 first_decode_t = t      
-            texts.append((round(t, 2), out))          
+            texts.append((round(t, 2), out))      
+        # дренаж: офлайн-прогон быстрее реального времени, worker      
+        # не успевает разобрать _frame_q — ждём опустошения (cap 30 с)      
+        deadline = time.time() + 30.0      
+        while not dec._frame_q.empty() and time.time() < deadline:      
+            time.sleep(0.2)      
+        # забираем всё, что worker положил в _out      
+        while True:      
+            out = dec.process(np.zeros(config.BLOCK, dtype=np.float32))      
+            if not out:      
+                break      
+            if first_decode_t is None:      
+                first_decode_t = t      
+            texts.append((round(t, 2), out))        
     
     if hasattr(dec, 'close'):    
         dec.close()    
