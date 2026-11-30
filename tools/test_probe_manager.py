@@ -4,7 +4,7 @@ import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  
 import numpy as np  
 import config  
-from decoders.jtty_probe_manager import JttyProbeManager, FREE, PROBING  
+from decoders.jtty_probe_manager import JttyProbeManager, FREE, PROBING, SYNC_CONFIRMED  
   
   
 class FakeDec:  
@@ -68,9 +68,9 @@ def test_min_hold():
     m.assign(1, 950.0, 0.0)  
     s = _slot(m, 1)  
     s.dec = FakeDec()  
-    m.feed(np.zeros(512, np.float32), sample_start=0, now_s=11.0)  
-    # idle > timeout, но now_s - assigned_s <= min_hold? нет: 11 > 5 —  
-    # слот освобождается. Проверяем обратное: hold защищает при idle<timeout  
+    m.feed(np.zeros(512, np.float32), sample_start=0, now_s=11.0)    
+    assert s.state == FREE      # idle > timeout и hold истёк (11 > 5)    
+    # обратный случай: hold ещё действует — слот удерживается    
     m2 = JttyProbeManager(timeout_s=10.0, min_hold_s=20.0)  
     m2.assign(1, 950.0, 0.0)  
     s2 = _slot(m2, 1)  
@@ -105,7 +105,7 @@ def test_confirmed_once():
         confirmed += m.feed(np.zeros(512, np.float32),  
                             sample_start=0, now_s=i * period)  
     assert len(confirmed) == 1  
-    assert s.state == 'sync_confirmed'  
+    assert s.state == SYNC_CONFIRMED  
     # повторный feed не выдаёт кандидата снова  
     s.dec.answers = [{'sync': True, 'frame_start': 99999,  
                       'score': 9, 'ssnr': 5.0, 'offset': 1.0}]  

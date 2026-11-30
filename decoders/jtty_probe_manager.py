@@ -116,13 +116,13 @@ class JttyProbeManager:
                 s.hits = s.hits[-getattr(config, 'MAX_PROBE_HITS', 32):]    
             s.last_hit_s = now_s   # единая шкала с assigned_s/now_s —    
                                    # время аудиопотока, не время hit    
-            ok, reason, diag = confirm_candidate(  
-                s.hits,  
-                getattr(config, 'CONFIRM_JTTY_MIN_HITS', 3),  
-                config.BEACON_PERIOD,  
-                getattr(config, 'CONFIRM_JTTY_TIMING_TOL', 0.25),  
-                getattr(config, 'CONFIRM_JTTY_OFFSET_RESIDUAL_MAD',  
-                        2.0))  
+            ok, reason, diag = confirm_candidate(    
+                s.hits,    
+                getattr(config, 'CONFIRM_JTTY_MIN_HITS', 3),    
+                getattr(config, 'CONFIRM_JTTY_BEACON_PERIOD', 2.496),    
+                getattr(config, 'CONFIRM_JTTY_TIMING_TOL', 0.25),    
+                getattr(config, 'CONFIRM_JTTY_OFFSET_RESIDUAL_MAD',    
+                        2.0))    
             if ok:  
                 s.state = SYNC_CONFIRMED  
                 s.diag = diag  
