@@ -51,6 +51,11 @@ class DspWorker(threading.Thread):
         self.scanner = Scanner()  
         self.manager = SignalManager()  
         self._stop_event = threading.Event()  
+        # shared ring buffer: абсолютная индексация по sample_start,  
+        # разрывы (потерянные блоки) сохраняются как незаписанные области  
+        from audio.ring_buffer import RingBuffer  
+        self.ring = RingBuffer(int(config.FS *  
+                                 getattr(config, 'RING_BUFFER_S', 30)))  
         self._classified = set()  
         self.fixed_dec = None  
         self.fixed_text = ''  
@@ -111,6 +116,7 @@ class DspWorker(threading.Thread):
                 if blk is None:  
                     continue  
                 samples = blk.samples            # AudioBlock -> float32[BLOCK]  
+                self.ring.write_at(blk.sample_start, samples)  
                 cands = self.scanner.feed(samples)  
                 sp = self.scanner.get_spectrum()  
   

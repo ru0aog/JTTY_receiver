@@ -5,12 +5,13 @@ import numpy as np
 import config  
 from diagnostics import logger  
   
-class AudioBlock:  
-    __slots__ = ("sequence", "samples", "timestamp")  
-    def __init__(self, sequence, samples, timestamp):  
-        self.sequence  = sequence    # порядковый номер блока  
-        self.samples   = samples     # np.float32[BLOCK]  
-        self.timestamp = timestamp   # время захвата первого отсчёта (monotonic-шкала)  
+class AudioBlock:    
+    __slots__ = ("sequence", "samples", "timestamp", "sample_start")    
+    def __init__(self, sequence, samples, timestamp, sample_start):    
+        self.sequence     = sequence      # порядковый номер блока    
+        self.samples      = samples       # np.float32[BLOCK]    
+        self.timestamp    = timestamp     # время захвата первого отсчёта (monotonic)    
+        self.sample_start = sample_start  # абсолютный индекс первого отсчёта    
   
 class AudioSource:  
     """Sounddevice или WAV -> очередь AudioBlock. DSP в callback не выполняется."""  
@@ -38,9 +39,10 @@ class AudioSource:
             self.stream.stop(); self.stream.close()  
   
     # -- producer side -------------------------------------------------------  
-    def _push(self, samples_f32, timestamp):  
-        blk = AudioBlock(self._seq, samples_f32, timestamp)  
-        self._seq += 1  
+    def _push(self, samples_f32, timestamp):    
+        blk = AudioBlock(self._seq, samples_f32, timestamp,    
+                         self._seq * config.BLOCK)    
+        self._seq += 1    
         try:  
             self.q.put_nowait(blk)  
         except queue.Full:  
