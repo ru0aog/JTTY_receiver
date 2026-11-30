@@ -37,3 +37,28 @@ python JTTY_receiver.py --wav tools/rtty.wav
   
 # CW — FIXED_DECODE = 'CW'  
 python JTTY_receiver.py --wav tools/cw.wav  
+
+
+
+# граница чувствительности — снижать SNR до срыва  
+python tools/gen_jtty_wav.py --snr 0 --out tools/jtty_snr0.wav  
+python JTTY_receiver.py --wav tools/jtty_snr0.wav
+
+python tools/gen_jtty_wav.py --snr -10 --out tools/jtty_snr-10.wav
+python JTTY_receiver.py --wav tools/jtty_snr-10.wav
+
+python tools/gen_jtty_wav.py --snr -15 --out tools/jtty_snr-15.wav
+python JTTY_receiver.py --wav tools/jtty_snr-15.wav
+
+python tools/gen_jtty_wav.py --snr -17 --out tools/jtty_snr-17.wav
+python JTTY_receiver.py --wav tools/jtty_snr-17.wav
+
+
+
+
+# частотная расстройка — проверка _est_df  
+python tools/gen_jtty_wav.py --df 15 --out tools/jtty_df15.wav  
+  
+# RTTY и шум  
+python JTTY_receiver.py --wav tools/rtty.wav    # FIXED_DECODE='RTTY'  
+python JTTY_receiver.py --wav tools/noise.wav   # ожидаем пустой lane  
