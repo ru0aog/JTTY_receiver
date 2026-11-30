@@ -432,39 +432,45 @@ class JttyDecoder:
         return bits  
 
     # -- поток декодирования ---------------------------------------------------    
-    def _decode_loop(self):  
-        """Забирает кадры из _frame_q, гоняет WAVA+CRC, текст -> _out."""  
-        while not self._stop.is_set():  
-            try:  
-                data_e, snr_db, sync_score, frame_start, df = \
-                    self._frame_q.get(timeout=0.2)    
-            except queue.Empty:  
-                continue  
-            try:  
-                text = ''  
-                if self._decoder == 'list':        
-                    cands = [(m, self._list_bits(k))      
-                             for m, k in self._list_wava(data_e, df)]      
-                else:      
-                    cands = self._wava(data_e)      
-                for _, bits in cands:  
-                    if self._crc12(bits):  
-                        text = self._unpack_text5(bits)  
-                        break  
-                if not text:    
-                    # CRC не сошёлся — просим process откатить пометку до    
-                    # старта кадра (границу меняет только DSP-поток,    
-                    # иначе гонка: worker откатывает после того, как    
-                    # process уже пропустил соседние позиции)    
-                    self._out.append((None, frame_start))    
-                    logger.emit("JTTY_CRC_FAIL", sync=sync_score,    
-                                snr=snr_db)    
-                    continue    
-                logger.emit("JTTY_DECODE", text=text, sync=sync_score,    
-                            snr=snr_db, decoder=self._decoder)    
-                self._out.append((text, frame_start))    
-            except Exception as e:  
-                logger.emit("DECODER_ERROR", mode='JTTY', details=repr(e))  
+    def _decode_loop(self):    
+        """Забирает кадры из _frame_q, гоняет WAVA+CRC, текст -> _out."""    
+        while not self._stop.is_set():    
+            try:    
+                item = self._frame_q.get(timeout=0.2)      
+            except queue.Empty:    
+                continue    
+            self._decode_frame(item)    
+  
+    def _decode_frame(self, item):    
+        """Декодировать один захваченный кадр (WAVA/list + CRC -> _out).    
+        Вызывается из worker-потока; при переполнении _frame_q —    
+        синхронно из process() (офлайн-режим, кадры не теряются)."""    
+        data_e, snr_db, sync_score, frame_start, df = item    
+        try:    
+            text = ''    
+            if self._decoder == 'list':          
+                cands = [(m, self._list_bits(k))        
+                         for m, k in self._list_wava(data_e, df)]        
+            else:        
+                cands = self._wava(data_e)        
+            for _, bits in cands:    
+                if self._crc12(bits):    
+                    text = self._unpack_text5(bits)    
+                    break    
+            if not text:      
+                # CRC не сошёлся — просим process откатить пометку до      
+                # старта кадра (границу меняет только DSP-поток,      
+                # иначе гонка: worker откатывает после того, как      
+                # process уже пропустил соседние позиции)      
+                self._out.append((None, frame_start))      
+                logger.emit("JTTY_CRC_FAIL", sync=sync_score,      
+                            snr=snr_db)      
+                return      
+            logger.emit("JTTY_DECODE", text=text, sync=sync_score,      
+                        snr=snr_db, decoder=self._decoder)      
+            self._out.append((text, frame_start))      
+        except Exception as e:    
+            logger.emit("DECODER_ERROR", mode='JTTY', details=repr(e))    
 
     # -- CRC-12 ---------------------------------------------------------------  
     @staticmethod  
@@ -580,11 +586,15 @@ class JttyDecoder:
             # (3-4 хита на кадр) поставит дубли в очередь до того, как  
             # worker успеет декодировать и пометить _last_frame_end  
             self._last_frame_end = self._frame_start + 4 * N_SYM  
-        except queue.Full:    
-            # кадр не передан worker'у — помечаем его целиком, иначе    
-            # _find_sync будет захватывать его снова на каждом проходе    
-            self._last_frame_end = self._frame_start + 4 * N_SYM    
-            logger.emit("JTTY_QUEUE_FULL", sync=self.sync_score)    
+        except queue.Full:      
+            # очередь переполнена (офлайн-прогон быстрее реального времени):    
+            # декодируем кадр синхронно здесь — не теряем его.    
+            # В реальном времени ветка почти недостижима (worker успевает).    
+            self._last_frame_end = self._frame_start + 4 * N_SYM      
+            logger.emit("JTTY_QUEUE_FULL", sync=self.sync_score)      
+            self._decode_frame(    
+                (data_z, self.snr_db, self.sync_score,    
+                 self._frame_start, df))    
         return self._pop_out()  
   
     def _pop_out(self):    
