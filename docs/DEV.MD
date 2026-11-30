@@ -438,3 +438,32 @@ nominal/shifted метрик) — только при JTTY_OFFSET_DEBUG=True в 
 offset +30 → boundary, без коррекции.  
 
 
+### JTTY: режим пробы probe() (коммит 5122d3d)  
+  
+Лёгкий режим детекции «есть ли JTTY на данной f0» без полного  
+декода — основа автодетектора (скан сетки частот с пробой на  
+каждой точке).  
+  
+- `JttyDecoder(f0_hz=..., probe_only=True)` — worker-поток и  
+  очередь кадров не создаются; `process()` в этом режиме не  
+  вызывать.  
+- `probe(block)` — подаёт блок в тот же тракт (`_push_metrics` +  
+  `_find_sync` + `_est_offset`), но обрывает обработку до  
+  WAVA/CRC/TEXT5. Возвращает dict:  
+  `{'sync', 'score', 'ssnr', 'offset', 'offset_ok', 'frame_start'}`.  
+- Антидубль: `_probe_last_end` — кадр выдаётся один раз;  
+  `probe_hits` = числу кадров, а не блоков с sync=True.  
+- `first_probe_s` считается по абсолютной позиции кадра  
+  `frame_start * hop / fs`, а не по времени вызова probe().  
+- `offsets` в отчёте — только оценки с `offset_ok=True`  
+  (ненадёжные/boundary отбрасываются).  
+  
+Интеграция: `tools/run_offline.py --mode jtty --probe` →  
+метрики `probe_hits`, `first_probe_s`, `offsets`.  
+  
+Проверено на стенде:  
+- jtty_snr-15.wav → 7 hits, offsets ≈ 0 (совпадает с полным декодом)  
+- jtty_off15.wav → 5 hits, offsets ≈ +14.5 (как JTTY_OFFSET)  
+- rtty.wav, cw.wav, jtty на f0=1000 → 0 hits (изоляция чистая)  
+
+
