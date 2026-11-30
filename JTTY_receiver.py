@@ -116,6 +116,9 @@ class DspWorker(threading.Thread):
         for dec in self._jtty_decoders.values():  
             dec.close()  
         self._jtty_decoders.clear()  
+        for dec, f0, txt, lost_s in self._jtty_orphans.values():  
+            dec.close()  
+        self._jtty_orphans.clear()  
   
     def run(self):  
         import traceback  
@@ -152,6 +155,7 @@ class DspWorker(threading.Thread):
   
                 tracks = self.manager.update(cands)  
                 live = {t.id for t in tracks}  
+                now_s = blk.sample_start / config.FS   # единая шкала  
                 self._classified &= live  
                 # TRACK_LOST: освободить пробники умерших JTTY-треков  
                 for tid in self._jtty_tracks - live:  
@@ -175,8 +179,6 @@ class DspWorker(threading.Thread):
                         del self._jtty_orphans[tid]  
                         logger.emit("JTTY_DECODER_CLOSE", track_id=tid,  
                                     reason='grace_expired')  
-  
-                now_s = blk.sample_start / config.FS   # единая шкала  
                 for t in tracks:  
                     if t.decoder is None and t.id not in self._classified:  
                         mode = classify(t, sp)  
@@ -494,6 +496,8 @@ def main():
         if worker.probe_mgr is not None:  
             worker.probe_mgr.close()  
         for dec in worker._jtty_decoders.values():  
+            dec.close()  
+        for dec, f0, txt, lost_s in worker._jtty_orphans.values():  
             dec.close()  
         logger.stop()  
   
