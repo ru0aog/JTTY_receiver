@@ -97,9 +97,12 @@ _PLAN2_END, _PLAN2_TONES = _build_plan(2)   # хвост: 46 = 11*4 + 2
 class JttyDecoder:  
     """Потоковый JTTY-декодер. process(block) -> str (может быть '')."""  
   
-    def __init__(self, f0_hz=953.125, input_rate=config.FS):  
-        self.fs = input_rate  
-        self.f0 = f0_hz  
+    def __init__(self, f0_hz=953.125, input_rate=config.FS,    
+                 probe_only=False):    
+        self.fs = input_rate    
+        self.f0 = f0_hz    
+        self._probe_only = bool(probe_only)    
+        self._probe_last_end = -1   # антидубль sync в probe-режиме    
         self.freqs = [f0_hz + k * TONE_STEP for k in range(4)]  
         self.nsps = int(round(self.fs * SYM_LEN))     # 512 @ 16 кГц  
         self.hop = self.nsps // 4                     # 128 — шаг метрик  
@@ -162,10 +165,13 @@ class JttyDecoder:
         # когерентная метрика: дераотация z к общей фазовой опоре (sample 0)  
         self._coh_metric = getattr(config, 'JTTY_COHERENT_METRIC', False)  
   
-        self._stop = threading.Event()  
-        self._worker = threading.Thread(target=self._decode_loop,  
-                                        daemon=True)  
-        self._worker.start()  
+        self._stop = threading.Event()    
+        if not self._probe_only:    
+            self._worker = threading.Thread(target=self._decode_loop,    
+                                            daemon=True)    
+            self._worker.start()    
+        else:    
+            self._worker = None    
   
     # -- символьные метрики ---------------------------------------------------  
     def _push_metrics(self, block):    
@@ -558,6 +564,53 @@ class JttyDecoder:
             z[j] = tw @ seg    
         return z    
 
+    # -- probe-режим (автодетектор): sync + offset без WAVA/CRC --------------    
+    def probe(self, block):    
+        """Проба: есть ли JTTY-сигнал на f0. Тот же DSP-тракт, что    
+        process (_push_metrics + _find_sync + _est_offset), но без    
+        WAVA/CRC/TEXT5 и без worker-потока.    
+        Возвращает dict:    
+          sync        — найден sync-паттерн на этом блоке    
+          score, ssnr — метрики sync    
+          offset      — оценка расстройства по sync-шаблону, Гц    
+                        (None — кадр недоступен в _raw)    
+          offset_ok   — оценка прошла проверку достоверности    
+          frame_start — абсолютный индекс метрики старта кадра    
+        Антидубль: один кадр отдаётся один раз — повторные sync    
+        внутри помеченного диапазона возвращают sync=False."""    
+        block = np.asarray(block, dtype=np.float32)    
+        self._push_metrics(block)    
+        frame = self._find_sync()    
+        if frame is None:    
+            return {'sync': False, 'score': self.sync_score,    
+                    'ssnr': self.sync_snr, 'offset': None,    
+                    'offset_ok': False, 'frame_start': -1}    
+    
+        # антидубль как в process: помечаем весь кадр сразу,    
+        # иначе sync на соседних позициях даст дубли hits    
+        if self._frame_start < self._probe_last_end:    
+            return {'sync': False, 'score': self.sync_score,    
+                    'ssnr': self.sync_snr, 'offset': None,    
+                    'offset_ok': False, 'frame_start': -1}    
+        self._probe_last_end = self._frame_start + 4 * N_SYM    
+    
+        # оценка offset по sync-шаблону — тот же путь, что в process    
+        offset, ok = None, False    
+        frame_raw = self._raw_copy(self._frame_start * self.hop,    
+                                   N_SYM * self.nsps)    
+        if frame_raw is None:    
+            logger.emit("JTTY_RAW_MISS", pos=self._frame_start)    
+        else:    
+            offset, ok, boundary, ratio = self._est_offset(frame_raw)    
+            logger.emit("JTTY_OFFSET", offset=round(offset, 2),    
+                        ok=bool(ok), boundary=bool(boundary),    
+                        peak_ratio=round(ratio, 2),    
+                        pos=self._frame_start)    
+        return {'sync': True, 'score': self.sync_score,    
+                'ssnr': self.sync_snr, 'offset': offset,    
+                'offset_ok': bool(ok),    
+                'frame_start': self._frame_start}    
+
     def _list_bits(self, key):  
         """Распаковать packed-ключ в 46 бит для _crc12/_unpack_text5.  
         Ветка w блока b занимает биты b*L..b*L+L-1, внутри ветки MSB-first:  
@@ -803,7 +856,8 @@ class JttyDecoder:
             return ''    
         return text    
   
-    def close(self):  
-        """Остановить worker-поток (вызывать при выходе из приложения)."""  
-        self._stop.set()  
-        self._worker.join(timeout=1.0)  
+    def close(self):    
+        """Остановить worker-поток (вызывать при выходе из приложения)."""    
+        self._stop.set()    
+        if self._worker is not None:    
+            self._worker.join(timeout=1.0)

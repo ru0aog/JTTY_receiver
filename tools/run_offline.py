@@ -47,9 +47,10 @@ def run(path, mode, **kw):
     # снимок счётчиков лога до прогона — считаем только события этого файла    
     f0_, c0_, s0_ = count_log_events() if mode == 'jtty' else (0, 0, 0)    
   
-    if mode == 'jtty':  
-        from decoders.jtty_decoder import JttyDecoder  
-        dec = JttyDecoder(kw.get('f0') or config.FIXED_JTTY_F0)  
+    if mode == 'jtty':    
+        from decoders.jtty_decoder import JttyDecoder    
+        dec = JttyDecoder(kw.get('f0') or config.FIXED_JTTY_F0,    
+                          probe_only=kw.get('probe', False))    
     elif mode == 'rtty':  
         from decoders.rtty_decoder import RttyDecoder  
         dec = RttyDecoder(kw.get('mark') or config.FIXED_MARK,    
@@ -61,21 +62,41 @@ def run(path, mode, **kw):
     else:  
         raise ValueError(mode)  
   
-    texts, first_decode_t = [], None  
-    t = 0.0  
-    for off in range(0, len(x) - config.BLOCK + 1, config.BLOCK):  
-        blk = x[off:off + config.BLOCK]  
-        t = off / config.FS  
-        out = dec.process(blk) if mode == 'jtty' else dec.feed(blk)    
-        if out:  
-            if first_decode_t is None:  
-                first_decode_t = t  
-            texts.append((round(t, 2), out))  
+    texts, first_decode_t = [], None    
+    probe_hits, probe_offsets, first_probe_t = 0, [], None    
+    t = 0.0    
+    for off in range(0, len(x) - config.BLOCK + 1, config.BLOCK):    
+        blk = x[off:off + config.BLOCK]    
+        t = off / config.FS    
+        if mode == 'jtty' and kw.get('probe'):    
+            r = dec.probe(blk)    
+            if r['sync']:    
+                probe_hits += 1    
+                if r['offset_ok']:    
+                    probe_offsets.append(r['offset'])    
+                if first_probe_t is None:    
+                    # время старта кадра, не момент детекции    
+                    first_probe_t = r['frame_start'] * dec.hop / config.FS    
+            continue    
+        out = dec.process(blk) if mode == 'jtty' else dec.feed(blk)      
+        if out:    
+            if first_decode_t is None:    
+                first_decode_t = t    
+            texts.append((round(t, 2), out))    
   
-    if mode == 'jtty':        
-        import time      
-        # добиваем хвост нулевым блоком — _find_sync видит последний кадр      
-        out = dec.process(np.zeros(config.BLOCK, dtype=np.float32))        
+    if mode == 'jtty' and kw.get('probe'):  
+        # добивка хвоста через probe — последний кадр может достроиться  
+        r = dec.probe(np.zeros(config.BLOCK, dtype=np.float32))  
+        if r['sync']:  
+            probe_hits += 1  
+            if r['offset_ok']:  
+                probe_offsets.append(r['offset'])  
+            if first_probe_t is None:  
+                first_probe_t = r['frame_start'] * dec.hop / config.FS  
+    elif mode == 'jtty':          
+        import time        
+        # добиваем хвост нулевым блоком — _find_sync видит последний кадр        
+        out = dec.process(np.zeros(config.BLOCK, dtype=np.float32))          
         if out:        
             if first_decode_t is None:      
                 first_decode_t = t      
@@ -104,12 +125,17 @@ def run(path, mode, **kw):
         'text': ''.join(o for _, o in texts),    
         'outputs': texts,    
     }    
-    if mode == 'jtty':    
-        f1_, c1_, s1_ = count_log_events()    
-        res['frames_decoded'] = f1_ - f0_   # CRC-валидные кадры — метрика карты    
-        res['crc_fail'] = c1_ - c0_    
-        res['sync_hits'] = s1_ - s0_    
-    return res    
+    if mode == 'jtty' and kw.get('probe'):    
+        res['probe_hits'] = probe_hits    
+        res['first_probe_s'] = (round(first_probe_t, 2)    
+                                if first_probe_t is not None else None)    
+        res['offsets'] = [round(o, 2) for o in probe_offsets]    
+    elif mode == 'jtty':      
+        f1_, c1_, s1_ = count_log_events()      
+        res['frames_decoded'] = f1_ - f0_   # CRC-валидные кадры — метрика карты      
+        res['crc_fail'] = c1_ - c0_      
+        res['sync_hits'] = s1_ - s0_      
+    return res      
   
   
 if __name__ == '__main__':  
@@ -120,12 +146,14 @@ if __name__ == '__main__':
     ap.add_argument('--mark', type=float)  
     ap.add_argument('--space', type=float)  
     ap.add_argument('--freq', type=float)  
-    ap.add_argument('--rus', action='store_true')  
-    ap.add_argument('--json', action='store_true', help='полный JSON с outputs')  
-    a = ap.parse_args()  
-  
-    r = run(a.wav, a.mode, f0=a.f0, mark=a.mark, space=a.space,  
-            freq=a.freq, rus=a.rus)  
+    ap.add_argument('--rus', action='store_true')    
+    ap.add_argument('--probe', action='store_true',    
+                    help='jtty: только sync+offset, без WAVA/CRC')    
+    ap.add_argument('--json', action='store_true', help='полный JSON с outputs')    
+    a = ap.parse_args()    
+    
+    r = run(a.wav, a.mode, f0=a.f0, mark=a.mark, space=a.space,    
+            freq=a.freq, rus=a.rus, probe=a.probe)    
     if not a.json:  
         r.pop('outputs')  
     print(json.dumps(r, ensure_ascii=False, indent=1))  
