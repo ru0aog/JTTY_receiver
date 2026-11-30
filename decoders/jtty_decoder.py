@@ -459,20 +459,24 @@ class JttyDecoder:
         ok=False — оценка ненадёжна (пик < 1.5× медианы вне ±4 Гц      
         или максимум на краю диапазона), boundary — максимум      
         на крайней точке сетки (оценка за пределами поиска)."""      
-        n = np.arange(self.nsps)    
-        t = np.array(SYNC)    
-        # окна sync-символов: символ j начинается с j*nsps    
-        segs = [frame_raw[j * self.nsps:(j + 1) * self.nsps]    
-                for j in range(N_SYNC)]    
-  
-        def score(delta):    
+        n = np.arange(self.nsps)      
+        t = np.array(SYNC)      
+        # окна sync-символов: символ j начинается с j*nsps      
+        segs = [frame_raw[j * self.nsps:(j + 1) * self.nsps]      
+                for j in range(N_SYNC)]      
+        # нормировка на энергию кадра — защита от масштаба сигнала      
+        energy = float(sum(np.sum(s * s) for s in segs))      
+        if energy < 1e-12:      
+            return 0.0, False, False, 0.0      
+    
+        def score(delta):      
             tw = np.exp(-2j * np.pi *    
                         (np.array(self.freqs)[t] + delta)[:, None]    
                         * n[None, :] / self.fs)        # (13, nsps)    
-            s = 0.0    
-            for j in range(N_SYNC):    
-                s += abs(tw[j] @ segs[j]) ** 2    
-            return s    
+            s = 0.0      
+            for j in range(N_SYNC):      
+                s += abs(tw[j] @ segs[j]) ** 2      
+            return s / energy      
   
         # этап 1: грубая сетка ±TONE_STEP с шагом 2.5 Гц      
         grid = np.arange(-TONE_STEP, TONE_STEP + 0.1, 2.5)      
@@ -482,22 +486,27 @@ class JttyDecoder:
         if boundary:      
             return float(grid[i]), False, True, 0.0      
     
-        # этап 2: параболическая интерполяция по трём точкам вокруг пика      
-        y0, y1, y2 = vals[i - 1], vals[i], vals[i + 1]      
-        denom = y0 - 2 * y1 + y2      
-        shift = 0.5 * (y0 - y2) / denom if abs(denom) > 1e-12 else 0.0      
-        shift = float(np.clip(shift, -1.0, 1.0))   # не дальше соседних точек      
-        offset = float(grid[i] + shift * 2.5)      
-        s_peak = y1      
-    
-        # достоверность: пик vs МЕДИАНА вне окрестности ±4 Гц.      
-        # Максимум нельзя — на шуме это второй пик, завышает s_ref      
-        # и режет валидные оценки.      
-        far = vals[np.abs(grid - grid[i]) > 4.0]      
-        s_ref = float(np.median(far)) if len(far) else 0.0      
-        ratio = s_peak / s_ref if s_ref > 0 else np.inf      
-        ok = ratio > 1.5      
-        return offset, ok, False, float(ratio)      
+        # этап 2: параболическая интерполяция по трём точкам вокруг пика.        
+        # s_peak — значение в ВЕРШИНЕ параболы, не y1: при смещённом        
+        # пике y1 занижает оценку и ratio.        
+        y0, y1, y2 = vals[i - 1], vals[i], vals[i + 1]        
+        denom = y0 - 2 * y1 + y2        
+        shift = 0.5 * (y0 - y2) / denom if abs(denom) > 1e-12 else 0.0        
+        shift = float(np.clip(shift, -1.0, 1.0))   # не дальше соседних точек        
+        offset = float(grid[i] + shift * 2.5)        
+        s_peak = y1 - 0.25 * (y0 - y2) * shift     # вершина параболы        
+      
+        # достоверность: пик vs МЕДИАНА вне окрестности ±4 Гц.        
+        # Исключение по ИНДЕКСАМ сетки (±2 точки при шаге 2.5 Гц),        
+        # не по значениям — при дублях/краях значения ненадёжны.        
+        # Максимум нельзя — на шуме это второй пик, завышает s_ref        
+        # и режет валидные оценки.        
+        lo, hi = max(0, i - 2), min(len(vals), i + 3)        
+        far = np.r_[vals[:lo], vals[hi:]]        
+        s_ref = float(np.median(far)) if len(far) else 0.0        
+        ratio = s_peak / s_ref if s_ref > 0 else np.inf        
+        ok = ratio > 1.5        
+        return offset, ok, False, float(ratio)        
   
     def _retune_data_z(self, frame_raw, offset):    
         """Пересчёт метрик 46 data-символов на сетке freqs+offset.    
