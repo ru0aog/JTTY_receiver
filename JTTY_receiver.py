@@ -184,8 +184,10 @@ class DspWorker(threading.Thread):
                                 self._jtty_tracks.add(t.id)  
                             if mode != 'JTTY':  
                                 t.decoder = make_decoder(t)   # CW/RTTY  
-                            logger.emit("TRACK_CLASSIFIED", track_id=t.id,  
-                                        mode=t.mode)  
+                            logger.emit("TRACK_CLASSIFIED",  
+                                        track_id=t.id, mode=mode,  
+                                        bw=round(t.bandwidth_hz, 1),  
+                                        snr=round(t.snr_db, 1))  
                             self._classified.add(t.id)  
                     if t.decoder is not None:  
                         try:  

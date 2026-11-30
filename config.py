@@ -107,13 +107,18 @@ CONFIRM_JTTY_OFFSET_RESIDUAL_MAD = 2.0   # макс. MAD остатков offset
 RING_BUFFER_S = 30        # shared PCM ring buffer, с (~1 МБ float32 при 16 кГц)    
                           # для protocol confirmation и диагностики    
 
-# --- JTTY live probe manager (коммит 7B) ---    
-MAX_JTTY_PROBES = 16           # глобальный бюджет probe_only-декодеров    
-JTTY_PROBES_PER_TRACK = 3      # макс. пробников на одну активную область    
-JTTY_PROBE_TIMEOUT_S = 12.0    # слот освобождается, если нет hits дольше    
-JTTY_PROBE_MIN_HOLD_S = 5.0    # минимальное время удержания слота    
-
-MAX_PROBE_HITS = 32            # макс. история hits на слот (последние N)  
+# --- JTTY live probe manager (коммит 7B) ---      
+MAX_JTTY_PROBES = 16           # глобальный бюджет probe_only-декодеров      
+JTTY_PROBES_PER_TRACK = 3      # макс. пробников на одну активную область      
+JTTY_PROBE_TIMEOUT_S = 12.0    # слот освобождается, если нет hits дольше      
+JTTY_PROBE_MIN_HOLD_S = 5.0    # минимальное время удержания слота      
+  
+MAX_PROBE_HITS = 32            # макс. история hits на слот (последние N)    
+  
+JTTY_PROBE_MAX_BW = 400.0      # гейт полосы для JTTY-пробников на RTTY-треках:  
+                               # реальный JTTY (~94 Гц тонов) даёт bw до ~360  
+                               # из-за оценки полосы трекера; широкие треки  
+                               # (700+ Гц — поднятый фон) по-прежнему отсекаются  
 
 
 # --- UI --------------------------------------------------------------------  
