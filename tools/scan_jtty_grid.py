@@ -55,7 +55,8 @@ def group_candidates(grid_results, step, min_hits, f0_base):
   
   
 def scan(path, f0_base):  
-    x, fs = read_wav(path)  
+    x = read_wav(path)          # уже моно и ресемплировано до config.FS  
+    fs = config.FS  
     steps = getattr(config, 'PROBE_JTTY_F0_STEPS', [-16, -8, 0, 8, 16])  
     min_hits = getattr(config, 'PROBE_JTTY_MIN_HITS', 1)  
     step = min(abs(b - a) for a, b in  
