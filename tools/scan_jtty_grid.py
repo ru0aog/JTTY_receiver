@@ -74,9 +74,9 @@ def confirm_candidate(cand, min_hits, frame_period, timing_tol, offset_mad):
     Критерии (детерминированный приоритет отказа):      
       1. insufficient_hits — уникальных времён < min_hits      
          (повторные детекции одного кадра не считаются)      
-      2. timing_fail — интервалы между уникальными hits не кратны      
-         периоду маяка (Δt ≈ k·T ± timing_tol·T; пропуски кадров      
-         допустимы). При <2 уникальных отметок — пропуск.      
+      2. timing_fail — интервал между уникальными отметками не кратен  
+         frame_period ± timing_tol (при <2 уникальных — пропускается;  
+         при штатном min_hits=3 недостижимо)  
       3. offset_fail — MAD валидных offsets > offset_mad.      
          При <2 валидных offsets — пропуск (insufficient_data).      
     Возвращает (confirmed, reject_reason, diag) — diag:      
