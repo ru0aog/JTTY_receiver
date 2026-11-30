@@ -14,6 +14,7 @@ from tracking.signal_manager import SignalManager
 from decoders.cw_decoder import CwDecoder  
 from decoders.rtty_decoder import RttyDecoder  
 from decoders.jtty_decoder import JttyDecoder  
+from decoders.jtty_probe_manager import JttyProbeManager  
   
 # ---------------------------------------------------------------------------  
 # Классификация — временная эвристика до этапа 9 (signal_analyzer + sync probe)  
@@ -57,9 +58,14 @@ class DspWorker(threading.Thread):
         self.ring = RingBuffer(int(config.FS *  
                                  getattr(config, 'RING_BUFFER_S', 30)))  
         self._classified = set()  
+        self._jtty_tracks = set()      # треки с назначенными пробниками  
         self.fixed_dec = None  
         self.fixed_text = ''  
         self._pending_src = None  
+        # JTTY probe manager — только в AUTO_DETECT; в FIXED_MODE  
+        # пробники не нужны (один канал, без трекера)  
+        self.probe_mgr = None if getattr(config, 'FIXED_MODE', False) \
+            else JttyProbeManager()  
         if getattr(config, 'FIXED_MODE', False):  
             mode = getattr(config, 'FIXED_DECODE', 'CW')  
             if mode == 'RTTY':  
@@ -100,7 +106,11 @@ class DspWorker(threading.Thread):
         self.scanner = Scanner()  
         self.manager = SignalManager()  
         self._classified.clear()  
+        self._jtty_tracks.clear()  
         self.fixed_text = ''  
+        if self.probe_mgr is not None:  
+            self.probe_mgr.close()              # закрыть все декодеры слотов  
+            self.probe_mgr = JttyProbeManager() # чистое состояние  
   
     def run(self):  
         import traceback  
@@ -138,12 +148,35 @@ class DspWorker(threading.Thread):
                 tracks = self.manager.update(cands)  
                 live = {t.id for t in tracks}  
                 self._classified &= live  
+                # TRACK_LOST: освободить пробники умерших JTTY-треков  
+                for tid in self._jtty_tracks - live:  
+                    self.probe_mgr.release_track(tid)  
+                self._jtty_tracks &= live  
+  
+                now_s = blk.sample_start / config.FS   # единая шкала  
                 for t in tracks:  
                     if t.decoder is None and t.id not in self._classified:  
                         mode = classify(t, sp)  
                         if mode:  
                             t.mode = mode  
-                            t.decoder = make_decoder(t)  
+                            if mode == 'JTTY':  
+                                # сетка пробников вокруг пика трека;  
+                                # полный декодер — после sync_confirmed (7D)  
+                                step = getattr(config,  
+                                               'PROBE_JTTY_F0_STEP', 8.0)  
+                                n = getattr(config,  
+                                            'PROBE_JTTY_F0_STEPS', 5)  
+                                f0c = getattr(t, 'center_hz',  
+                                              t.peak_hz) \
+                                    - 1.5 * config.JTTY_TONE_STEP  
+                                for k in range(n):  
+                                    self.probe_mgr.assign(  
+                                        t.id,  
+                                        f0c + (k - n // 2) * step,  
+                                        now_s)  
+                                self._jtty_tracks.add(t.id)  
+                            else:  
+                                t.decoder = make_decoder(t)   # CW/RTTY  
                             logger.emit("TRACK_CLASSIFIED", track_id=t.id,  
                                         mode=t.mode)  
                             self._classified.add(t.id)  
@@ -155,6 +188,11 @@ class DspWorker(threading.Thread):
                             logger.emit("DECODER_ERROR", level="ERROR",  
                                         track_id=t.id, mode=t.mode,  
                                         details=repr(e))  
+  
+                # пробники получают каждый блок; sync_confirmed -> лог  
+                for cand in self.probe_mgr.feed(samples, blk.sample_start,  
+                                                now_s):  
+                    logger.emit("JTTY_SYNC_CONFIRMED", **cand)  
                 self._emit("frame", spectrum=sp, tracks=[  
                     (t.id, t.peak_hz, t.bandwidth_hz, t.snr_db,  
                      t.mode or '?', t.state, t.text[-60:])  
@@ -374,6 +412,8 @@ def main():
         worker.src.stop()  
         if worker.fixed_dec is not None and hasattr(worker.fixed_dec, 'close'):  
             worker.fixed_dec.close()  
+        if worker.probe_mgr is not None:  
+            worker.probe_mgr.close()  
         logger.stop()  
   
 if __name__ == "__main__":  
