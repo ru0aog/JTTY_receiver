@@ -59,6 +59,7 @@ class DspWorker(threading.Thread):
                                  getattr(config, 'RING_BUFFER_S', 30)))  
         self._classified = set()  
         self._jtty_tracks = set()      # треки с назначенными пробниками  
+        self._jtty_decoders = {}       # track_id -> JttyDecoder (7D)  
         self.fixed_dec = None  
         self.fixed_text = ''  
         self._pending_src = None  
@@ -111,6 +112,9 @@ class DspWorker(threading.Thread):
         if self.probe_mgr is not None:  
             self.probe_mgr.close()              # закрыть все декодеры слотов  
             self.probe_mgr = JttyProbeManager() # чистое состояние  
+        for dec in self._jtty_decoders.values():  
+            dec.close()  
+        self._jtty_decoders.clear()  
   
     def run(self):  
         import traceback  
@@ -152,6 +156,8 @@ class DspWorker(threading.Thread):
                 for tid in self._jtty_tracks - live:  
                     self.probe_mgr.release_track(tid)  
                 self._jtty_tracks &= live  
+                for tid in set(self._jtty_decoders) - live:  
+                    self._jtty_decoders.pop(tid).close()  # стоп worker-потока  
   
                 now_s = blk.sample_start / config.FS   # единая шкала  
                 for t in tracks:  
@@ -205,10 +211,28 @@ class DspWorker(threading.Thread):
                                         track_id=t.id, mode=t.mode,  
                                         details=repr(e))  
   
-                # пробники получают каждый блок; sync_confirmed -> лог  
+                # пробники получают каждый блок; sync_confirmed ->  
+                # полный декодер на f0_initial (7D), дедуп по треку  
                 for cand in self.probe_mgr.feed(samples, blk.sample_start,  
                                                 now_s):  
                     logger.emit("JTTY_SYNC_CONFIRMED", **cand)  
+                    tid = cand['track_id']  
+                    if tid in self._jtty_decoders:  
+                        continue            # декодер на трек уже запущен  
+                    if len(self._jtty_decoders) >= getattr(  
+                            config, 'MAX_JTTY_DECODERS', 3):  
+                        logger.emit("JTTY_DECODE_SKIP", track_id=tid,  
+                                    reason='decoder_budget')  
+                        continue  
+                    tr = next((t for t in tracks if t.id == tid), None)  
+                    if tr is None or tr.decoder is not None:  
+                        continue            # трек умер или уже декодируется  
+                    dec = JttyDecoder(cand['f0_initial'])  
+                    tr.decoder = dec        # общий цикл кормит process()  
+                    tr.mode = 'JTTY'  
+                    self._jtty_decoders[tid] = dec  
+                    logger.emit("JTTY_DECODE_START", track_id=tid,  
+                                f0=round(cand['f0_initial'], 2))  
                 self._emit("frame", spectrum=sp, tracks=[  
                     (t.id, t.peak_hz, t.bandwidth_hz, t.snr_db,  
                      t.mode or '?', t.state, t.text[-60:])  
@@ -430,6 +454,8 @@ def main():
             worker.fixed_dec.close()  
         if worker.probe_mgr is not None:  
             worker.probe_mgr.close()  
+        for dec in worker._jtty_decoders.values():  
+            dec.close()  
         logger.stop()  
   
 if __name__ == "__main__":  
