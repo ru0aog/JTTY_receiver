@@ -533,3 +533,42 @@ f0-1000@1000 → confirmed=true; noise/noise_s1/noise_s2/
 f0-1000@953 → confirmed=false.  
 
 
+### JTTY: protocol confirmation (коммит d6f0d90)  
+  
+Двухступенчатое подтверждение кандидата в scan_jtty_grid.py:  
+  
+1. sync_confirmed — статистическая ступень (коммит 2565bb2):  
+   периодичность sync + согласованность offset с детрендом.  
+2. protocol_confirmed — полный декод JttyDecoder(f0_hz=f0_initial)  
+   только для sync-подтверждённых кандидатов. CRC-12 как финальный  
+   критерий: >=2 независимых CRC-кадра (дедупликация по frame_start).  
+  
+Per-frame CRC без изменения декодера: runtime-обёртка dec._pop_out —  
+фиксирует (text, frame_start) в момент извлечения; CRC-fail кадры  
+(text=None) не теряются, штатная логика _last_frame_end сохранена.  
+Дренаж worker: нулевой блок -> _frame_q.empty() -> process() до  
+пустого выхода (паттерн run_offline.py). Контракт проверен  
+tools/test_decode_api.py: crc_ok совпадает с frames_decoded из лога.  
+  
+Частоты кандидата (абсолютная модель offset(t) = intercept + slope*t):  
+- f0_initial = f_grid + intercept          — offset при t=0  
+- f0_start   = f_grid + intercept + slope*t_min  
+- f0_end     = f_grid + intercept + slope*t_max  
+Декод запускается на f0_initial (запись с t=0).  
+  
+Маппинг protocol: crc_ok>=2 -> protocol_confirmed=true;  
+crc_ok==1 -> protocol_weak; decoded>0 без CRC -> protocol_fail;  
+0 кадров -> no_frames; исключение -> decoder_error.  
+Кандидаты с sync_confirmed=false не декодируются (protocol_*=null).  
+  
+Матрица: snr-15/off15/off-15/f0-1000@1000/drift05/drift10 ->  
+protocol_confirmed=true (crc_ok 3-6, текст декодирован);  
+f0-1000@953, noise*, rtty, cw -> отклонены на sync-ступени.  
+При дрейфе 1.0 Гц/с победителем стала соседняя точка сетки  
+(961.125) — f0_initial скорректировал стартовую частоту.  
+  
+Семантика: protocol_confirmed=true = достоверный JTTY  
+(>=2 независимых CRC-кадра). sync_confirmed=true = периодичность  
+sync, не достоверность сообщения.  
+
+
