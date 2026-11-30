@@ -25,7 +25,7 @@ def read_wav(path):
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))    
   
-def count_log_events(log_path=os.path.join(_REPO_ROOT, 'jtty_rx.log')):      
+def count_log_events(log_path=os.path.join(_REPO_ROOT, 'tools', 'jtty_rx.log')):    
     """Считает JTTY-события из лога diagnostics.logger (JSON-строки)."""    
     frames = crc_fail = sync_hits = 0    
     try:    

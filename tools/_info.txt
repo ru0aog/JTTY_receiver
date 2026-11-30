@@ -64,7 +64,7 @@ python JTTY_receiver.py --wav tools/jtty_snr-17.wav
 прогон:
 -15,-17,-20 | % {  
   python tools/run_offline.py tools/jtty_snr$_.wav --mode jtty  
-} 
+}  
 
 
 
