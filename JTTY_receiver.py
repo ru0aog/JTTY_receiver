@@ -177,10 +177,17 @@ class DspWorker(threading.Thread):
                                 f0c = getattr(t, 'center_hz',  
                                               t.peak_hz) \
                                     - 1.5 * config.JTTY_TONE_STEP  
-                                for df in steps:    
-                                    self.probe_mgr.assign(    
-                                        t.id, f0c + df, now_s,    
-                                        snr=t.snr_db)    
+                                # бонус JTTY-классифицированным трекам при  
+                                # вытеснении: реальный сигнал (bw ~94 Гц)  
+                                # проигрывает шуму по SNR — бонус выравнивает  
+                                eff_snr = t.snr_db + (  
+                                    getattr(config,  
+                                            'JTTY_PRIORITY_BONUS_DB', 10.0)  
+                                    if mode == 'JTTY' else 0.0)  
+                                for df in steps:      
+                                    self.probe_mgr.assign(      
+                                        t.id, f0c + df, now_s,      
+                                        snr=eff_snr)      
                                 self._jtty_tracks.add(t.id)  
                             if mode != 'JTTY':  
                                 t.decoder = make_decoder(t)   # CW/RTTY  

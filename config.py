@@ -108,11 +108,13 @@ RING_BUFFER_S = 30        # shared PCM ring buffer, с (~1 МБ float32 при 1
                           # для protocol confirmation и диагностики    
 
 # --- JTTY live probe manager (коммит 7B) ---      
-MAX_JTTY_PROBES = 16           # глобальный бюджет probe_only-декодеров      
+MAX_JTTY_PROBES = 24           # глобальный бюджет probe_only-декодеров  
 JTTY_PROBES_PER_TRACK = 5      # макс. пробников на одну активную область          
 JTTY_PROBE_TIMEOUT_S = 12.0    # слот освобождается, если нет hits дольше      
 JTTY_PROBE_MIN_HOLD_S = 5.0    # минимальное время удержания слота      
-  
+JTTY_PRIORITY_BONUS_DB = 10.0  # бонус к snr при вытеснении для JTTY-классифицированных  
+                               # треков: шумовые RTTY-треки с высоким SNR не должны  
+                               # удерживать слоты против реального JTTY-сигнала  
 MAX_PROBE_HITS = 32            # макс. история hits на слот (последние N)    
   
 JTTY_PROBE_MAX_BW = 400.0      # гейт полосы для JTTY-пробников на RTTY-треках:  
