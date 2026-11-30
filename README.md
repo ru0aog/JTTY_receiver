@@ -85,10 +85,11 @@ AudioSource (sounddevice / wav)
 - `TODO.MD` — планы развития  
 
 ## Офлайн-инструменты
-  tools/scan_jtty_grid.py WAV --f0 F — сканер сетки f0:  
-  проба на каждой точке PROBE_JTTY_F0_STEPS, группировка  
-  соседних обнаружений, JSON с кандидатами (f0, hits,  
-  offset_med, f0_est). Без полного декода.  
+  tools/scan_jtty_grid.py WAV --f0 F [--diag] — сканер сетки f0:  
+  проба на каждой точке PROBE_JTTY_F0_STEPS, группировка соседних  
+  обнаружений, confirm-ступень (периодичность sync + согласованность  
+  offset с детрендом). JSON: кандидаты с confirmed/reject_reason  
+  и confirm_* диагностикой. --diag добавляет hits_detail в grid.  
 
 ## Использованные порты и лицензии  
   

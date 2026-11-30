@@ -499,3 +499,37 @@ f0_est 999.8; RTTY/CW -> пусто.
 Unit-тест группировки: tools/test_scan_grid.py.  
 
 
+### JTTY: confirm-ступень сканера (коммит 2565bb2)  
+  
+tools/scan_jtty_grid.py — после группировки кандидатов каждый  
+проходит статистическое подтверждение по hits_detail победившей  
+точки (не объединённой группы).  
+  
+Критерии confirm_candidate (детерминированный приоритет отказа):  
+1. insufficient_hits — уникальных времён < CONFIRM_JTTY_MIN_HITS (3).  
+   Дедупликация unique_hit_times: hits ближе 0.5·BEACON_PERIOD  
+   сливаются как повторная детекция одного кадра.  
+2. timing_fail — интервалы между уникальными hits должны быть  
+   кратны CONFIRM_JTTY_BEACON_PERIOD (2.496 с) ± TIMING_TOL (0.25).  
+   Порог экспериментальный: запас на матрице 0.032.  
+3. offset_fail — MAD остатков offsets после линейного детренда  
+   по времени > CONFIRM_JTTY_OFFSET_RESIDUAL_MAD (2.0 Гц).  
+   Пропуск при <4 точек (insufficient_data, не отказ).  
+   Детренд допускает линейный дрейф частоты (drift05/drift10 PASS).  
+  
+Диагностика в JSON на кандидата: confirmed, reject_reason,  
+confirm_n_hits, confirm_n_unique, confirm_dts (полный список  
+интервалов независимо от причины отказа), confirm_timing_max_err,  
+confirm_offset_n/mad/slope, confirm_offsets, confirm_score_med/min,  
+confirm_ssnr_med/min.  
+  
+СЕМАНТИКА: confirmed=true = «статистически подтверждённая  
+последовательность sync с согласованной частотой (включая линейный  
+дрейф)», НЕ «достоверный JTTY». Protocol confirmation (полный кадр  
++ CRC-12 на f0_est) — следующий коммит.  
+  
+Матрица приёмки: snr-15/off15/off-15/off10/drift05/drift10/  
+f0-1000@1000 → confirmed=true; noise/noise_s1/noise_s2/  
+f0-1000@953 → confirmed=false.  
+
+
