@@ -105,6 +105,15 @@ CONFIRM_JTTY_OFFSET_RESIDUAL_MAD = 2.0   # макс. MAD остатков offset
 RING_BUFFER_S = 30        # shared PCM ring buffer, с (~1 МБ float32 при 16 кГц)    
                           # для protocol confirmation и диагностики    
 
+# --- JTTY live probe manager (коммит 7B) ---  
+MAX_JTTY_PROBES = 8            # глобальный бюджет probe_only-декодеров  
+JTTY_PROBES_PER_TRACK = 5      # макс. пробников на одну активную область  
+JTTY_PROBE_TIMEOUT_S = 12.0    # слот освобождается, если нет hits дольше  
+JTTY_PROBE_MIN_HOLD_S = 5.0    # минимальное время удержания слота  
+
+
+
+
 # --- UI --------------------------------------------------------------------  
 WF_W              = 512        # ширина водопада, px  
 WF_H              = 256        # высота водопада, px  
