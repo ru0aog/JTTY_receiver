@@ -78,7 +78,11 @@ JTTY_COHERENT_METRIC = True   # когерентная метрика |Σz|² с
 
 JTTY_OFFSET_DEBUG    = False   # сохранять пары (nominal, shifted) метрик    
                                # в _offset_debug для диагностики    
-                               
+
+# --- JTTY SCANNER (offline grid probe) -------------------------------------  
+PROBE_JTTY_F0_STEPS = [-16, -8, 0, 8, 16]   # сетка вокруг базовой f0, Гц  
+PROBE_JTTY_MIN_HITS = 1                      # минимум hits для подтверждения точки  
+
 # --- UI --------------------------------------------------------------------  
 WF_W              = 512        # ширина водопада, px  
 WF_H              = 256        # высота водопада, px  
