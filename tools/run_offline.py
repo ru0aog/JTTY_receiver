@@ -22,11 +22,30 @@ def read_wav(path):
         x = np.interp(np.linspace(0, len(x) - 1, n_out),  
                       np.arange(len(x)), x).astype(np.float32)  
     return x  
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))    
   
-  
-def run(path, mode, **kw):  
-    x = read_wav(path)  
-    dur = len(x) / config.FS  
+def count_log_events(log_path=os.path.join(_REPO_ROOT, 'jtty_rx.log')):      
+    """Считает JTTY-события из лога diagnostics.logger (JSON-строки)."""    
+    frames = crc_fail = sync_hits = 0    
+    try:    
+        with open(log_path, encoding='utf-8') as f:    
+            for line in f:    
+                if '"JTTY_DECODE"' in line:    
+                    frames += 1    
+                elif '"JTTY_CRC_FAIL"' in line:    
+                    crc_fail += 1    
+                elif '"JTTY_SYNC_HIT"' in line:    
+                    sync_hits += 1    
+    except OSError:    
+        pass    
+    return frames, crc_fail, sync_hits    
+
+def run(path, mode, **kw):    
+    x = read_wav(path)    
+    dur = len(x) / config.FS    
+    # снимок счётчиков лога до прогона — считаем только события этого файла    
+    f0_, c0_, s0_ = count_log_events() if mode == 'jtty' else (0, 0, 0)    
   
     if mode == 'jtty':  
         from decoders.jtty_decoder import JttyDecoder  
@@ -65,13 +84,19 @@ def run(path, mode, **kw):
     if hasattr(dec, 'close'):    
         dec.close()    
   
-    return {  
-        'file': path, 'mode': mode, 'dur_s': round(dur, 1),  
-        'first_decode_s': first_decode_t,  
-        'n_outputs': len(texts),  
-        'text': ''.join(o for _, o in texts),  
-        'outputs': texts,  
-    }  
+    res = {    
+        'file': path, 'mode': mode, 'dur_s': round(dur, 1),    
+        'first_decode_s': first_decode_t,    
+        'n_outputs': len(texts),    
+        'text': ''.join(o for _, o in texts),    
+        'outputs': texts,    
+    }    
+    if mode == 'jtty':    
+        f1_, c1_, s1_ = count_log_events()    
+        res['frames_decoded'] = f1_ - f0_   # CRC-валидные кадры — метрика карты    
+        res['crc_fail'] = c1_ - c0_    
+        res['sync_hits'] = s1_ - s0_    
+    return res    
   
   
 if __name__ == '__main__':  
