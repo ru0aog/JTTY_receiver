@@ -74,6 +74,22 @@ python JTTY_receiver.py --wav tools/jtty_snr-17.wav
 
 
 
+# SNR-серия  
+-15,-17,-20 | % {  
+  python tools/gen_jtty_wav.py --snr $_ --out tools/jtty_snr$_.wav  
+}  
+  
+# offset-серия (новая семантика --offset)  
+5,15,30 | % {  
+  python tools/gen_jtty_wav.py --snr -10 --offset $_ --out tools/jtty_off$_.wav  
+}  
+
+прогон
+python tools/run_offline.py tools/jtty_snr-15.wav --mode jtty   # регрессия: ~5 кадров  
+5,15,30 | % {  
+  python tools/run_offline.py tools/jtty_off$_.wav --mode jtty  
+}  
+
 
 # частотная расстройка — проверка _est_df  
 python tools/gen_jtty_wav.py --df 15 --out tools/jtty_df15.wav  

@@ -109,10 +109,19 @@ class JttyDecoder:
         self._tw = np.exp(-2j * np.pi *  
                           np.outer(self.freqs, n) / self.fs)   # (4, nsps)  
   
-        # поток: сырой буфер + очередь символьных метрик  
-        self._xbuf = np.zeros(0, dtype=np.float32)  
-        self._sym_q = deque(maxlen=4 * N_SYM * 4)     # ~4 кадра метрик  
-        self._sym_idx = 0                              # счётчик метрик  
+        # поток: сырой буфер + очередь символьных метрик    
+        self._xbuf = np.zeros(0, dtype=np.float32)    
+        self._sym_q = deque(maxlen=4 * N_SYM * 4)     # ~4 кадра метрик    
+        self._sym_idx = 0                              # счётчик метрик    
+  
+        # кольцевой буфер сырых сэмплов для пересчёта метрик    
+        # при частотной расстройке (offset-компенсация по sync).    
+        # Размер: кадр + запас на hop-сдвиг sync-позиции.    
+        self._raw = np.zeros(N_SYM * self.nsps + 2 * config.BLOCK,      
+                             dtype=np.float32)      
+        self._offset_debug = None   # (data_z_nominal, data_z_shifted) — диагностика      
+        self._sample_idx = 0    # абсолютный индекс следующего сэмпла    
+        self._raw_begin = 0     # абсолютный индекс _raw[0]    
         self._last_frame_end = -1                      # антидубль кадров  
         self._frame_start = -1                         # старт текущего кадра  
 
@@ -154,15 +163,41 @@ class JttyDecoder:
         self._worker.start()  
   
     # -- символьные метрики ---------------------------------------------------  
-    def _push_metrics(self, block):  
-        """Гёрцель по 4 тонам на окне nsps с шагом hop -> очередь метрик."""  
-        self._xbuf = np.concatenate([self._xbuf, block])  
-        while len(self._xbuf) >= self.nsps:  
-            seg = self._xbuf[:self.nsps]  
-            z = self._tw @ seg                         # (4,) комплексные  
-            self._sym_q.append(z)                      # корреляции Гёрцеля  
-            self._sym_idx += 1  
-            self._xbuf = self._xbuf[self.hop:]  
+    def _push_metrics(self, block):    
+        """Гёрцель по 4 тонам на окне nsps с шагом hop -> очередь метрик.    
+        Параллельно пишет сэмплы в _raw (кольцевой, абсолютная нумерация)."""    
+        # запись в кольцевой буфер с учётом wrap-around    
+        n = len(block)    
+        size = len(self._raw)    
+        pos = self._sample_idx % size    
+        first = min(n, size - pos)    
+        self._raw[pos:pos + first] = block[:first]    
+        if first < n:    
+            self._raw[:n - first] = block[first:]    
+        self._sample_idx += n    
+        self._raw_begin = max(0, self._sample_idx - size)    
+  
+        self._xbuf = np.concatenate([self._xbuf, block])    
+        while len(self._xbuf) >= self.nsps:    
+            seg = self._xbuf[:self.nsps]    
+            z = self._tw @ seg                         # (4,) комплексные    
+            self._sym_q.append(z)                      # корреляции Гёрцеля    
+            self._sym_idx += 1    
+            self._xbuf = self._xbuf[self.hop:]    
+  
+    def _raw_copy(self, start, count):    
+        """Копия count сэмплов из _raw начиная с абсолютного индекса start.    
+        None — если диапазон недоступен (перезаписан или ещё не поступил)."""    
+        if start < self._raw_begin or start + count > self._sample_idx:    
+            return None    
+        size = len(self._raw)    
+        pos = start % size    
+        first = min(count, size - pos)    
+        out = np.empty(count, dtype=np.float32)    
+        out[:first] = self._raw[pos:pos + first]    
+        if first < count:    
+            out[first:] = self._raw[:count - first]    
+        return out    
   
     # -- sync-поиск -----------------------------------------------------------  
     def _find_sync(self):  
@@ -413,6 +448,72 @@ class JttyDecoder:
         slope = (w * n0c * phc).sum() / ((w * n0c ** 2).sum() + 1e-12)  
         return float(slope * self.fs / (2 * np.pi))              # Гц  
 
+    def _est_offset(self, frame_raw):    
+        """Постоянная расстройка по известному sync-шаблону CPFSK.    
+        Для каждой гипотезы delta: S(delta) = сумма |Z_j(f_SYNC[j]+delta)|^2    
+        по 13 sync-символам. Фаза между символами не используется —    
+        оценка устойчива к CPFSK-памяти, в отличие от _est_df.    
+        Двухэтапный поиск: грубая сетка 2.5 Гц -> параболическая      
+        интерполяция по трём точкам вокруг пика.      
+        Возвращает (offset, ok, boundary, peak_ratio):      
+        ok=False — оценка ненадёжна (пик < 1.5× медианы вне ±4 Гц      
+        или максимум на краю диапазона), boundary — максимум      
+        на крайней точке сетки (оценка за пределами поиска)."""      
+        n = np.arange(self.nsps)    
+        t = np.array(SYNC)    
+        # окна sync-символов: символ j начинается с j*nsps    
+        segs = [frame_raw[j * self.nsps:(j + 1) * self.nsps]    
+                for j in range(N_SYNC)]    
+  
+        def score(delta):    
+            tw = np.exp(-2j * np.pi *    
+                        (np.array(self.freqs)[t] + delta)[:, None]    
+                        * n[None, :] / self.fs)        # (13, nsps)    
+            s = 0.0    
+            for j in range(N_SYNC):    
+                s += abs(tw[j] @ segs[j]) ** 2    
+            return s    
+  
+        # этап 1: грубая сетка ±TONE_STEP с шагом 2.5 Гц      
+        grid = np.arange(-TONE_STEP, TONE_STEP + 0.1, 2.5)      
+        vals = np.array([score(d) for d in grid])      
+        i = int(np.argmax(vals))      
+        boundary = (i == 0 or i == len(grid) - 1)      
+        if boundary:      
+            return float(grid[i]), False, True, 0.0      
+    
+        # этап 2: параболическая интерполяция по трём точкам вокруг пика      
+        y0, y1, y2 = vals[i - 1], vals[i], vals[i + 1]      
+        denom = y0 - 2 * y1 + y2      
+        shift = 0.5 * (y0 - y2) / denom if abs(denom) > 1e-12 else 0.0      
+        shift = float(np.clip(shift, -1.0, 1.0))   # не дальше соседних точек      
+        offset = float(grid[i] + shift * 2.5)      
+        s_peak = y1      
+    
+        # достоверность: пик vs МЕДИАНА вне окрестности ±4 Гц.      
+        # Максимум нельзя — на шуме это второй пик, завышает s_ref      
+        # и режет валидные оценки.      
+        far = vals[np.abs(grid - grid[i]) > 4.0]      
+        s_ref = float(np.median(far)) if len(far) else 0.0      
+        ratio = s_peak / s_ref if s_ref > 0 else np.inf      
+        ok = ratio > 1.5      
+        return offset, ok, False, float(ratio)      
+  
+    def _retune_data_z(self, frame_raw, offset):    
+        """Пересчёт метрик 46 data-символов на сетке freqs+offset.    
+        Индексация по nsps (структура кадра), не по hop."""    
+        n = np.arange(self.nsps)    
+        tw = np.exp(-2j * np.pi *    
+                    (np.array(self.freqs) + offset)[:, None]    
+                    * n[None, :] / self.fs)            # (4, nsps)    
+        z = np.empty((N_DATA, 4), dtype=np.complex128)    
+        base = N_SYNC * self.nsps    
+        for j in range(N_DATA):    
+            seg = frame_raw[base + j * self.nsps:    
+                            base + (j + 1) * self.nsps]    
+            z[j] = tw @ seg    
+        return z    
+
     def _list_bits(self, key):  
         """Распаковать packed-ключ в 46 бит для _crc12/_unpack_text5.  
         Ветка w блока b занимает биты b*L..b*L+L-1, внутри ветки MSB-first:  
@@ -520,15 +621,33 @@ class JttyDecoder:
         if frame is None:    
             return self._pop_out()     # слить готовый текст из worker'а  
   
-        data_z = np.array(frame[N_SYNC:])               # (46,4) комплексные        
-        data_e = np.abs(data_z) ** 2                    # энергии для SNR/argmax        
-        # смещение частоты по фазам sync (fpk из референса).        
-        # Оцениваем всегда — df нужен для логирования и w_step        
-        # когерентной метрики. Дераотации data_z нет: для некогерентной        
-        # метрики (|z|^2) поворот фазы бесполезен, а для когерентной        
-        # расстройка учитывается через df в _list_wava.        
-        df = self._est_df(np.array(frame[:N_SYNC]), self._frame_start)        
-        df = float(np.clip(df, -20.0, 20.0))            # защита от шумной оценки        
+        data_z = np.array(frame[N_SYNC:])               # (46,4) комплексные          
+        # смещение частоты по фазам sync — только для логирования          
+        # и w_step когерентной метрики (оценка грубая, для коррекции          
+        # используется _est_offset по sync-шаблону).          
+        df = self._est_df(np.array(frame[:N_SYNC]), self._frame_start)          
+        df = float(np.clip(df, -20.0, 20.0))    
+  
+        # --- offset-компенсация: пересчёт data-метрик на сдвинутой сетке ---    
+        # Кадр копируется из _raw только при ПОЛНОМ поступлении —    
+        # иначе прежний путь (data_z из _sym_q) без коррекции.    
+        frame_start_smp = self._frame_start * self.hop    
+        frame_raw = self._raw_copy(frame_start_smp, N_SYM * self.nsps)    
+        if frame_raw is None:    
+            logger.emit("JTTY_RAW_MISS", pos=self._frame_start)    
+        else:      
+            offset, ok, boundary, ratio = self._est_offset(frame_raw)      
+            logger.emit("JTTY_OFFSET", offset=round(offset, 2),      
+                        ok=bool(ok), boundary=bool(boundary),      
+                        peak_ratio=round(ratio, 2),      
+                        pos=self._frame_start)      
+            if ok and abs(offset) > 1.5:      
+                data_z_new = self._retune_data_z(frame_raw, offset)      
+                self._offset_debug = (data_z, data_z_new)  # nominal/shifted      
+                data_z = data_z_new      
+                df = offset          # точная оценка заменяет грубую      
+  
+        data_e = np.abs(data_z) ** 2                    # энергии для SNR/argmax 
         # SNR: пиковая тон-энергия vs медиана (как pt/pn в референсе)  
         pk = data_e.max(axis=1)  
         self.snr_db = float(10 * np.log10(  
