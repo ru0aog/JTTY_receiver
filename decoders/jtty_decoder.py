@@ -528,17 +528,18 @@ class JttyDecoder:
         # и накопление повторов.      
         df = self._est_df(np.array(frame[:N_SYNC]), self._frame_start)      
         df = float(np.clip(df, -20.0, 20.0))            # защита от шумной оценки      
-        if abs(df) > 1.5:      
-            # дераотация z к опоре sample 0: измеренная корреляция тона      
-            # при расстройке df имеет фазу 2*pi*df*(n0+nsps/2)/fs,      
-            # где n0 — абсолютный сэмпл начала окна метрики.      
-            # Снимаем её — дальше кадр обрабатывается как df=0.      
-            m_idx = self._frame_start + 4 * np.arange(N_SYNC)      
-            n0 = (m_idx[N_SYNC:] * self.hop + self.nsps / 2)      
-            data_z = data_z * np.exp(      
-                -2j * np.pi * df * n0[:, None] / self.fs)      
-            data_e = np.abs(data_z) ** 2      
-            df_used = 0.0      
+        if abs(df) > 1.5:        
+            # дераотация z к опоре sample 0: измеренная корреляция тона        
+            # при расстройке df имеет фазу 2*pi*df*(n0+nsps/2)/fs,        
+            # где n0 — абсолютный сэмпл начала окна метрики.        
+            # Снимаем её — дальше кадр обрабатывается как df=0.        
+            # data-символы кадра: метрики frame_start + 4*j, j = 13..58        
+            m_idx = self._frame_start + 4 * np.arange(N_SYNC, N_SYM)  # (46,)        
+            n0 = m_idx * self.hop + self.nsps / 2                     # (46,)        
+            data_z = data_z * np.exp(        
+                -2j * np.pi * df * n0[:, None] / self.fs)        
+            data_e = np.abs(data_z) ** 2        
+            df_used = 0.0        
         else:      
             df_used = df    # малая расстройка — оставляем для w_step      
         # SNR: пиковая тон-энергия vs медиана (как pt/pn в референсе)  

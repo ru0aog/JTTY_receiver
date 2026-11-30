@@ -71,23 +71,25 @@ def message_frames(text):
             for i, a in enumerate(atoms)]  
   
   
-def synth(frames, f0, df=0.0, gap_s=0.5, lead_s=0.5):  
-    """itone-кадры -> float32 CPFSK. df — линейный дрейф частоты, Гц/с."""  
-    lead = np.zeros(int(FS * lead_s), dtype=np.float32)  
-    gap  = np.zeros(int(FS * gap_s),  dtype=np.float32)  
-    tail = int(FS * TAIL_S)  
-    parts, phase, t = [lead], 0.0, 0.0  
-    for fr in frames:  
-        seg = np.empty(len(fr) * SYM_SAMP + tail, dtype=np.float32)  
-        for i in range(len(seg)):  
-            f = f0 + df * t  
-            if i < len(fr) * SYM_SAMP:  
-                f += fr[i // SYM_SAMP] * TONE_STEP  
-            phase += 2 * np.pi * f / FS  
-            seg[i] = np.sin(phase)  
-            t += 1.0 / FS  
-        parts += [seg, gap]  
-    return np.concatenate(parts)  
+def synth(frames, f0, offset=0.0, drift=0.0, gap_s=0.5, lead_s=0.5):    
+    """itone-кадры -> float32 CPFSK.    
+    offset — постоянное смещение частоты, Гц;    
+    drift  — линейный дрейф частоты, Гц/с."""    
+    lead = np.zeros(int(FS * lead_s), dtype=np.float32)    
+    gap  = np.zeros(int(FS * gap_s),  dtype=np.float32)    
+    tail = int(FS * TAIL_S)    
+    parts, phase, t = [lead], 0.0, 0.0    
+    for fr in frames:    
+        seg = np.empty(len(fr) * SYM_SAMP + tail, dtype=np.float32)    
+        for i in range(len(seg)):    
+            f = f0 + offset + drift * t    
+            if i < len(fr) * SYM_SAMP:    
+                f += fr[i // SYM_SAMP] * TONE_STEP    
+            phase += 2 * np.pi * f / FS    
+            seg[i] = np.sin(phase)    
+            t += 1.0 / FS    
+        parts += [seg, gap]    
+    return np.concatenate(parts)    
   
   
 def add_noise(sig, snr_db, seed=0):  
@@ -111,7 +113,10 @@ def main():
     ap.add_argument('--text', default='RU0AOG/B RU0AOG/B TESTING BEACON')  
     ap.add_argument('--f0', type=float, default=953.125)  
     ap.add_argument('--snr', type=float, default=20.0, help='SNR дБ (AWGN)')  
-    ap.add_argument('--df', type=float, default=0.0, help='дрейф частоты, Гц/с')  
+    ap.add_argument('--offset', type=float, default=0.0,    
+                    help='постоянное смещение частоты, Гц')    
+    ap.add_argument('--df', type=float, default=0.0,    
+                    help='линейный дрейф частоты, Гц/с')    
     ap.add_argument('--repeat', type=int, default=1)  
     ap.add_argument('--gap', type=float, default=0.5, help='пауза между посылками, с')  
     ap.add_argument('--seed', type=int, default=0)  
@@ -119,11 +124,12 @@ def main():
     a = ap.parse_args()  
   
     frames = message_frames(a.text) * a.repeat  
-    sig = synth(frames, a.f0, df=a.df, gap_s=a.gap)  
+    sig = synth(frames, a.f0, offset=a.offset, drift=a.df, gap_s=a.gap)    
     sig = add_noise(sig, a.snr, a.seed)  
     write_wav(a.out, sig)  
-    print(f"{a.out}: {len(sig)/FS:.1f} с, {len(frames)} кадров, "  
-          f"f0={a.f0} Гц, SNR={a.snr} дБ")  
+    print(f"{a.out}: {len(sig)/FS:.1f} с, {len(frames)} кадров, "    
+          f"f0={a.f0} Гц, offset={a.offset} Гц, drift={a.df} Гц/с, "    
+          f"SNR={a.snr} дБ")    
   
   
 if __name__ == '__main__':  
