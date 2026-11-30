@@ -60,6 +60,7 @@ class DspWorker(threading.Thread):
         self._classified = set()  
         self._jtty_tracks = set()      # треки с назначенными пробниками  
         self._jtty_decoders = {}       # track_id -> JttyDecoder (7D)  
+        self._jtty_orphans = {}        # track_id -> (dec, f0, text, lost_s)  
         self.fixed_dec = None  
         self.fixed_text = ''  
         self._pending_src = None  
@@ -156,8 +157,24 @@ class DspWorker(threading.Thread):
                 for tid in self._jtty_tracks - live:  
                     self.probe_mgr.release_track(tid)  
                 self._jtty_tracks &= live  
+                grace_s = getattr(config, 'JTTY_DECODER_GRACE_S', 15.0)  
                 for tid in set(self._jtty_decoders) - live:  
-                    self._jtty_decoders.pop(tid).close()  # стоп worker-потока  
+                    # grace period: декодер живёт ещё JTTY_DECODER_GRACE_S,  
+                    # ждём пересоздания трека рядом по частоте  
+                    dec = self._jtty_decoders.pop(tid)  
+                    tr = next((t for t in tracks if t.id == tid), None)  
+                    self._jtty_orphans[tid] = (  
+                        dec, getattr(dec, 'f0_hz', 0.0),  
+                        tr.text if tr is not None else '', now_s)  
+                    logger.emit("JTTY_DECODER_ORPHAN", track_id=tid)  
+                # истёкшие orphans закрываем  
+                for tid, (dec, f0, txt, lost_s) in \
+                        list(self._jtty_orphans.items()):  
+                    if now_s - lost_s > grace_s:  
+                        dec.close()  
+                        del self._jtty_orphans[tid]  
+                        logger.emit("JTTY_DECODER_CLOSE", track_id=tid,  
+                                    reason='grace_expired')  
   
                 now_s = blk.sample_start / config.FS   # единая шкала  
                 for t in tracks:  
@@ -234,12 +251,27 @@ class DspWorker(threading.Thread):
                             tr.decoder.close()  
                         logger.emit("JTTY_DECODER_REPLACE",  
                                     track_id=tid, old_mode=tr.mode)  
-                    dec = JttyDecoder(cand['f0_initial'])  
+                    # переиспользовать orphan-декодер, если f0 близко —  
+                    # текст и состояние AFC сохраняются  
+                    reused = None  
+                    for otid, (odec, of0, otext, _) in \
+                            list(self._jtty_orphans.items()):  
+                        if abs(cand['f0_initial'] - of0) < 40.0:  
+                            reused = (otid, odec, otext)  
+                            break  
+                    if reused is not None:  
+                        otid, dec, otext = reused  
+                        del self._jtty_orphans[otid]  
+                        tr.text = otext     # продолжаем текст  
+                        logger.emit("JTTY_DECODER_RESUME",  
+                                    track_id=tid, from_track=otid)  
+                    else:  
+                        dec = JttyDecoder(cand['f0_initial'])  
+                        logger.emit("JTTY_DECODE_START", track_id=tid,  
+                                    f0=round(cand['f0_initial'], 2))  
                     tr.decoder = dec        # общий цикл кормит process()  
                     tr.mode = 'JTTY'  
                     self._jtty_decoders[tid] = dec  
-                    logger.emit("JTTY_DECODE_START", track_id=tid,  
-                                f0=round(cand['f0_initial'], 2))  
                 self._emit("frame", spectrum=sp, tracks=[  
                     (t.id, t.peak_hz, t.bandwidth_hz, t.snr_db,  
                      t.mode or '?', t.state, t.text[-60:])  
