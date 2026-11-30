@@ -162,18 +162,15 @@ class DspWorker(threading.Thread):
                             if mode == 'JTTY':  
                                 # сетка пробников вокруг пика трека;  
                                 # полный декодер — после sync_confirmed (7D)  
-                                step = getattr(config,  
-                                               'PROBE_JTTY_F0_STEP', 8.0)  
-                                n = getattr(config,  
-                                            'PROBE_JTTY_F0_STEPS', 5)  
+                                # PROBE_JTTY_F0_STEPS — список смещений f0, Гц  
+                                steps = getattr(config, 'PROBE_JTTY_F0_STEPS',  
+                                                [-16, -8, 0, 8, 16])  
                                 f0c = getattr(t, 'center_hz',  
                                               t.peak_hz) \
                                     - 1.5 * config.JTTY_TONE_STEP  
-                                for k in range(n):  
+                                for df in steps:  
                                     self.probe_mgr.assign(  
-                                        t.id,  
-                                        f0c + (k - n // 2) * step,  
-                                        now_s)  
+                                        t.id, f0c + df, now_s)  
                                 self._jtty_tracks.add(t.id)  
                             else:  
                                 t.decoder = make_decoder(t)   # CW/RTTY  
