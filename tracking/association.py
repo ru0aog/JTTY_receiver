@@ -13,12 +13,12 @@ def _cost(track, cand):
     c_lo = cand.center_hz - cand.bandwidth_hz / 2  
     c_hi = cand.center_hz + cand.bandwidth_hz / 2  
     overlap = min(t_hi, c_hi) - max(t_lo, c_lo)  
-    if df > config.ASSOC_GATE_HZ and overlap <= 0:   # hard gate  
-        return None  
-    # при перекрытии полос частотная составляющая зануляется:  
-    # центроид широкой области гуляет с ключением сигнала.  
-    # без перекрытия — честное расстояние по центрам.  
-    d_f = (0.0 if overlap > 0 else df) / config.ASSOC_GATE_HZ  
+    # hard gate по центрам всегда; перекрытие полос НЕ смягчает  
+    # стоимость по частоте — иначе широкий трек дешево ассоциируется  
+    # с чужими пиками и уползает от своего сигнала  
+    if df > config.ASSOC_GATE_HZ:    
+        return None    
+    d_f = df / config.ASSOC_GATE_HZ    
     bw = max(track.bandwidth_hz, 1.0)  
     d_b = abs(track.bandwidth_hz - cand.bandwidth_hz) / bw  
     d_s = abs(track.snr_db - cand.snr_db) / 30.0     # 30 дБ — шкала SNR  

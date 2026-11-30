@@ -61,6 +61,7 @@ class DspWorker(threading.Thread):
         self._jtty_tracks = set()      # треки с назначенными пробниками  
         self._jtty_decoders = {}       # track_id -> JttyDecoder (7D)  
         self._jtty_orphans = {}        # track_id -> (dec, f0, text, lost_s)  
+        self._jtty_texts = {}          # track_id -> последний текст декодера  
         self.fixed_dec = None  
         self.fixed_text = ''  
         self._pending_src = None  
@@ -119,6 +120,7 @@ class DspWorker(threading.Thread):
         for dec, f0, txt, lost_s in self._jtty_orphans.values():  
             dec.close()  
         self._jtty_orphans.clear()  
+        self._jtty_texts.clear()  
   
     def run(self):  
         import traceback  
@@ -168,8 +170,8 @@ class DspWorker(threading.Thread):
                     dec = self._jtty_decoders.pop(tid)  
                     tr = next((t for t in tracks if t.id == tid), None)  
                     self._jtty_orphans[tid] = (  
-                        dec, getattr(dec, 'f0_hz', 0.0),  
-                        tr.text if tr is not None else '', now_s)  
+                        dec, getattr(dec, 'f0', 0.0),  
+                        self._jtty_texts.get(tid, ''), now_s)  
                     logger.emit("JTTY_DECODER_ORPHAN", track_id=tid)  
                 # истёкшие orphans закрываем  
                 for tid, (dec, f0, txt, lost_s) in \
@@ -177,6 +179,7 @@ class DspWorker(threading.Thread):
                     if now_s - lost_s > grace_s:  
                         dec.close()  
                         del self._jtty_orphans[tid]  
+                        self._jtty_texts.pop(tid, None)  
                         logger.emit("JTTY_DECODER_CLOSE", track_id=tid,  
                                     reason='grace_expired')  
                 for t in tracks:  
@@ -225,6 +228,8 @@ class DspWorker(threading.Thread):
                         try:  
                             t.text = (t.text +  
                                       t.decoder.process(samples))[-4096:]  
+                            if t.id in self._jtty_decoders:  
+                                self._jtty_texts[t.id] = t.text  
                         except Exception as e:  
                             logger.emit("DECODER_ERROR", level="ERROR",  
                                         track_id=t.id, mode=t.mode,  

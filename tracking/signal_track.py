@@ -30,7 +30,14 @@ class SignalTrack:
     def update(self, cand):  
         now = time.monotonic()  
         a = config.FREQ_SMOOTH  
-        self.center_hz = (1 - a) * self.center_hz + a * cand.center_hz  
+        # ограничение шага центра: трек не может прыгнуть дальше  
+        # TRACK_MAX_STEP_HZ за одно сканирование (защита от ухода  
+        # на чужой пик при широкой полосе/overlap-ассоциации)  
+        max_step = getattr(config, 'TRACK_MAX_STEP_HZ', 20.0)  
+        dc = cand.center_hz - self.center_hz  
+        if abs(dc) > max_step:  
+            dc = max_step if dc > 0 else -max_step  
+        self.center_hz += a * dc  
         self.peak_hz = (1 - a) * self.peak_hz + a * cand.peak_hz  
         self.bandwidth_hz = (1 - a) * self.bandwidth_hz + a * cand.bandwidth_hz  
         b = config.SNR_SMOOTH  
