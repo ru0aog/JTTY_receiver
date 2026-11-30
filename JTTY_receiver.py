@@ -159,7 +159,15 @@ class DspWorker(threading.Thread):
                         mode = classify(t, sp)  
                         if mode:  
                             t.mode = mode  
-                            if mode == 'JTTY':  
+                            # JTTY-пробники: на JTTY-треки И на RTTY-треки  
+                            # в узкой полосе — classify() по bandwidth  
+                            # не различает JTTY ~94 Гц и узкий RTTY;  
+                            # sync-confirm отсеет ложные кандидаты  
+                            jtty_probe_bw = getattr(config,  
+                                                    'JTTY_PROBE_MAX_BW', 150.0)  
+                            if mode == 'JTTY' or \
+                                    (mode == 'RTTY' and  
+                                     t.bandwidth_hz < jtty_probe_bw):  
                                 # сетка пробников вокруг пика трека;  
                                 # полный декодер — после sync_confirmed (7D)  
                                 # PROBE_JTTY_F0_STEPS — список смещений f0, Гц  
@@ -172,7 +180,7 @@ class DspWorker(threading.Thread):
                                     self.probe_mgr.assign(  
                                         t.id, f0c + df, now_s)  
                                 self._jtty_tracks.add(t.id)  
-                            else:  
+                            if mode != 'JTTY':  
                                 t.decoder = make_decoder(t)   # CW/RTTY  
                             logger.emit("TRACK_CLASSIFIED", track_id=t.id,  
                                         mode=t.mode)  
