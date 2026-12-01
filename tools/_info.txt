@@ -72,13 +72,25 @@ python JTTY_receiver.py --wav tools/jtty_snr-17.wav
   python tools/run_offline.py tools/jtty_df$_.wav --mode jtty  
 }  
 
+# расстройка: ±10, ±25, ±50, ±80 Гц на умеренном SNR  
+foreach ($o in -80, -50, -25, -10, 10, 25, 50, 80) {  
+    python tools/gen_jtty_wav.py --text "RU0AOG/B TEST" --f0 953.125 --offset $o --snr -10 --out tools/jtty_off$o.wav  
+}  
+
+
+
+
+
+
 
 
 # SNR-серия  
 -15,-17,-20 | % {  
   python tools/gen_jtty_wav.py --snr $_ --out tools/jtty_snr$_.wav  
 }  
-  
+
+
+
 # offset-серия (новая семантика --offset)  
 5,15,30 | % {  
   python tools/gen_jtty_wav.py --snr -10 --offset $_ --out tools/jtty_off$_.wav  

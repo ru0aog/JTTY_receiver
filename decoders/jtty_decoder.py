@@ -112,10 +112,17 @@ class JttyDecoder:
         self.nsps = int(round(self.fs * SYM_LEN))     # 512 @ 16 кГц  
         self.hop = self.nsps // 4                     # 128 — шаг метрик  
   
-        # окно Гёрцеля: комплексные тоны для 4 частот  
-        n = np.arange(self.nsps)  
-        self._tw = np.exp(-2j * np.pi *  
-                          np.outer(self.freqs, n) / self.fs)   # (4, nsps)  
+        # окно Гёрцеля: комплексные тоны для 4 частот.    
+        # JTTY_WINDOW: 'rect' — ортогональные тоны (нуль на соседнем тоне,    
+        # но провал -3.9 дБ при расстройке ±15.6 Гц и нуль при ±31.25);    
+        # 'hann' — главный лепесток вдвое шире: соседний тон пролезает    
+        # на -6 дБ, зато нет нулей между бинами — sync живёт при ±25 Гц    
+        n = np.arange(self.nsps)    
+        win = getattr(config, 'JTTY_WINDOW', 'hann')    
+        w = (np.hanning(self.nsps) if win == 'hann'    
+             else np.ones(self.nsps))    
+        self._tw = np.exp(-2j * np.pi *    
+                          np.outer(self.freqs, n) / self.fs) * w  # (4, nsps)    
   
         # поток: сырой буфер + очередь символьных метрик    
         self._xbuf = np.zeros(0, dtype=np.float32)    
@@ -243,8 +250,9 @@ class JttyDecoder:
         # не тратим на него sync-поиск и не ставим ложный RAW_MISS    
         raw_hi = self._raw_begin // self.hop        # метрика, чьё окно    
                                                   # ещё в пределах _raw    
-        best = None    
+        best = None      
         best_sc = 0                                  # лучший score для дампа    
+        cand = []                                    # позиции score>=4    
         # старт кадра — любая позиция, где помещается кадр;    
         # позиции внутри уже декодированного кадра пропускаем    
         smin = getattr(config, 'JTTY_SMIN_DB', 4.6)    
@@ -269,20 +277,28 @@ class JttyDecoder:
                     score += 1  
                 pt += e[SYNC[j]]  
                 pa += e.sum()  
-            if score > best_sc:  
-                best_sc = score  
+            if score > best_sc:    
+                best_sc = score    
+            if score >= 4:                       # маргинальный кандидат    
+                cand.append(i)                   # для offgrid-fallback    
             pn = (pa - pt) / 3.0                     # шум на тон  
             ssnr = 10 * np.log10(pt / pn) if pn > 0 else -99.0  
             # референс: nsync > 6 .and. snr > smin  
             if score > nmin and ssnr > smin:  
                 if best is None or pt > best[2]:     # лучший по когерентной мощности  
                     best = (i, score, pt, ssnr)  
-        if best is None:  
-            # раз в ~2 с логируем лучший score — видно, доходит ли до порога  
-            if self._sym_idx % 256 < 4:  
-                logger.emit("JTTY_SYNC_MAX", score=best_sc)  
-            return None  
-        i, score, pt, ssnr = best  
+        if best is None:      
+            # fallback: sync не найден на номинальной сетке — возможно,      
+            # тон в провале между бинами Гёрцеля (расстройка ±15..45 Гц).      
+            # Пересчёт sync-энергии из _raw на сдвинутых сетках df      
+            # только для позиций с score>=4 (маргинальные кандидаты).      
+            best = self._find_sync_offgrid(q, base, cand, nmin, smin)      
+            if best is None:    
+                # раз в ~2 с логируем лучший score    
+                if self._sym_idx % 256 < 4:    
+                    logger.emit("JTTY_SYNC_MAX", score=best_sc)    
+                return None    
+        i, score, pt, ssnr = best    
         # помечаем только старт — при CRC-фейле соседние позиции  
         # останутся доступны для повторной попытки  
         self._last_frame_end = base + i + 1  
@@ -298,7 +314,45 @@ class JttyDecoder:
   
     # -- WAVA (circular Viterbi, порт tbcc.f90) --------------------------------  
     WAVA_STARTS = getattr(config, 'JTTY_WAVA_STARTS', 128)  # топ-N стартов  
-  
+
+    # сетки расстройки для fallback sync-поиска: четверть шага тона    
+    _OFFGRID_DF = (-23.4, -7.8, 7.8, 23.4)    
+    
+    def _find_sync_offgrid(self, q, base, cand, nmin, smin):      
+        """Fallback sync-поиск на сдвинутых частотных сетках.      
+        Для каждой позиции-кандидата (score>=4 на номинальной сетке)      
+        считает sync-энергию из _raw на сетках freqs+df.      
+        Возвращает (i, score, pt, ssnr) как основной цикл или None."""      
+        n = np.arange(self.nsps)      
+        t = np.array(SYNC)      
+        best = None      
+        for i in cand:      
+            start = (base + i) * self.hop    
+            raw = self._raw_copy(start, N_SYNC * self.nsps)    
+            if raw is None:    
+                continue    
+            segs = raw[:N_SYNC * self.nsps].reshape(N_SYNC, self.nsps)    
+            for df in self._OFFGRID_DF:    
+                tw = np.exp(-2j * np.pi *    
+                            (np.array(self.freqs)[t] + df)[:, None]    
+                            * n[None, :] / self.fs)      # (13, nsps)    
+                z = np.einsum('jn,jn->j', tw, segs)      # ожид. тоны    
+                # score: argmax по 4 тонам на сетке freqs+df    
+                tw4 = np.exp(-2j * np.pi *    
+                             (np.array(self.freqs) + df)[:, None]    
+                             * n[None, :] / self.fs)     # (4, nsps)    
+                z4 = segs @ tw4.conj().T                 # (13,4)    
+                e = np.abs(z4) ** 2    
+                score = int(np.sum(np.argmax(e, axis=1) == t))    
+                pt = float(e[np.arange(N_SYNC), t].sum())    
+                pa = float(e.sum())    
+                pn = (pa - pt) / 3.0    
+                ssnr = 10 * np.log10(pt / pn) if pn > 0 else -99.0    
+                if score > nmin and ssnr > smin:    
+                    if best is None or pt > best[2]:    
+                        best = (i, score, pt, ssnr)    
+        return best    
+
     def _viterbi(self, met, metric):  
         """Один векторный прогон Витерби по 92 символам.  
         met: (92,4) энергии тонов; metric: (512,) начальные метрики.  
@@ -528,8 +582,10 @@ class JttyDecoder:
                 s += abs(tw[j] @ segs[j]) ** 2      
             return s / energy      
   
-        # этап 1: грубая сетка ±TONE_STEP с шагом 2.5 Гц      
-        grid = np.arange(-TONE_STEP, TONE_STEP + 0.1, 2.5)      
+        # этап 1: грубая сетка ±2*TONE_STEP с шагом 2.5 Гц —    
+        # покрывает расстройку до ±62.5 Гц (sync с df-сканом    
+        # захватывает кадр, offset дотягивает точную частоту)    
+        grid = np.arange(-2 * TONE_STEP, 2 * TONE_STEP + 0.1, 2.5)    
         vals = np.array([score(d) for d in grid])      
         i = int(np.argmax(vals))      
         boundary = (i == 0 or i == len(grid) - 1)      
