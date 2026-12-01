@@ -96,7 +96,10 @@ def twkfreq(x, df_hz, fs=FS6):
   
 def db(x):  
     return 10.0 * np.log10(x) if x > 0 else -99.0  
-  
+
+def nint(x):  
+    """Fortran NINT: округление к ближайшему, half away from zero."""  
+    return int(np.floor(x + 0.5)) if x >= 0 else -int(np.floor(-x + 0.5))  
   
 # --- jtty_tbcc_list_decoder.f90 ---------------------------------------------  
 def _parity(v):  
@@ -233,9 +236,8 @@ def list_wava(corr, coherent_length, prune_reserved_zero=True):
             for s in range(NSTATES):  
                 st, tones = s, []  
                 for o in range(bl):  
+                    tones.append(int(_TONE[st, ib[o]]))   # тон ДО перехода  
                     st = _NEXT[st, ib[o]]  
-                    tones.append(int(_TONE[st, ib[o]]))  
-                # NB: tones берутся ПОСЛЕ перехода — см. ниже  
                 be[s, w] = st  
                 bm[s, w] = coherent_metric(corr, bs, tones)  
         branch_bits.append(bb)  
@@ -444,7 +446,7 @@ class JttyReference:
             j = j0 + int(np.argmax(sm[j0:j1 + 1]))  
             spk = sm[j]  
             if spk > sbest:  
-                s0 = sm; sbest = spk; fbest = j * df2; xdtbest = i0 * dt  
+                s0 = s; sbest = spk; fbest = j * df2; xdtbest = i0 * dt  
         res['s0'] = s0  
         xdt, f1 = xdtbest, fbest  
         res['xdt'], res['f1'] = xdt, f1  
@@ -452,18 +454,18 @@ class JttyReference:
         # --- сдвиг на -f1, верификация sync ---  
         c1 = twkfreq(c0[:nchunk6], -f1)  
         pt = pa = 0.0  
-        irx = []  
+        irx = [-1] * 13          # незаполненные = -1 (не совпадут с is13)  
         for j in range(13):  
             i0 = nint(xdt / dt) + j * NSS  
             if i0 + NSS > nchunk6:  
                 break  
             pow4 = np.abs(np.conj(self.ctones).T @ c1[i0:i0 + NSS]) ** 2  
-            irx.append(int(np.argmax(pow4)))  
+            irx[j] = int(np.argmax(pow4))  
             pt += pow4[IS13[j]]  
             pa += pow4.sum()  
+        nsync = sum(1 for j in range(13) if irx[j] == IS13[j])  
         pn = (pa - pt) / 3.0  
         ssnr = db(pt / pn) if pn > 0 else -99.0  
-        nsync = sum(1 for j, t in enumerate(irx) if t == IS13[j])  
         res['snr'], res['nsync'] = ssnr, nsync  
         if not (nsync > 6 and ssnr > smin):  
             return res  
