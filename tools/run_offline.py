@@ -93,27 +93,35 @@ def run(path, mode, **kw):
                 probe_offsets.append(r['offset'])  
             if first_probe_t is None:  
                 first_probe_t = r['frame_start'] * dec.hop / config.FS  
-    elif mode == 'jtty':          
-        import time        
-        # добиваем хвост нулевым блоком — _find_sync видит последний кадр        
-        out = dec.process(np.zeros(config.BLOCK, dtype=np.float32))          
-        if out:        
-            if first_decode_t is None:      
-                first_decode_t = t      
-            texts.append((round(t, 2), out))      
-        # дренаж: офлайн-прогон быстрее реального времени, worker      
-        # не успевает разобрать _frame_q — ждём опустошения (cap 30 с)      
-        deadline = time.time() + 30.0      
-        while not dec._frame_q.empty() and time.time() < deadline:      
-            time.sleep(0.2)      
-        # забираем всё, что worker положил в _out      
-        while True:      
-            out = dec.process(np.zeros(config.BLOCK, dtype=np.float32))      
-            if not out:      
-                break      
-            if first_decode_t is None:      
-                first_decode_t = t      
+    elif mode == 'jtty':            
+        import time          
+        # добиваем хвост нулевым блоком — _find_sync видит последний кадр          
+        out = dec.process(np.zeros(config.BLOCK, dtype=np.float32))            
+        if out:          
+            if first_decode_t is None:        
+                first_decode_t = t        
             texts.append((round(t, 2), out))        
+        # дренаж: ждём пока worker разберёт _frame_q И закончит текущий    
+        # кадр (он мог забрать его из очереди, но ещё не положить в _out).    
+        # Критерий простоя: два подряд пустых process() с паузой.    
+        deadline = time.time() + 30.0        
+        idle = 0    
+        while time.time() < deadline:    
+            if not dec._frame_q.empty():    
+                idle = 0    
+                time.sleep(0.2)    
+                continue    
+            out = dec.process(np.zeros(config.BLOCK, dtype=np.float32))    
+            if out:    
+                idle = 0    
+                if first_decode_t is None:    
+                    first_decode_t = t    
+                texts.append((round(t, 2), out))    
+                continue    
+            idle += 1    
+            if idle >= 3:          # ~0.6 с тишины: очередь пуста, _out пуст    
+                break    
+            time.sleep(0.2)    
     
     if hasattr(dec, 'close'):    
         dec.close()    
