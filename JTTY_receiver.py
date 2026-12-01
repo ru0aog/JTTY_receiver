@@ -13,8 +13,17 @@ from scanner.scanner import Scanner
 from tracking.signal_manager import SignalManager  
 from decoders.cw_decoder import CwDecoder  
 from decoders.rtty_decoder import RttyDecoder  
-from decoders.jtty_decoder import JttyDecoder  
-from decoders.jtty_probe_manager import JttyProbeManager  
+from decoders.jtty_decoder import JttyDecoder    
+from decoders.jtty_probe_manager import JttyProbeManager    
+  
+def make_jtty_decoder(f0):    
+    """Фабрика JTTY-декодера по config.JTTY_ENGINE:    
+    'fft'      — JttyStreamDecoder (референс-обёртка, matched filter);    
+    'goertzel' — JttyDecoder (legacy-порт)."""    
+    if getattr(config, 'JTTY_ENGINE', 'goertzel') == 'fft':    
+        from decoders.jtty_stream import JttyStreamDecoder    
+        return JttyStreamDecoder(f0=f0)    
+    return JttyDecoder(f0)    
   
 # ---------------------------------------------------------------------------  
 # Классификация — временная эвристика до этапа 9 (signal_analyzer + sync probe)  
@@ -36,10 +45,10 @@ def make_decoder(track):
         return RttyDecoder(track.peak_hz + config.RTTY_SHIFT / 2,  
                            track.peak_hz - config.RTTY_SHIFT / 2,  
                            rus=getattr(config, 'RTTY_RUS', False))  
-    if track.mode == 'JTTY':  
-        # f0 = нижний тон = центр - 1.5*шаг (4 тона, шаг 31.25 Гц)  
-        return JttyDecoder(getattr(track, 'center_hz', track.peak_hz)  
-                           - 1.5 * config.JTTY_TONE_STEP)  
+    if track.mode == 'JTTY':    
+        # f0 = нижний тон = центр - 1.5*шаг (4 тона, шаг 31.25 Гц)    
+        return make_jtty_decoder(getattr(track, 'center_hz', track.peak_hz)    
+                                 - 1.5 * config.JTTY_TONE_STEP)    
     return None  
   
 # ---------------------------------------------------------------------------  
@@ -78,11 +87,11 @@ class DspWorker(threading.Thread):
                     getattr(config, 'FIXED_SPACE',  
                             config.FIXED_FREQ - config.RTTY_SHIFT / 2),  
                     rus=getattr(config, 'RTTY_RUS', False))  
-            elif mode == 'JTTY':  
-                # f0 = нижний тон; центр 1000 -> f0 = 953.125 Гц  
-                self.fixed_dec = JttyDecoder(  
-                    getattr(config, 'FIXED_JTTY_F0',  
-                            config.FIXED_FREQ - 1.5 * config.JTTY_TONE_STEP))  
+            elif mode == 'JTTY':    
+                # f0 = нижний тон; центр 1000 -> f0 = 953.125 Гц    
+                self.fixed_dec = make_jtty_decoder(    
+                    getattr(config, 'FIXED_JTTY_F0',    
+                            config.FIXED_FREQ - 1.5 * config.JTTY_TONE_STEP))    
             else:  
                 self.fixed_dec = CwDecoder(config.FIXED_FREQ)  
   
@@ -272,10 +281,12 @@ class DspWorker(threading.Thread):
                         tr.text = otext     # продолжаем текст  
                         logger.emit("JTTY_DECODER_RESUME",  
                                     track_id=tid, from_track=otid)  
-                    else:  
-                        dec = JttyDecoder(cand['f0_initial'])  
-                        logger.emit("JTTY_DECODE_START", track_id=tid,  
-                                    f0=round(cand['f0_initial'], 2))  
+                    else:    
+                        dec = make_jtty_decoder(cand['f0_initial'])    
+                        logger.emit("JTTY_DECODE_START", track_id=tid,    
+                                    f0=round(cand['f0_initial'], 2),    
+                                    engine=getattr(config, 'JTTY_ENGINE',    
+                                                   'goertzel'))    
                     tr.decoder = dec        # общий цикл кормит process()  
                     tr.mode = 'JTTY'  
                     self._jtty_decoders[tid] = dec  

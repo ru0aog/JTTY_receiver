@@ -10,10 +10,20 @@
 #   экземпляр; абсолютное время hit:  
 #   t = (origin_sample + frame_start * dec.hop) / FS;  
 # - hits накапливаются только по одному кандидату (слоту).  
-import config  
-from diagnostics import logger  
-from decoders.jtty_decoder import JttyDecoder  
-from decoders.jtty_confirm import confirm_candidate  
+import config    
+from diagnostics import logger    
+from decoders.jtty_decoder import JttyDecoder    
+from decoders.jtty_stream import JttyStreamDecoder    
+from decoders.jtty_confirm import confirm_candidate    
+  
+  
+def _make_probe(f0_hz):    
+    """Пробник по движку config.JTTY_ENGINE:    
+    'fft' — JttyStreamDecoder (matched filter, захват ±ftol Гц);    
+    'goertzel' — legacy JttyDecoder (sync только вблизи f0)."""    
+    if getattr(config, 'JTTY_ENGINE', 'goertzel') == 'fft':    
+        return JttyStreamDecoder(f0_hz=f0_hz, probe_only=True)    
+    return JttyDecoder(f0_hz=f0_hz, probe_only=True)    
   
 FREE, PROBING, SYNC_CONFIRMED = 'free', 'probing', 'sync_confirmed'  
   
@@ -90,7 +100,7 @@ class JttyProbeManager:
         slot.track_id = track_id    
         slot.f0 = f0_hz    
         slot.snr = snr    
-        slot.dec = JttyDecoder(f0_hz=f0_hz, probe_only=True)    
+        slot.dec = _make_probe(f0_hz)      
         slot.origin_sample = None             # до первого блока    
         slot.hits = []    
         slot.assigned_s = now_s    
@@ -116,17 +126,19 @@ class JttyProbeManager:
                 continue  
             if s.origin_sample is None:  
                 s.origin_sample = sample_start  
-            r = s.dec.probe(samples)  
-            if not r or not r.get('sync'):  
-                self._check_timeout(s, now_s)  
-                continue  
-            t = (s.origin_sample + r['frame_start'] * s.dec.hop) \
-                / config.FS    
-            s.hits.append({'t': t, 'score': r['score'],      
-                           'ssnr': r['ssnr'], 'offset': r['offset']})      
-            logger.emit('JTTY_PROBE_HIT', track=s.track_id, f0=s.f0,  
-                        t=round(t, 3), score=r['score'],  
-                        ssnr=r['ssnr'], offset=round(r['offset'], 2))  
+            r = s.dec.probe(samples)    
+            fs_ = r.get('frame_start') if r else None  
+            if not r or not r.get('sync') or fs_ is None or fs_ < 0:  
+                self._check_timeout(s, now_s)    
+                continue    
+            t = (s.origin_sample + fs_ * getattr(s.dec, 'hop', 1)) / config.FS
+            s.hits.append({'t': t, 'score': r.get('score'),            
+                           'ssnr': r.get('ssnr'), 'offset': r.get('offset')})            
+            logger.emit('JTTY_PROBE_HIT', track=s.track_id, f0=s.f0,      
+                        t=round(t, 3), score=r.get('score'),      
+                        ssnr=r.get('ssnr'),      
+                        offset=(round(r['offset'], 2)        
+                                if r.get('offset') is not None else None))        
             if len(s.hits) > getattr(config, 'MAX_PROBE_HITS', 32):    
                 s.hits = s.hits[-getattr(config, 'MAX_PROBE_HITS', 32):]    
             s.last_hit_s = now_s   # единая шкала с assigned_s/now_s —    

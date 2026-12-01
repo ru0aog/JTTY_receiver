@@ -607,3 +607,7 @@ JTTY_ENGINE выбирает тракт:
 A/B-сверка: tools/run_offline.py --engine {goertzel,fft}.
 
 
+goertzel-движок заморожен в состоянии bc6ea73, баги не исправляются, удаление — отдельным решением
+
+
+

@@ -35,8 +35,9 @@ class JttyStreamDecoder:
         # hop=1 -> frame_start в сэмплах input_fs, t = frame_start/fs  
         self.hop = 1  
         self._frame_q = queue.Queue(maxsize=1)   # всегда пустая: FEC внутри feed  
-        self._out = deque(maxlen=8)              # готовые тексты -> process()  
-        self._probe_last = -1                    # антидубль probe по sample_index  
+        self._out = deque(maxlen=8)              # готовые тексты -> process()    
+        self._probe_last = -1                    # антидубль probe по sample_index    
+        self._probe_q = deque()                  # отложенные probe-hits    
   
         # диагностика (те же поля, что у JttyDecoder)  
         self.sync_score = 0  
@@ -71,32 +72,32 @@ class JttyStreamDecoder:
         self._out.clear()  
         return out  
   
-    def probe(self, block):  
-        """Только sync+offset, без выдачи текста. Тот же словарь, что у  
-        JttyDecoder.probe: sync/score/ssnr/offset/offset_ok/frame_start."""  
-        results = self._ref.feed(np.asarray(block, dtype=np.float32))  
-        # feed() возвращает только успешные декоды; для probe берём  
-        # последнее окно: nsync/snr из res недоступны при неудаче,  
-        # поэтому probe сообщает только о подтверждённых кадрах.  
-        if not results:  
-            return {'sync': False, 'score': self.sync_score,  
-                    'ssnr': self.sync_snr, 'offset': None,  
-                    'offset_ok': False, 'frame_start': -1}  
-        r = results[-1]  
-        key = r['sample_index']  
-        if abs(key - self._probe_last) <= self.fs:  
-            return {'sync': False, 'score': self.sync_score,  
-                    'ssnr': self.sync_snr, 'offset': None,  
-                    'offset_ok': False, 'frame_start': -1}  
-        self._probe_last = key  
-        self.sync_score = r['nsync']  
-        self.sync_snr = r['snr']  
-        offset = r['f1'] - self.f0  
-        logger.emit("JTTY_OFFSET", offset=round(offset, 2), ok=True,  
-                    boundary=False, peak_ratio=0.0, pos=key)  
-        return {'sync': True, 'score': r['nsync'], 'ssnr': r['snr'],  
-                'offset': offset, 'offset_ok': True,  
-                'frame_start': key}  
+    def probe(self, block):    
+        """Только sync+offset, без выдачи текста. Тот же словарь, что у    
+        JttyDecoder.probe: sync/score/ssnr/offset/offset_ok/frame_start.    
+        feed() может вернуть несколько декодов за вызов — все они    
+        ставятся в _probe_q и выдаются по одному hit на вызов."""    
+        results = self._ref.feed(np.asarray(block, dtype=np.float32))    
+        for r in results:    
+            key = r['sample_index']    
+            if abs(key - self._probe_last) <= self.fs:    
+                continue                       # дубль    
+            self._probe_last = key    
+            self._probe_q.append(r)    
+        if not self._probe_q:    
+            return {'sync': False, 'score': self.sync_score,    
+                    'ssnr': self.sync_snr, 'offset': None,    
+                    'offset_ok': False, 'frame_start': -1}    
+        r = self._probe_q.popleft()    
+        key = r['sample_index']    
+        self.sync_score = r['nsync']    
+        self.sync_snr = r['snr']    
+        offset = r['f1'] - self.f0    
+        logger.emit("JTTY_OFFSET", offset=round(offset, 2), ok=True,    
+                    boundary=False, peak_ratio=0.0, pos=key)    
+        return {'sync': True, 'score': r['nsync'], 'ssnr': r['snr'],    
+                'offset': offset, 'offset_ok': True,    
+                'frame_start': key}    
   
     def close(self):  
         """Совместимость с JttyDecoder.close() — worker'а нет, ничего не ждём."""  

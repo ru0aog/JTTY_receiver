@@ -109,3 +109,18 @@ python tools/gen_jtty_wav.py --df 15 --out tools/jtty_df15.wav
 # RTTY и шум  
 python JTTY_receiver.py --wav tools/rtty.wav    # FIXED_DECODE='RTTY'  
 python JTTY_receiver.py --wav tools/noise.wav   # ожидаем пустой lane  
+
+
+
+
+
+
+
+
+Дрейф-тесты
+
+foreach ($d in 1, 3, 5, 10) {  
+    python tools/gen_jtty_wav.py --text "RU0AOG/B TEST" --f0 953.125 --df $d --snr -10 --out tools/jtty_drift$d.wav  
+    python tools/run_offline.py tools/jtty_drift$d.wav --mode jtty --f0 953.125 --engine fft --json  
+}  
+
