@@ -16,14 +16,12 @@ from decoders.rtty_decoder import RttyDecoder
 from decoders.jtty_decoder import JttyDecoder    
 from decoders.jtty_probe_manager import JttyProbeManager    
   
-def make_jtty_decoder(f0):    
-    """Фабрика JTTY-декодера по config.JTTY_ENGINE:    
-    'fft'      — JttyStreamDecoder (референс-обёртка, matched filter);    
-    'goertzel' — JttyDecoder (legacy-порт)."""    
-    if getattr(config, 'JTTY_ENGINE', 'goertzel') == 'fft':    
-        from decoders.jtty_stream import JttyStreamDecoder    
-        return JttyStreamDecoder(f0=f0)    
-    return JttyDecoder(f0)    
+def make_jtty_decoder(f0):      
+    """Фабрика JTTY-декодера по config.JTTY_ENGINE."""      
+    if getattr(config, 'JTTY_ENGINE', 'goertzel') == 'fft':      
+        from decoders.jtty_stream import JttyStreamDecoder      
+        return JttyStreamDecoder(f0_hz=f0)      
+    return JttyDecoder(f0)      
   
 # ---------------------------------------------------------------------------  
 # Классификация — временная эвристика до этапа 9 (signal_analyzer + sync probe)  

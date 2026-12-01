@@ -186,10 +186,20 @@ class JttyStreamDecoder:
         if self._closed:    
             return    
         self._closed = True    
-        self._stop.set()        
-        self._in_q.put(None)   # блокирующий: sentinel обязан попасть в    
-                               # очередь — иначе worker не выйдет из get()    
-                               # и join() вернётся по таймауту с живым    
-                               # daemon-потоком    
-        if self._worker is not None:        
-            self._worker.join(timeout=5.0)   # дождаться конца feed()    
+        self._stop.set()          
+        # sentinel обязан попасть в очередь, но блокирующий put нельзя:    
+        # если worker уже завершился (после flush()), а очередь полна    
+        # необработанными блоками — put(None) повиснет навсегда.    
+        # Поэтому: сначала put_nowait; при Full — выбросить один элемент    
+        # (worker либо жив и заберёт sentinel, либо мёртв и он не нужен).    
+        for _ in range(2):    
+            try:    
+                self._in_q.put_nowait(None)    
+                break    
+            except queue.Full:    
+                try:    
+                    self._in_q.get_nowait()    
+                except queue.Empty:    
+                    break    
+        if self._worker is not None:          
+            self._worker.join(timeout=5.0)   # дождаться конца feed()      
