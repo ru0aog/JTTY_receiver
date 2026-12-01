@@ -2,9 +2,9 @@
 # Тот же интерфейс, что у JttyDecoder (process/probe/close), но внутри —  
 # когерентный matched-filter acquisition + полная лестница list-WAVA  
 # эталона. Выбор движка — config.JTTY_ENGINE: 'goertzel' | 'fft'.  
-import numpy as np  
-from collections import deque  
-import queue  
+import numpy as np    
+from collections import deque    
+import queue, threading    
   
 import config  
 from diagnostics import logger  
@@ -31,18 +31,65 @@ class JttyStreamDecoder:
             soft_min=getattr(config, 'JTTY_REF_SOFT_MIN', 0.45),  
             verbose=False)  
   
-        # совместимость с JttyDecoder/run_offline:  
-        # hop=1 -> frame_start в сэмплах input_fs, t = frame_start/fs  
-        self.hop = 1  
-        self._frame_q = queue.Queue(maxsize=1)   # всегда пустая: FEC внутри feed  
-        self._out = deque(maxlen=8)              # готовые тексты -> process()    
-        self._probe_last = -1                    # антидубль probe по sample_index    
-        self._probe_q = deque()                  # отложенные probe-hits    
-  
-        # диагностика (те же поля, что у JttyDecoder)  
-        self.sync_score = 0  
-        self.sync_snr = -99.0  
-        self.snr_db = 0.0  
+        # совместимость с JttyDecoder/run_offline:    
+        # hop=1 -> frame_start в сэмплах input_fs, t = frame_start/fs    
+        self.hop = 1    
+        self._frame_q = queue.Queue(maxsize=1)   # всегда пустая: FEC внутри feed    
+        self._out = deque(maxlen=8)              # готовые тексты -> process()      
+        self._probe_last = -1                    # антидубль probe по sample_index      
+        self._probe_q = deque()                  # отложенные probe-hits      
+    
+        # диагностика (те же поля, что у JttyDecoder)    
+        self.sync_score = 0    
+        self.sync_snr = -99.0    
+        self.snr_db = 0.0    
+    
+        # worker-поток: feed() на слабом сигнале занимает ~2 с —    
+        # синхронный вызов блокировал бы DSP-цикл (AUDIO_DROP).    
+        # process()/probe() только ставят блок в очередь и забирают    
+        # накопленные результаты.    
+        self._in_q = queue.Queue(maxsize=256)    # ~10 с аудио @BLOCK=1024/16k    
+        self._stop = threading.Event()    
+        self._flushed = threading.Event()        # worker дошёл до конца потока    
+        self._worker = threading.Thread(target=self._work, daemon=True)    
+        self._worker.start()    
+    
+    # -- worker: единственное место, где вызывается _ref.feed() --    
+    def _work(self):    
+        while True:    
+            item = self._in_q.get()    
+            if item is None:                     # sentinel: конец потока    
+                self._collect(self._ref.flush())    
+                self._flushed.set()    
+                return    
+            blk, want_probe = item    
+            results = self._ref.feed(blk)    
+            if want_probe:    
+                for r in results:    
+                    key = r['sample_index']    
+                    if abs(key - self._probe_last) <= self.fs:    
+                        continue                 # дубль    
+                    self._probe_last = key    
+                    self._probe_q.append(r)    
+            else:    
+                self._collect(results)    
+    
+    def _submit(self, block, want_probe):    
+        """Поставить блок в очередь worker'у; при переполнении    
+        выбросить самый старый (worker не успевает — лучше дыра    
+        в аудио, чем растущий бэклог)."""    
+        blk = np.asarray(block, dtype=np.float32)    
+        try:    
+            self._in_q.put_nowait((blk, want_probe))    
+        except queue.Full:    
+            try:    
+                self._in_q.get_nowait()    
+            except queue.Empty:    
+                pass    
+            try:    
+                self._in_q.put_nowait((blk, want_probe))    
+            except queue.Full:    
+                pass    
   
     # -- внутреннее: разобрать результаты feed() --  
     def _collect(self, results):  
@@ -57,34 +104,31 @@ class JttyStreamDecoder:
                                  "df": round(r['f1'] - self.f0, 2)})  
             self._out.append(r['text'])  
   
-    # -- основной интерфейс --  
-    def process(self, block):  
-        """Скормить блок float32 @input_rate; вернуть текст или ''."""  
-        self._collect(self._ref.feed(np.asarray(block, dtype=np.float32)))  
-        if not self._out:  
-            return ''  
-        return self._out.popleft()  
-  
-    def flush(self):  
-        """Добить хвост нулями (конец файла) — вернуть оставшиеся тексты."""  
-        self._collect(self._ref.flush())  
-        out = list(self._out)  
-        self._out.clear()  
-        return out  
+    # -- основной интерфейс --    
+    def process(self, block):    
+        """Скормить блок float32 @input_rate; вернуть текст или ''.    
+        Неблокирующий: feed() крутится в worker-потоке."""    
+        self._submit(block, want_probe=False)    
+        if not self._out:    
+            return ''    
+        return self._out.popleft()    
+    
+    def flush(self):    
+        """Добить хвост (конец файла): дождаться, пока worker    
+        обработает очередь и вызовет ref.flush(); вернуть тексты."""    
+        self._in_q.put(None)                     # sentinel после всех блоков    
+        self._flushed.wait(timeout=30.0)    
+        out = list(self._out)    
+        self._out.clear()    
+        return out    
   
     def probe(self, block):    
         """Только sync+offset, без выдачи текста. Тот же словарь, что у    
         JttyDecoder.probe: sync/score/ssnr/offset/offset_ok/frame_start.    
         feed() может вернуть несколько декодов за вызов — все они    
         ставятся в _probe_q и выдаются по одному hit на вызов."""    
-        results = self._ref.feed(np.asarray(block, dtype=np.float32))    
-        for r in results:    
-            key = r['sample_index']    
-            if abs(key - self._probe_last) <= self.fs:    
-                continue                       # дубль    
-            self._probe_last = key    
-            self._probe_q.append(r)    
-        if not self._probe_q:    
+        self._submit(block, want_probe=True)    
+        if not self._probe_q:      
             return {'sync': False, 'score': self.sync_score,    
                     'ssnr': self.sync_snr, 'offset': None,    
                     'offset_ok': False, 'frame_start': -1}    
@@ -99,6 +143,12 @@ class JttyStreamDecoder:
                 'offset': offset, 'offset_ok': True,    
                 'frame_start': key}    
   
-    def close(self):  
-        """Совместимость с JttyDecoder.close() — worker'а нет, ничего не ждём."""  
-        pass
+    def close(self):    
+        """Остановить worker-поток (вызывать при выходе/освобождении слота)."""    
+        self._stop.set()    
+        try:    
+            self._in_q.put_nowait(None)    
+        except queue.Full:    
+            pass    
+        if self._worker is not None:    
+            self._worker.join(timeout=2.0)    

@@ -84,8 +84,12 @@ class JttyProbeManager:
         snr, если он слабее нового трека и min_hold истёк.    
         SYNC_CONFIRMED не вытесняется никогда.    
         Возвращает True/False."""    
-        if self._track_slots(track_id) >= self.per_track:    
-            return False    
+        # fft-пробник с ftol≈±100 Гц покрывает всю сетку f0±grid    
+        # одним экземпляром — сетка из 5 слотов нужна только goertzel    
+        limit = (1 if getattr(config, 'JTTY_ENGINE', 'goertzel') == 'fft'    
+                 else self.per_track)    
+        if self._track_slots(track_id) >= limit:      
+            return False      
         if self._has(track_id, f0_hz):    
             return False                      # дубликат не создаём    
         slot = self._free_slot()    
