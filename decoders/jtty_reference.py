@@ -50,11 +50,8 @@ def ana64a(iwave):
     C[nfft2 // 2 + 1:nfft2] = 0.0         # c0(nfft2/2+1:nfft2-1)=0, включительно  
     C[0] *= 0.5  
     # inverse FFT половинного размера: берём первые nfft2 бинов  
-    # four2a inverse без нормировки => nfft2 * np.fft.ifft  
-    out = np.fft.ifft(C[:nfft2]) * nfft2
-    # four2a inverse без нормировки: масштаб подобран так, чтобы  
-    # амплитуда соответствовала оригиналу (fac уже учитывает nfft1)  
-    return out  
+    # four2a inverse без нормировки => nfft2 * np.fft.ifft    
+    return np.fft.ifft(C[:nfft2]) * nfft2    
   
   
 # --- gen_syncwave.f90: CPFSK-эталон преамбулы --------------------------------  
@@ -393,7 +390,7 @@ class JttyReference:
         self.csync = gen_syncwave(NSS)  
         self.ctones = gen_ctones(NSS)  
         # потоковое окно  
-        self.chunk_s, self.hop_s = 4.0, 2.0  
+        self.chunk_s, self.hop_s = 4.0, 1.5
         self._buf = np.zeros(0, dtype=np.float32)  
         self._buf_start = 0          # индекс первого сэмпла буфера (в ед. input_fs)  
         self._next_win = 0           # начало следующего окна  
@@ -433,10 +430,13 @@ class JttyReference:
         jb = min(NH2 - 2, int((f0 + ftol) / df2))  
         sbest = 0.0; fbest = 0.0; xdtbest = 0.0; s0 = None  
         n13 = 13 * NSS  
-        for i0 in range(0, nframe6 // 4 + 1, 12):  
-            # c0 дополнен нулями до nfft2 — читаем как референс, без break  
-            c = np.zeros(NFFT, dtype=np.complex128)  
-            c[:n13] = np.conj(self.csync) * c0[i0:i0 + n13]  
+        # Референс ищет в первой четверти кадра (nframe6/4), т.к. чанк    
+        # выровнен по слоту. У нас окно свободное — ищем по всему чанку,    
+        # куда помещается полный кадр (sync + 46 символов данных).    
+        i0_max = max(0, nchunk6 - nframe6)    
+        for i0 in range(0, i0_max + 1, 12):    
+            c = np.zeros(NFFT, dtype=np.complex128)    
+            c[:n13] = np.conj(self.csync) * c0[i0:i0 + n13]    
             C = np.fft.fft(c)  
             s = np.abs(C[:NH2 + 1]) ** 2  
             sm = np.zeros(NH2 + 1)  
@@ -505,13 +505,25 @@ class JttyReference:
                     r['sample_index'] = key  
                     out.append(r)  
             self._next_win += hop  
-        # удерживаем буфер: не более chunk+hop истории  
-        keep = win + hop  
-        if len(self._buf) > keep:  
-            drop = len(self._buf) - keep  
-            self._buf = self._buf[drop:]  
-            self._buf_start += drop  
-        return out  
+        # удерживаем буфер: не более chunk+hop истории    
+        keep = win + hop    
+        if len(self._buf) > keep:    
+            drop = len(self._buf) - keep    
+            self._buf = self._buf[drop:]    
+            self._buf_start += drop    
+        return out    
+    
+    def flush(self):    
+        """Докормить нулями, чтобы прогнать оставшиеся неполные окна.    
+        Вызывать в конце потока/файла — иначе кадры в хвосте теряются."""    
+        win = int(self.chunk_s * self.input_fs)    
+        hop = int(self.hop_s * self.input_fs)    
+        # сколько сэмплов не хватает, чтобы последнее окно стало полным    
+        tail_end = self._buf_start + len(self._buf)    
+        need = self._next_win + win - tail_end    
+        if need <= 0:    
+            return []    
+        return self.feed(np.zeros(need, dtype=np.float32))    
   
   
 if __name__ == '__main__':  
@@ -523,9 +535,12 @@ if __name__ == '__main__':
     x = data.astype(np.float32)  
     if data.dtype == np.int16:  
         x /= 32767.0  
-    ref = JttyReference(input_fs=fs)  
-    for i in range(0, len(x) - 8192, 8192):  
-        for r in ref.feed(x[i:i + 8192]):  
-            print(f"t={r['sample_index']/fs:7.2f}s f1={r['f1']:8.2f}Hz "  
+    ref = JttyReference(input_fs=fs)    
+    for i in range(0, len(x), 8192):      
+        for r in ref.feed(x[i:i + 8192]):      
+            print(f"t={r['sample_index']/fs:7.2f}s f1={r['f1']:8.2f}Hz "    
                   f"snr={r['snr']:5.1f}dB nsync={r['nsync']} '{r['text']}'")  
+    for r in ref.flush():    
+        print(f"t={r['sample_index']/fs:7.2f}s f1={r['f1']:8.2f}Hz "    
+              f"snr={r['snr']:5.1f}dB nsync={r['nsync']} '{r['text']}'")  
 

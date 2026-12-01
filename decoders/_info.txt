@@ -1,0 +1,37 @@
+
+
+1. SNR-свип — найти порог эталона:
+На слабом SNR смотрите r['tbcc'] — там видно, какой ранг лестницы сработал (coherent_block_length, used_half_symbol_observation). 
+Ожидаемо: на −15…−20 дБ начнут срабатывать L=2/L=4 и half-symbol fallback.
+
+foreach ($s in 0, -5, -10, -15, -20) {  
+    python tools/gen_jtty_wav.py --text "RU0AOG/B TEST" --f0 953.125 --snr $s --out tools/jtty_ref_snr$s.wav  
+    Write-Host "=== SNR $s ==="  
+    python decoders/jtty_reference.py tools/jtty_ref_snr$s.wav --f0 953.125  
+}
+
+Проверьте дно:
+
+foreach ($s in -22, -24, -26) {  
+    python tools/gen_jtty_wav.py --text "RU0AOG/B TEST" --f0 953.125 --snr $s --out tools/jtty_ref_snr$s.wav  
+    Write-Host "=== SNR $s ==="  
+    python decoders/jtty_reference.py tools/jtty_ref_snr$s.wav --f0 953.125  
+}  
+
+
+2. Расстройка частоты:
+f1 должен показать ~993 Гц — проверка, что sync-поиск ловит сдвиг в окне f0±ftol.
+
+python tools/gen_jtty_wav.py --text "TEST" --f0 953.125 --offset 40 --snr 10 --out tools/jtty_off40.wav  
+python decoders/jtty_reference.py tools/jtty_off40.wav --f0 953.125  
+
+
+3. Дрейф:
+
+python tools/gen_jtty_wav.py --text "TEST" --f0 953.125 --drift 5 --snr 10 --out tools/jtty_drift5.wav  
+
+
+4. Ложные срабатывания — чистый шум:
+
+python tools/gen_jtty_wav.py --text "" --snr -30 --out tools/jtty_noise.wav  
+python decoders/jtty_reference.py tools/jtty_noise.wav --f0 953.125  
