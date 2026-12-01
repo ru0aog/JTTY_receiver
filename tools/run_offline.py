@@ -47,10 +47,16 @@ def run(path, mode, **kw):
     # снимок счётчиков лога до прогона — считаем только события этого файла    
     f0_, c0_, s0_ = count_log_events() if mode == 'jtty' else (0, 0, 0)    
   
-    if mode == 'jtty':    
-        from decoders.jtty_decoder import JttyDecoder    
-        dec = JttyDecoder(kw.get('f0') or config.FIXED_JTTY_F0,    
-                          probe_only=kw.get('probe', False))    
+    if mode == 'jtty':      
+        engine = kw.get('engine') or getattr(config, 'JTTY_ENGINE', 'goertzel')    
+        if engine == 'fft':    
+            from decoders.jtty_stream import JttyStreamDecoder    
+            dec = JttyStreamDecoder(kw.get('f0') or config.FIXED_JTTY_F0,    
+                                    probe_only=kw.get('probe', False))    
+        else:    
+            from decoders.jtty_decoder import JttyDecoder      
+            dec = JttyDecoder(kw.get('f0') or config.FIXED_JTTY_F0,      
+                              probe_only=kw.get('probe', False))      
     elif mode == 'rtty':  
         from decoders.rtty_decoder import RttyDecoder  
         dec = RttyDecoder(kw.get('mark') or config.FIXED_MARK,    
@@ -68,15 +74,17 @@ def run(path, mode, **kw):
     for off in range(0, len(x) - config.BLOCK + 1, config.BLOCK):    
         blk = x[off:off + config.BLOCK]    
         t = off / config.FS    
-        if mode == 'jtty' and kw.get('probe'):    
-            r = dec.probe(blk)    
-            if r['sync']:    
-                probe_hits += 1    
-                if r['offset_ok']:    
-                    probe_offsets.append(r['offset'])    
-                if first_probe_t is None:    
-                    # время старта кадра, не момент детекции    
-                    first_probe_t = r['frame_start'] * dec.hop / config.FS    
+        if mode == 'jtty' and kw.get('probe'):      
+            r = dec.probe(blk)      
+            if r['sync']:      
+                probe_hits += 1      
+                if r.get('offset_ok'):      
+                    probe_offsets.append(r['offset'])      
+                if first_probe_t is None and 'frame_start' in r:        
+                    # время старта кадра, не момент детекции;      
+                    # у fft-движка frame_start уже в сэмплах @FS (hop=1)      
+                    first_probe_t = (r['frame_start']      
+                                     * getattr(dec, 'hop', 1) / config.FS)        
             continue    
         out = dec.process(blk) if mode == 'jtty' else dec.feed(blk)      
         if out:    
@@ -86,32 +94,46 @@ def run(path, mode, **kw):
   
     if mode == 'jtty' and kw.get('probe'):  
         # добивка хвоста через probe — последний кадр может достроиться  
-        r = dec.probe(np.zeros(config.BLOCK, dtype=np.float32))  
-        if r['sync']:  
-            probe_hits += 1  
-            if r['offset_ok']:  
-                probe_offsets.append(r['offset'])  
-            if first_probe_t is None:  
-                first_probe_t = r['frame_start'] * dec.hop / config.FS  
-    elif mode == 'jtty':            
-        import time          
-        # добиваем хвост нулевым блоком — _find_sync видит последний кадр          
-        out = dec.process(np.zeros(config.BLOCK, dtype=np.float32))            
-        if out:          
-            if first_decode_t is None:        
-                first_decode_t = t        
-            texts.append((round(t, 2), out))        
-        # дренаж: ждём пока worker разберёт _frame_q И закончит текущий    
-        # кадр (он мог забрать его из очереди, но ещё не положить в _out).    
-        # Критерий простоя: два подряд пустых process() с паузой.    
-        deadline = time.time() + 30.0        
-        idle = 0    
-        while time.time() < deadline:    
-            if not dec._frame_q.empty():    
-                idle = 0    
-                time.sleep(0.2)    
-                continue    
-            out = dec.process(np.zeros(config.BLOCK, dtype=np.float32))    
+        r = dec.probe(np.zeros(config.BLOCK, dtype=np.float32))    
+        if r['sync']:    
+            probe_hits += 1
+            if r.get('offset_ok'):
+                probe_offsets.append(r['offset'])
+            if first_probe_t is None and 'frame_start' in r:
+                first_probe_t = (r['frame_start']
+                                 * getattr(dec, 'hop', 1) / config.FS)
+    elif mode == 'jtty':
+        import time
+        # добиваем хвост нулевым блоком — _find_sync видит последний кадр
+        out = dec.process(np.zeros(config.BLOCK, dtype=np.float32))
+        if out:
+            if first_decode_t is None:
+                first_decode_t = t
+            texts.append((round(t, 2), out))
+        # дренаж: ждём пока worker разберёт _frame_q И закончит текущий
+        # кадр (он мог забрать его из очереди, но ещё не положить в _out).
+        # Критерий простоя: два подряд пустых process() с паузой.
+        deadline = time.time() + 30.0
+        idle = 0
+        flushed = False
+        while time.time() < deadline:
+            q = getattr(dec, '_frame_q', None)      # у fft-движка нет очереди
+            if q is not None and not q.empty():        
+                idle = 0        
+                time.sleep(0.2)        
+                continue        
+            out = dec.process(np.zeros(config.BLOCK, dtype=np.float32))        
+            if not out and not flushed and hasattr(dec, 'flush'):        
+                # fft-движок: вытолкнуть неполный хвост из буфера референса;      
+                # flush() может вернуть несколько текстов — собираем все      
+                flushed_texts = list(dec.flush())        
+                for ft in flushed_texts:        
+                    if first_decode_t is None:        
+                        first_decode_t = t        
+                    texts.append((round(t, 2), ft))        
+                flushed = True        
+                if flushed_texts:        
+                    continue        
             if out:    
                 idle = 0    
                 if first_decode_t is None:    
@@ -155,13 +177,15 @@ if __name__ == '__main__':
     ap.add_argument('--space', type=float)  
     ap.add_argument('--freq', type=float)  
     ap.add_argument('--rus', action='store_true')    
-    ap.add_argument('--probe', action='store_true',    
-                    help='jtty: только sync+offset, без WAVA/CRC')    
+    ap.add_argument('--probe', action='store_true',      
+                    help='jtty: только sync+offset, без WAVA/CRC')      
+    ap.add_argument('--engine', choices=['goertzel', 'fft'],      
+                    help='jtty: движок декодера (по умолчанию config.JTTY_ENGINE)')      
     ap.add_argument('--json', action='store_true', help='полный JSON с outputs')    
     a = ap.parse_args()    
     
-    r = run(a.wav, a.mode, f0=a.f0, mark=a.mark, space=a.space,    
-            freq=a.freq, rus=a.rus, probe=a.probe)    
+    r = run(a.wav, a.mode, f0=a.f0, mark=a.mark, space=a.space,      
+            freq=a.freq, rus=a.rus, probe=a.probe, engine=a.engine)      
     if not a.json:  
         r.pop('outputs')  
     print(json.dumps(r, ensure_ascii=False, indent=1))  

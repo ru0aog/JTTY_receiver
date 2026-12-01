@@ -59,7 +59,9 @@ JTTY_SYM_S        = 0.032      # длительность символа, с
 FIXED_JTTY_F0     = 953.125    # нижний тон при FIXED_FREQ=1000  
   
 # weak-signal режим (этап 1: снятие искусственных ограничений)    
-JTTY_SNR_GATE_DB     = 3.0     # SNR-гейт перед WAVA (было 6.0)    
+# Внимание: параметры ниже относятся к goertzel-движку (JTTY_ENGINE='goertzel');    
+# при 'fft' sync-гейты берутся из эталона (nsync>6, snr>JTTY_ACQ_SMIN_DB)    
+JTTY_SNR_GATE_DB     = 3.0     # SNR-гейт перед WAVA (было 6.0)      
 JTTY_WAVA_STARTS     = 128     # топ-N стартовых состояний WAVA (было 64)  
 JTTY_ACCUM_MAX_K     = 3       # искать повтор кадра до k циклов назад (0 = выкл)  
 JTTY_SMIN_DB = 4.6   # порог SNR по sync-символам (как smin в rjtty)    
@@ -76,8 +78,32 @@ JTTY_COHERENT_METRIC = True   # когерентная метрика |Σz|² с
                               # Корректна для CPFSK (jtty_tx: фаза непрерывна).    
                               # False — некогерентная Σ|z|² (универсальная).    
 
-JTTY_OFFSET_DEBUG    = False   # сохранять пары (nominal, shifted) метрик    
-                               # в _offset_debug для диагностики    
+JTTY_OFFSET_DEBUG    = False   # сохранять пары (nominal, shifted) метрик      
+                               # в _offset_debug для диагностики      
+  
+# движок декодера (коммит: FFT-acquisition из jtty_reference)    
+JTTY_ENGINE          = 'fft'   # 'goertzel' — потоковый порт (быстрый,    
+                               # чувствительность ~-19 дБ, мёртвая зона    
+                               # при расстройке ±25..80 Гц);    
+                               # 'fft' — JttyStreamDecoder: когерентный    
+                               # matched-filter sync из эталона + numba-    
+                               # ускоренная list-WAVA (3.9-7.2x realtime,    
+                               # паритет с референсом до -22 дБ,    
+                               # захват расстройки в пределах ftol ±100 Гц)    
+
+JTTY_WINDOW          = 'rect'  # окно Гёрцеля: 'rect' — ортогональные тоны  
+# JTTY_WINDOW          = 'hann'  # окно Гёрцеля: 'hann' — главный лепесток    
+                               # вдвое шире (толерантность к расстройке,    
+                               # но соседние тоны протекают); 'rect' —    
+                               # ортогональные тоны, нуль на ±31.25 Гц.    
+                               # Внимание: на 'hann' зафиксирована    
+                               # регрессия goertzel-движка (1/3 на +20 дБ) —    
+                               # при использовании goertzel ставить 'rect'    
+                               # до выяснения причины    
+  
+JTTY_ACQ_SMIN_DB     = 3.0     # snr-гейт FFT-acquisition (как smin эталона;    
+                               # у goertzel-порога JTTY_SMIN_DB=4.6 —    
+                               # другая метрика, не смешивать)    
 
 # --- JTTY SCANNER (offline grid probe) -------------------------------------    
 # PROBE_JTTY_F0_STEPS = [-16, -8, 0, 8, 16]   # сетка вокруг базовой f0, Гц

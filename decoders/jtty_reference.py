@@ -2,8 +2,14 @@
 # (refs/jtty/jtty_decode.f90 + ana64a + gen_syncwave + correlators + tbcc.f90)  
 # Standalone: только numpy/scipy. Эталон для сверки с jtty_decoder.py.  
   
-import numpy as np  
-from fractions import Fraction  
+import numpy as np    
+from fractions import Fraction    
+  
+try:    
+    from numba import njit    
+    _HAVE_NUMBA = True    
+except ImportError:    
+    _HAVE_NUMBA = False    
   
 # --- константы протокола (jtty_mod / jtty_fec / code_profiles) --------------  
 FS_REF      = 12000          # референс ждёт 12 кГц на входе  
@@ -205,7 +211,102 @@ def _insert_survivor(lst, cand, width, prefix_length):
     lst.insert(pos, cand)  
     del lst[width:]  
   
-  
+if _HAVE_NUMBA:    
+    @njit(cache=True)    
+    def _nb_precedes(cm, co, cb, sm, so, sb, prefix):    
+        if cm != sm:    
+            return cm > sm    
+        if co != so:    
+            return co < so    
+        for i in range(prefix):    
+            if cb[i] != sb[i]:    
+                return cb[i] < sb[i]    
+        return False    
+    
+    @njit(cache=True)    
+    def _nb_insert(met, org, bits, cnt, cm, co, cb, width, prefix):    
+        # дедуп по (origin, bits[:prefix])    
+        for i in range(cnt):    
+            if org[i] != co:    
+                continue    
+            same = True    
+            for j in range(prefix):    
+                if bits[i, j] != cb[j]:    
+                    same = False    
+                    break    
+            if same:    
+                if cm <= met[i]:    
+                    return cnt    
+                for k in range(i, cnt - 1):    
+                    met[k] = met[k + 1]    
+                    org[k] = org[k + 1]    
+                    bits[k, :] = bits[k + 1, :]    
+                cnt -= 1    
+                break    
+        pos = cnt    
+        for i in range(cnt):    
+            if _nb_precedes(cm, co, cb, met[i], org[i], bits[i], prefix):    
+                pos = i    
+                break    
+        if pos >= width:    
+            return cnt    
+        n = cnt if cnt < width else width - 1    
+        for k in range(n, pos, -1):    
+            met[k] = met[k - 1]    
+            org[k] = org[k - 1]    
+            bits[k, :] = bits[k - 1, :]    
+        met[pos] = cm    
+        org[pos] = co    
+        bits[pos, :] = cb    
+        return cnt + 1 if cnt < width else width    
+    
+    @njit(cache=True)    
+    def _nb_trellis(bend, bmet, bbits, bstarts, blens, bcounts,    
+                    reserved0, width, passes, ndata):    
+        ns = 512    
+        pm = np.zeros((ns, width))    
+        po = np.zeros((ns, width), np.int32)    
+        pb = np.zeros((ns, width, ndata), np.int8)    
+        pc = np.zeros(ns, np.int32)    
+        cm_ = np.zeros((ns, width))    
+        co_ = np.zeros((ns, width), np.int32)    
+        cb_ = np.zeros((ns, width, ndata), np.int8)    
+        cc = np.zeros(ns, np.int32)    
+        for s in range(ns):    
+            pc[s] = 1    
+            po[s, 0] = s    
+        for _ in range(passes):    
+            for s in range(ns):    
+                for i in range(pc[s]):    
+                    po[s, i] = s    
+                    pb[s, i, :] = 0    
+            for bi in range(len(bstarts)):    
+                bs = bstarts[bi]    
+                bl = blens[bi]    
+                bc = bcounts[bi]    
+                has_res = bs <= reserved0 < bs + bl    
+                cc[:] = 0    
+                for s in range(ns):    
+                    for i in range(pc[s]):    
+                        m0 = pm[s, i]    
+                        o0 = po[s, i]    
+                        for w in range(bc):    
+                            if has_res and bbits[bi, w, reserved0 - bs] != 0:    
+                                continue    
+                            es = int(bend[bi, s, w])
+                            ext = pb[s, i].copy()    
+                            for o in range(bl):    
+                                ext[bs + o] = bbits[bi, w, o]    
+                            cc[es] = _nb_insert(    
+                                cm_[es], co_[es], cb_[es], cc[es],    
+                                m0 + bmet[bi, s, w], o0, ext,    
+                                width, bs + bl)    
+                pm, cm_ = cm_, pm    
+                po, co_ = co_, po    
+                pb, cb_ = cb_, pb    
+                pc, cc = cc, pc    
+        return pm, po, pb, pc    
+
 def list_wava(corr, coherent_length, prune_reserved_zero=True):  
     """jtty_tbcc_list_wava_reference — бит-в-бит (survivor_t).  
     corr: (4,46) complex. Возвращает (cands, pool_count):  
@@ -241,38 +342,61 @@ def list_wava(corr, coherent_length, prune_reserved_zero=True):
         branch_end.append(be)  
         branch_met.append(bm)  
   
-    # survivors: previous[state] = [[valid, metric, origin, bits], ...]  
-    previous = [[] for _ in range(NSTATES)]  
-    for s in range(NSTATES):  
-        previous[s] = [[True, 0.0, s, [0] * N_DATA]]  
-  
-    for _wrap in range(CIRCULAR_PASSES):  
-        # reset_frame_identity: origin=state, bits=0 для всех valid  
-        for s in range(NSTATES):  
-            for sv in previous[s]:  
-                if sv[0]:  
-                    sv[2] = s  
-                    sv[3] = [0] * N_DATA  
-        for bi in range(block_count):  
-            bs, bl = block_starts[bi], block_lengths[bi]  
-            bcount = 1 << bl  
-            contains_reserved = (bs <= RESERVED_BIT - 1 < bs + bl)  
-            current = [[] for _ in range(NSTATES)]  
-            for s in range(NSTATES):  
-                for sv in previous[s]:  
-                    if not sv[0]:  
-                        continue  
-                    for w in range(bcount):  
-                        if prune_reserved_zero and contains_reserved and \
-                           branch_bits[bi][w][RESERVED_BIT - 1 - bs] != 0:  
-                            continue  
-                        es = int(branch_end[bi][s, w])  
-                        ext = [True, sv[1] + branch_met[bi][s, w],  
-                               sv[2], sv[3][:]]  
-                        ext[3][bs:bs + bl] = branch_bits[bi][w]  
-                        _insert_survivor(current[es], ext,  
-                                         PER_STATE_WIDTH, bs + bl)  
-            previous = current  
+    if _HAVE_NUMBA and prune_reserved_zero:    
+        # numba-путь: та же решётка, survivors в массивах (state, width)    
+        maxbc = max(1 << bl for bl in block_lengths)      
+        bend = np.zeros((block_count, NSTATES, maxbc), np.int32)      
+        bmet = np.zeros((block_count, NSTATES, maxbc))      
+        bbits = np.zeros((block_count, maxbc, N_DATA), np.int8)    
+        bstarts = np.array(block_starts, np.int32)    
+        blens = np.array(block_lengths, np.int32)    
+        bcounts = np.array([1 << bl for bl in block_lengths], np.int32)    
+        for bi in range(block_count):    
+            bc = int(bcounts[bi])    
+            bend[bi, :, :bc] = branch_end[bi]    
+            bmet[bi, :, :bc] = branch_met[bi]    
+            for w in range(bc):    
+                bbits[bi, w, :block_lengths[bi]] = branch_bits[bi][w]    
+        pm, po, pb, pc = _nb_trellis(    
+            bend, bmet, bbits, bstarts, blens, bcounts,    
+            RESERVED_BIT - 1, PER_STATE_WIDTH, CIRCULAR_PASSES, N_DATA)    
+        previous = [[[True, float(pm[s, i]), int(po[s, i]),    
+                      pb[s, i].tolist()]    
+                     for i in range(int(pc[s]))]    
+                    for s in range(NSTATES)]    
+    else:    
+        # survivors: previous[state] = [[valid, metric, origin, bits], ...]    
+        previous = [[] for _ in range(NSTATES)]    
+        for s in range(NSTATES):    
+            previous[s] = [[True, 0.0, s, [0] * N_DATA]]    
+    
+        for _wrap in range(CIRCULAR_PASSES):    
+            # reset_frame_identity: origin=state, bits=0 для всех valid    
+            for s in range(NSTATES):    
+                for sv in previous[s]:    
+                    if sv[0]:    
+                        sv[2] = s    
+                        sv[3] = [0] * N_DATA    
+            for bi in range(block_count):    
+                bs, bl = block_starts[bi], block_lengths[bi]    
+                bcount = 1 << bl    
+                contains_reserved = (bs <= RESERVED_BIT - 1 < bs + bl)    
+                current = [[] for _ in range(NSTATES)]    
+                for s in range(NSTATES):    
+                    for sv in previous[s]:    
+                        if not sv[0]:    
+                            continue    
+                        for w in range(bcount):    
+                            if prune_reserved_zero and contains_reserved and \
+                               branch_bits[bi][w][RESERVED_BIT - 1 - bs] != 0:    
+                                continue    
+                            es = int(branch_end[bi][s, w])    
+                            ext = [True, sv[1] + branch_met[bi][s, w],    
+                                   sv[2], sv[3][:]]    
+                            ext[3][bs:bs + bl] = branch_bits[bi][w]    
+                            _insert_survivor(current[es], ext,    
+                                             PER_STATE_WIDTH, bs + bl)    
+                previous = current    
   
     # Пул замкнувшихся кандидатов (строки 612-643)  
     pool = {}  
