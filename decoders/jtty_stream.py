@@ -38,7 +38,9 @@ class JttyStreamDecoder:
         self.hop = 1    
         self._frame_q = queue.Queue(maxsize=1)   # всегда пустая: FEC внутри feed    
         self._out = deque(maxlen=8)              # готовые тексты -> process()      
-        self._probe_last = -1                    # антидубль probe по sample_index      
+        self._probe_last = None                  # антидубль probe по sample_index;    
+                                                 # None — «ещё не было hits»:    
+                                                 # -1 ловил key=0 как дубль    
         self._probe_q = deque()                  # отложенные probe-hits      
     
         # диагностика (те же поля, что у JttyDecoder)    
@@ -62,25 +64,27 @@ class JttyStreamDecoder:
             item = self._in_q.get()    
             if item is None:                     # sentinel: конец потока      
                 tail = self._ref.flush()      
-                if self._probe_only:             # hits хвоста — в probe-очередь    
-                    for r in tail:    
-                        key = r['sample_index']    
-                        if abs(key - self._probe_last) > self.fs:    
-                            self._probe_last = key    
-                            self._probe_q.append(r)    
+                if self._probe_only:             # hits хвоста — в probe-очередь      
+                    for r in tail:      
+                        key = r['sample_index']      
+                        if (self._probe_last is None    
+                                or abs(key - self._probe_last) > self.fs):    
+                            self._probe_last = key      
+                            self._probe_q.append(r)      
                 else:    
                     self._collect(tail)    
                 self._flushed.set()    
                 return    
             blk, want_probe = item    
             results = self._ref.feed(blk)    
-            if want_probe:    
-                for r in results:    
-                    key = r['sample_index']    
-                    if abs(key - self._probe_last) <= self.fs:    
-                        continue                 # дубль    
-                    self._probe_last = key    
-                    self._probe_q.append(r)    
+            if want_probe:      
+                for r in results:      
+                    key = r['sample_index']      
+                    if (self._probe_last is not None    
+                            and abs(key - self._probe_last) <= self.fs):    
+                        continue                 # дубль      
+                    self._probe_last = key      
+                    self._probe_q.append(r)      
             else:    
                 self._collect(results)    
     
@@ -182,10 +186,10 @@ class JttyStreamDecoder:
         if self._closed:    
             return    
         self._closed = True    
-        self._stop.set()      
-        try:      
-            self._in_q.put_nowait(None)      
-        except queue.Full:      
-            pass      
-        if self._worker is not None:      
+        self._stop.set()        
+        self._in_q.put(None)   # блокирующий: sentinel обязан попасть в    
+                               # очередь — иначе worker не выйдет из get()    
+                               # и join() вернётся по таймауту с живым    
+                               # daemon-потоком    
+        if self._worker is not None:        
             self._worker.join(timeout=5.0)   # дождаться конца feed()    
