@@ -572,27 +572,34 @@ class JttyReference:
         return self.feed(np.zeros(need, dtype=np.float32))        
   
   
-if __name__ == '__main__':    
-    import sys    
-    from scipy.io import wavfile    
-    strict = '--strict' in sys.argv      
-    verbose = '-v' in sys.argv or '--verbose' in sys.argv    
-    top_k = 3    
-    for a in sys.argv[1:]:    
-        if a.startswith('--topk='):    
-            top_k = int(a.split('=', 1)[1])    
-    argv = [a for a in sys.argv[1:]    
-            if not a.startswith('--') and a != '-v']      
-    fs, data = wavfile.read(argv[0])    
-    if data.ndim > 1:    
-        data = data[:, 0]    
-    x = data.astype(np.float32)    
-    if data.dtype == np.int16:    
-        x /= 32767.0    
-    # по умолчанию — расширенный режим (top-K + мягкий гейт);    
-    # --strict для сверки с чистым референсом    
-    ref = JttyReference(input_fs=fs, strict=strict,    
-                        top_k=top_k, verbose=verbose)        
+if __name__ == '__main__':      
+    import sys      
+    from scipy.io import wavfile      
+    strict = '--strict' in sys.argv        
+    verbose = '-v' in sys.argv or '--verbose' in sys.argv      
+    top_k, f0, ftol, smin = 3, 953.125, 100.0, 3.0      
+    argv = []      
+    for a in sys.argv[1:]:      
+        if a.startswith('--topk='):      
+            top_k = int(a.split('=', 1)[1])      
+        elif a.startswith('--f0='):      
+            f0 = float(a.split('=', 1)[1])      
+        elif a.startswith('--ftol='):      
+            ftol = float(a.split('=', 1)[1])      
+        elif a.startswith('--smin='):      
+            smin = float(a.split('=', 1)[1])      
+        elif not a.startswith('--') and a != '-v':      
+            argv.append(a)      
+    fs, data = wavfile.read(argv[0])      
+    if data.ndim > 1:      
+        data = data[:, 0]      
+    x = data.astype(np.float32)      
+    if data.dtype == np.int16:      
+        x /= 32767.0      
+    # по умолчанию — расширенный режим (top-K + мягкий гейт);      
+    # --strict для сверки с чистым референсом      
+    ref = JttyReference(f0=f0, ftol=ftol, smin=smin, input_fs=fs,      
+                        strict=strict, top_k=top_k, verbose=verbose)          
     for i in range(0, len(x), 8192):      
         for r in ref.feed(x[i:i + 8192]):      
             print(f"t={r['sample_index']/fs:7.2f}s f1={r['f1']:8.2f}Hz "    
