@@ -71,14 +71,21 @@ class JttyProbeManager:
     release_track(track_id) — TRACK_LOST: полный сброс слотов трека.  
     """  
   
-    def __init__(self, max_probes=None, per_track=None,  
-                 timeout_s=None, min_hold_s=None):  
-        self.max_probes = max_probes or getattr(  
-            config, 'MAX_JTTY_PROBES', 8)  
-        self.per_track = per_track or getattr(  
-            config, 'JTTY_PROBES_PER_TRACK', 5)  
-        self.timeout_s = timeout_s or getattr(  
-            config, 'JTTY_PROBE_TIMEOUT_S', 12.0)  
+    def __init__(self, max_probes=None, per_track=None,    
+                 timeout_s=None, min_hold_s=None):    
+        fft = getattr(config, 'JTTY_ENGINE', 'goertzel') == 'fft'    
+        # fft-пробник = полный JttyReference (matched filter + лестница    
+        # list-WAVA) — в десятки раз дороже goertzel-пробника на блок;    
+        # бюджет и таймаут свои    
+        self.max_probes = max_probes or getattr(    
+            config, 'MAX_JTTY_PROBES_FFT' if fft else 'MAX_JTTY_PROBES',    
+            3 if fft else 8)    
+        self.per_track = per_track or getattr(    
+            config, 'JTTY_PROBES_PER_TRACK', 5)    
+        self.timeout_s = timeout_s or getattr(    
+            config, 'JTTY_PROBE_TIMEOUT_FFT_S' if fft    
+            else 'JTTY_PROBE_TIMEOUT_S',    
+            20.0 if fft else 12.0)    
         self.min_hold_s = min_hold_s or getattr(  
             config, 'JTTY_PROBE_MIN_HOLD_S', 5.0)  
         self.slots = [_Slot() for _ in range(self.max_probes)]  
@@ -90,12 +97,17 @@ class JttyProbeManager:
         snr, если он слабее нового трека и min_hold истёк.    
         SYNC_CONFIRMED не вытесняется никогда.    
         Возвращает True/False."""    
-        # fft-пробник с ftol≈±100 Гц покрывает всю сетку f0±grid    
-        # одним экземпляром — сетка из 5 слотов нужна только goertzel    
-        limit = (1 if getattr(config, 'JTTY_ENGINE', 'goertzel') == 'fft'    
-                 else self.per_track)    
-        if self._track_slots(track_id) >= limit:      
-            return False      
+        fft = getattr(config, 'JTTY_ENGINE', 'goertzel') == 'fft'    
+        # fft-пробник дорогой — не тратим слот на слабые треки:    
+        # на шуме сканер плодит кандидатов с snr 13–19, каждый    
+        # assign = новый JttyReference с FFT на блок    
+        if fft and snr < getattr(config, 'JTTY_PROBE_MIN_SNR', 20.0):    
+            return False    
+        # fft-пробник с ftol≈±100 Гц покрывает всю сетку f0±grid      
+        # одним экземпляром — сетка из 5 слотов нужна только goertzel      
+        limit = 1 if fft else self.per_track      
+        if self._track_slots(track_id) >= limit:        
+            return False        
         if self._has(track_id, f0_hz):    
             return False                      # дубликат не создаём    
         slot = self._free_slot()    

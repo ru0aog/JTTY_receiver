@@ -126,24 +126,38 @@ CONFIRM_JTTY_OFFSET_RESIDUAL_MAD = 2.0   # макс. MAD остатков offset
                                          # стационарная расстройка и линейный  
                                          # дрейф не штрафуются  
 
-# --- LIVE AUTODETECT ---------------------------------------------------------    
+# --- LIVE AUTODETECT ---------------------------------------------------------  
+AUTODETECT = False             # False: сканер/треки/пробники отключены,  
+                               # работает только FIXED_DECODE-декодер.  
+                               # fft-пробники (JttyReference на трек) не  
+                               # вытягивают realtime на этом железе.  
 RING_BUFFER_S = 30        # shared PCM ring buffer, с (~1 МБ float32 при 16 кГц)    
                           # для protocol confirmation и диагностики    
 
 # --- JTTY live probe manager (коммит 7B) ---      
-MAX_JTTY_PROBES = 24           # глобальный бюджет probe_only-декодеров  
-JTTY_PROBES_PER_TRACK = 5      # макс. пробников на одну активную область          
-JTTY_PROBE_TIMEOUT_S = 12.0    # слот освобождается, если нет hits дольше      
+MAX_JTTY_PROBES = 24           # goertzel: глобальный бюджет probe_only-декодеров    
+MAX_JTTY_PROBES_FFT = 3        # fft: каждый пробник = полный JttyReference    
+                               # (matched filter + list-WAVA на блок) —    
+                               # 24 экземпляра перегружают CPU (AUDIO_DROP)    
+JTTY_PROBES_PER_TRACK = 5      # goertzel: сетка f0±grid    
+JTTY_PROBES_PER_TRACK_FFT = 1  # fft: ftol≈±100 Гц покрывает сетку одним пробником    
+JTTY_PROBE_TIMEOUT_S = 20.0    # слот освобождается, если нет hits дольше;    
+                               # fft: hit приходит только после FEC-декода    
+                               # (~4-6 с после начала кадра), 3 hits при    
+                               # периоде 2.5 с — до ~15 с; 12 с на грани    
 JTTY_PROBE_MIN_HOLD_S = 5.0    # минимальное время удержания слота      
 JTTY_PRIORITY_BONUS_DB = 10.0  # бонус к snr при вытеснении для JTTY-классифицированных  
                                # треков: шумовые RTTY-треки с высоким SNR не должны  
                                # удерживать слоты против реального JTTY-сигнала  
 MAX_PROBE_HITS = 32            # макс. история hits на слот (последние N)    
   
-JTTY_PROBE_MAX_BW = 400.0      # гейт полосы для JTTY-пробников на RTTY-треках:  
-                               # реальный JTTY (~94 Гц тонов) даёт bw до ~360  
-                               # из-за оценки полосы трекера; широкие треки  
-                               # (700+ Гц — поднятый фон) по-прежнему отсекаются  
+JTTY_PROBE_MAX_BW = 400.0      # гейт полосы для JTTY-пробников на RTTY-треках:    
+                               # реальный JTTY (~94 Гц тонов) даёт bw до ~360    
+                               # из-за оценки полосы трекера; широкие треки    
+                               # (700+ Гц — поднятый фон) по-прежнему отсекаются    
+JTTY_PROBE_MIN_SNR = 20.0      # fft: не назначать пробник на треки слабее, дБ;    
+                               # шумовые треки snr 13-19 съедали все слоты    
+                               # (в логе JTTY_PROBE_ASSIGN на snr 18-21)    
 MAX_JTTY_DECODERS = 3          # бюджет полных JTTY-декодеров (worker-потоки)  
 JTTY_DECODER_GRACE_S = 15.0    # декодер живёт после TRACK_LOST, ждёт пересоздания  
 TRACK_MAX_STEP_HZ    = 20      # макс. сдвиг центра трека за сканирование, Гц  
