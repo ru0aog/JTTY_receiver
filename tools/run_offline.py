@@ -49,10 +49,11 @@ def run(path, mode, **kw):
   
     if mode == 'jtty':      
         engine = kw.get('engine') or getattr(config, 'JTTY_ENGINE', 'goertzel')    
-        if engine == 'fft':    
-            from decoders.jtty_stream import JttyStreamDecoder    
-            dec = JttyStreamDecoder(kw.get('f0') or config.FIXED_JTTY_F0,    
-                                    probe_only=kw.get('probe', False))    
+        if engine == 'fft':      
+            from decoders.jtty_stream import JttyStreamDecoder      
+            dec = JttyStreamDecoder(kw.get('f0') or config.FIXED_JTTY_F0,      
+                                    probe_only=kw.get('probe', False),      
+                                    lossless=kw.get('probe', False))      
         else:    
             from decoders.jtty_decoder import JttyDecoder      
             dec = JttyDecoder(kw.get('f0') or config.FIXED_JTTY_F0,      
@@ -92,29 +93,33 @@ def run(path, mode, **kw):
                 first_decode_t = t    
             texts.append((round(t, 2), out))    
   
-    if mode == 'jtty' and kw.get('probe'):      
-        import time as _time      
-        # добивка хвоста: probe() отдаёт один hit за вызов, остальные      
-        # ждут в _probe_q; у fft-движка hits приходят из worker-потока      
-        # асинхронно — ждём пока очередь реально опустеет      
-        for _ in range(400):      
-            r = dec.probe(np.zeros(config.BLOCK, dtype=np.float32))      
-            if r['sync']:      
-                probe_hits += 1      
-                if r.get('offset_ok'):      
-                    probe_offsets.append(r['offset'])      
-                if first_probe_t is None and 'frame_start' in r:      
-                    first_probe_t = (r['frame_start']      
-                                     * getattr(dec, 'hop', 1) / config.FS)      
-                continue      
-            q = getattr(dec, '_probe_q', None)      
-            if q is not None and len(q) == 0:      
-                # очередь пуста — но worker мог ещё не догнать;      
-                # пауза и повторная проверка отличают «пусто навсегда»      
-                # от «worker ещё считает»      
-                _time.sleep(0.05)      
-                if len(q) == 0:      
-                    break      
+    if mode == 'jtty' and kw.get('probe'):        
+        # добивка хвоста: сначала барьер — flush() ждёт, пока worker        
+        # разберёт всю входную очередь и догонит референс до конца;        
+        # затем забираем все накопленные hits из _probe_q        
+        if hasattr(dec, 'flush'):        
+            dec.flush()        
+        if hasattr(dec, 'drain_probe'):        
+            for r in dec.drain_probe():        
+                probe_hits += 1        
+                if r.get('offset_ok'):        
+                    probe_offsets.append(r['offset'])        
+                if first_probe_t is None and 'frame_start' in r:        
+                    first_probe_t = (r['frame_start']        
+                                     * getattr(dec, 'hop', 1) / config.FS)        
+        else:        
+            # goertzel: probe() синхронный, hits приходят сразу —        
+            # добивка нулевыми блоками до пустого sync        
+            for _ in range(400):        
+                r = dec.probe(np.zeros(config.BLOCK, dtype=np.float32))        
+                if not r['sync']:        
+                    break        
+                probe_hits += 1        
+                if r.get('offset_ok'):        
+                    probe_offsets.append(r['offset'])        
+                if first_probe_t is None and 'frame_start' in r:        
+                    first_probe_t = (r['frame_start']        
+                                     * getattr(dec, 'hop', 1) / config.FS)        
     elif mode == 'jtty':
         import time
         # добиваем хвост нулевым блоком — _find_sync видит последний кадр

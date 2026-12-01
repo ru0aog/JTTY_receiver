@@ -21,8 +21,13 @@ def _make_probe(f0_hz):
     """Пробник по движку config.JTTY_ENGINE:    
     'fft' — JttyStreamDecoder (matched filter, захват ±ftol Гц);    
     'goertzel' — legacy JttyDecoder (sync только вблизи f0)."""    
-    if getattr(config, 'JTTY_ENGINE', 'goertzel') == 'fft':    
-        return JttyStreamDecoder(f0_hz=f0_hz, probe_only=True)    
+    if getattr(config, 'JTTY_ENGINE', 'goertzel') == 'fft':      
+        # lossless=True: probe не должен терять аудиоблоки при      
+        # переполнении очереди — иначе frame_start смещается      
+        # относительно origin_sample и confirm_candidate отвергнет      
+        # hits по timing_max_err      
+        return JttyStreamDecoder(f0_hz=f0_hz, probe_only=True,      
+                                 lossless=True)      
     return JttyDecoder(f0_hz=f0_hz, probe_only=True)    
   
 FREE, PROBING, SYNC_CONFIRMED = 'free', 'probing', 'sync_confirmed'  
@@ -45,13 +50,14 @@ class _Slot:
         self.last_hit_s = None    
         self.diag = None    
   
-    def release(self):  
-        if self.dec is not None:  
-            try:  
-                self.dec.close()  
-            except Exception:  
-                pass  
-        self.__init__()  
+    def release(self):    
+        if self.dec is not None:    
+            try:    
+                self.dec.close()    
+            except Exception as e:    
+                logger.emit('JTTY_PROBE_CLOSE_ERR', track=self.track_id,    
+                            f0=self.f0, err=str(e))    
+        self.__init__()    
   
   
 class JttyProbeManager:  
