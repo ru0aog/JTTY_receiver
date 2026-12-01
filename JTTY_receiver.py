@@ -4,10 +4,11 @@
 import queue, threading, argparse  
 import numpy as np  
 import tkinter as tk  
-  
+import traceback    
+
 import config  
 from diagnostics import logger  
-from audio.audio_source import AudioSource, list_input_devices  
+from audio.audio_source import AudioSource, list_input_devices, AUDIO_EOF    
 import tkinter.ttk as ttk  
 from scanner.scanner import Scanner  
 from tracking.signal_manager import SignalManager  
@@ -139,9 +140,12 @@ class DspWorker(threading.Thread):
         while not self._stop_event.is_set():  
             try:  
                 self._apply_pending_src()       # подмена источника из UI  
-                blk = self.src.read()  
-                if blk is None:  
-                    continue  
+                blk = self.src.read()    
+                if blk is AUDIO_EOF:    
+                    logger.emit("DSP_WAV_EOF")    
+                    break    
+                if blk is None:    
+                    continue    
                 samples = blk.samples            # AudioBlock -> float32[BLOCK]  
                 self.ring.write_at(blk.sample_start, samples)  
                 cands = self.scanner.feed(samples)  
@@ -467,18 +471,28 @@ class WaterfallUI:
             self.lanes.delete('1.0', 'end')  
             self.lanes.insert('end', lines)  
   
-    def poll(self):  
-        try:  
-            while True:  
-                ev = self.ui_q.get_nowait()  
-                if ev["event"] == "frame":  
-                    if ev["spectrum"] is not None:  
-                        self.push_spectrum(ev["spectrum"])  
-                        self.draw_scope(ev["spectrum"])  
-                    self.update_lanes(ev["tracks"])  
-        except queue.Empty:  
-            pass  
-        self.root.after(config.UI_TICK_MS, self.poll)  
+    def poll(self):    
+        try:    
+            while True:    
+                ev = self.ui_q.get_nowait()    
+                if ev["event"] == "frame":    
+                    if ev["spectrum"] is not None:    
+                        self.push_spectrum(ev["spectrum"])    
+                        self.draw_scope(ev["spectrum"])    
+                    self.update_lanes(ev["tracks"])    
+        except queue.Empty:    
+            pass    
+        except Exception:    
+            logger.emit("UI_ERROR", level="ERROR",    
+                        details=traceback.format_exc())    
+        finally:  
+            # worker вышел по WAV_EOF — останавливаем mainloop,  
+            # иначе процесс висит на пустом UI  
+            if (self.worker is not None  
+                    and not self.worker.is_alive()):  
+                self.root.quit()  
+            else:  
+                self.root.after(config.UI_TICK_MS, self.poll)  
   
 # ---------------------------------------------------------------------------  
 def main():  
@@ -495,10 +509,10 @@ def main():
     # делаем это до старта DSP-потока, иначе компиляция съест    
     # аудиоблоки и даст всплеск AUDIO_DROP    
     if getattr(config, 'JTTY_ENGINE', 'goertzel') == 'fft':    
-        _w = make_jtty_decoder(getattr(config, 'FIXED_JTTY_F0', 953.125))    
-        _w.process(np.zeros(config.FS * 5, dtype=np.float32))  # ~5 с нулей    
-        _w.flush()    
-        _w.close()    
+        _w = make_jtty_decoder(getattr(config, 'FIXED_JTTY_F0', 953.125))  
+        _w.process(np.zeros(config.FS * 5, dtype=np.float32))  # ~5 с нулей  
+        _w.flush()  
+        _w.close()  
     ui = WaterfallUI(ui_q)  
     ui.worker = worker  
     if args.device is not None:                     # предвыбор из --device  
@@ -511,11 +525,14 @@ def main():
     ui.root.after(config.UI_TICK_MS, ui.poll)  
     try:  
         ui.root.mainloop()  
-    finally:  
-        worker._stop_event.set()  
-        worker.src.stop()  
-        if worker.fixed_dec is not None and hasattr(worker.fixed_dec, 'close'):  
-            worker.fixed_dec.close()  
+    finally:    
+        worker._stop_event.set()    
+        worker.src.stop()    
+        worker.join(timeout=3.0)      # дождаться выхода DSP-цикла —    
+                                      # иначе декодеры закроются из-под    
+                                      # работающего process()    
+        if worker.fixed_dec is not None and hasattr(worker.fixed_dec, 'close'):    
+            worker.fixed_dec.close()    
         if worker.probe_mgr is not None:  
             worker.probe_mgr.close()  
         for dec in worker._jtty_decoders.values():  

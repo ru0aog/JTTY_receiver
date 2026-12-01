@@ -13,8 +13,12 @@ class AudioBlock:
         self.timestamp    = timestamp     # время захвата первого отсчёта (monotonic)    
         self.sample_start = sample_start  # абсолютный индекс первого отсчёта    
   
-class AudioSource:  
-    """Sounddevice или WAV -> очередь AudioBlock. DSP в callback не выполняется."""  
+AUDIO_EOF = object()   # sentinel в очереди: WAV закончился,    
+                       # блоков больше не будет. DSP-цикл обязан    
+                       # выйти по нему, а не ждать timeout вечно.    
+    
+class AudioSource:    
+    """Sounddevice или WAV -> очередь AudioBlock. DSP в callback не выполняется."""    
     def __init__(self, wav=None, device=None):  
         self.wav, self.device = wav, device  
         self.q = queue.Queue(maxsize=config.AUDIO_QUEUE_SIZE)  
@@ -66,19 +70,34 @@ class AudioSource:
                         details=f"wav {fs} Гц: требуется {config.FS} Гц, "  
                                 f"ресемплинг — офлайн-утилитой")  
             return  
-        mono = data.mean(axis=1).astype(np.float32)   # stereo -> mono  
-        # pacing по абсолютному расписанию, без накопления дрейфа  
-        t0 = time.monotonic()  
-        blk_dur = config.BLOCK / config.FS  
-        n = 0  
-        for i in range(0, len(mono) - config.BLOCK, config.BLOCK):  
-            if self._stop.is_set():  
-                break  
-            self._push(mono[i:i + config.BLOCK], t0 + n * blk_dur)  
-            n += 1  
-            delay = t0 + n * blk_dur - time.monotonic()  
-            if delay > 0:  
-                time.sleep(delay)  
+        mono = data.mean(axis=1).astype(np.float32)   # stereo -> mono    
+        # pacing по абсолютному расписанию, без накопления дрейфа    
+        t0 = time.monotonic()    
+        blk_dur = config.BLOCK / config.FS    
+        n = 0    
+        # range(0, len(mono), BLOCK): последний неполный блок    
+        # дополняется нулями — иначе хвост файла (<64 мс) теряется    
+        for i in range(0, len(mono), config.BLOCK):    
+            if self._stop.is_set():    
+                break    
+            chunk = mono[i:i + config.BLOCK]    
+            if len(chunk) < config.BLOCK:    
+                chunk = np.pad(chunk, (0, config.BLOCK - len(chunk)))    
+            self._push(chunk, t0 + n * blk_dur)    
+            n += 1    
+            delay = t0 + n * blk_dur - time.monotonic()    
+            if delay > 0:    
+                time.sleep(delay)    
+        # EOF: DSP-цикл должен выйти, а не крутиться на timeout.    
+        # Блокирующий put — EOF обязан дойти даже при полной очереди;    
+        # _stop покрывает ручное закрытие во время ожидания.    
+        while not self._stop.is_set():    
+            try:    
+                self.q.put(AUDIO_EOF, timeout=0.1)    
+                break    
+            except queue.Full:    
+                continue    
+        logger.emit("AUDIO_EOF", level="INFO", blocks=n)    
   
     # -- consumer side -------------------------------------------------------  
     def read(self, timeout=0.2):  

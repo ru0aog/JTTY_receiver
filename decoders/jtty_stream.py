@@ -59,42 +59,59 @@ class JttyStreamDecoder:
         self._worker.start()    
     
     # -- worker: единственное место, где вызывается _ref.feed() --    
-    def _work(self):    
-        while True:    
-            item = self._in_q.get()    
-            if item is None:                     # sentinel: конец потока      
-                tail = self._ref.flush()      
-                if self._probe_only:             # hits хвоста — в probe-очередь      
-                    for r in tail:      
-                        key = r['sample_index']      
-                        if (self._probe_last is None    
-                                or abs(key - self._probe_last) > self.fs):    
-                            self._probe_last = key      
-                            self._probe_q.append(r)      
-                else:    
-                    self._collect(tail)    
-                self._flushed.set()    
-                return    
-            blk, want_probe = item    
-            results = self._ref.feed(blk)    
-            if want_probe:      
-                for r in results:      
-                    key = r['sample_index']      
-                    if (self._probe_last is not None    
-                            and abs(key - self._probe_last) <= self.fs):    
-                        continue                 # дубль      
-                    self._probe_last = key      
-                    self._probe_q.append(r)      
-            else:    
-                self._collect(results)    
+    def _work(self):      
+        while True:      
+            item = self._in_q.get()      
+            if item is None:                     # sentinel: конец потока        
+                try:    
+                    tail = self._ref.flush()        
+                except Exception as e:    
+                    # flush() упал — worker всё равно обязан взвести    
+                    # _flushed и выйти, иначе flush() вызывающего    
+                    # зависнет на wait(timeout=30)    
+                    logger.emit("JTTY_WORKER_ERR", err=str(e))    
+                    tail = []    
+                if self._probe_only:             # hits хвоста — в probe-очередь        
+                    for r in tail:        
+                        key = r['sample_index']        
+                        if (self._probe_last is None      
+                                or abs(key - self._probe_last) > self.fs):      
+                            self._probe_last = key        
+                            self._probe_q.append(r)        
+                else:      
+                    self._collect(tail)      
+                self._flushed.set()      
+                return      
+            blk, want_probe = item      
+            try:    
+                results = self._ref.feed(blk)      
+            except Exception as e:    
+                # feed() упал на блоке — логируем и продолжаем;    
+                # без try worker умирал молча: очередь росла до    
+                # maxsize, lossless-put блокировал DSP навсегда    
+                logger.emit("JTTY_WORKER_ERR", err=str(e))    
+                continue    
+            if want_probe:        
+                for r in results:        
+                    key = r['sample_index']        
+                    if (self._probe_last is not None      
+                            and abs(key - self._probe_last) <= self.fs):      
+                        continue                 # дубль        
+                    self._probe_last = key        
+                    self._probe_q.append(r)        
+            else:      
+                self._collect(results)      
     
-    def _submit(self, block, want_probe):      
-        """Поставить блок в очередь worker'у.      
-        lossless=True (probe): блокирующий put — блоки не теряются,      
-        иначе sample_index смещается и hits получают неверное время.      
-        lossless=False (decode): при переполнении выбросить самый      
-        старый — лучше дыра в аудио, чем растущий бэклог."""      
-        blk = np.asarray(block, dtype=np.float32)      
+    def _submit(self, block, want_probe):        
+        """Поставить блок в очередь worker'у.        
+        lossless=True (probe): блокирующий put — блоки не теряются,        
+        иначе sample_index смещается и hits получают неверное время.        
+        lossless=False (decode): при переполнении выбросить самый        
+        старый — лучше дыра в аудио, чем растущий бэклог."""        
+        if self._closed or self._flushed.is_set():    
+            return                    # worker завершён — блокам некуда,    
+                                      # не копим мусор в мёртвой очереди    
+        blk = np.asarray(block, dtype=np.float32)        
         if self._lossless:      
             self._in_q.put((blk, want_probe))    # ждём место — без потерь    
             return    
@@ -132,15 +149,18 @@ class JttyStreamDecoder:
             return ''    
         return self._out.popleft()    
     
-    def flush(self):    
-        """Добить хвост (конец файла): дождаться, пока worker    
-        обработает очередь и вызовет ref.flush(); вернуть тексты."""    
-        if not self._flushed.is_set():           # повторный flush — no-op    
-            self._in_q.put(None)                 # sentinel после всех блоков    
-            self._flushed.wait(timeout=30.0)    
-        out = list(self._out)    
-        self._out.clear()    
-        return out    
+    def flush(self):      
+        """Добить хвост (конец файла): дождаться, пока worker      
+        обработает очередь и вызовет ref.flush(); вернуть тексты."""      
+        if not self._flushed.is_set():           # повторный flush — no-op      
+            if self._worker is not None and self._worker.is_alive():    
+                self._in_q.put(None)             # sentinel после всех блоков      
+                self._flushed.wait(timeout=30.0)      
+            # worker мёртв (упал/закрыт) — sentinel ставить некуда,    
+            # ждать нечего: забираем что накопилось    
+        out = list(self._out)      
+        self._out.clear()      
+        return out      
   
     def probe(self, block):    
         """Только sync+offset, без выдачи текста. Тот же словарь, что у    
