@@ -489,9 +489,18 @@ def main():
     ap.add_argument('--device', type=int, default=None)  
     args = ap.parse_args()  
   
-    ui_q = queue.Queue(maxsize=config.UI_QUEUE_SIZE)  
-    src = AudioSource(wav=args.wav, device=args.device)  
-    worker = DspWorker(src, ui_q)  
+    ui_q = queue.Queue(maxsize=config.UI_QUEUE_SIZE)    
+    src = AudioSource(wav=args.wav, device=args.device)    
+    worker = DspWorker(src, ui_q)    
+    
+    # прогрев numba-JIT: первый feed() компилирует @njit-функции —    
+    # делаем это до старта DSP-потока, иначе компиляция съест    
+    # аудиоблоки и даст всплеск AUDIO_DROP    
+    if getattr(config, 'JTTY_ENGINE', 'goertzel') == 'fft':    
+        _w = make_jtty_decoder(getattr(config, 'FIXED_JTTY_F0', 953.125))    
+        _w.process(np.zeros(config.FS * 5, dtype=np.float32))  # ~5 с нулей    
+        _w.flush()    
+        _w.close()    
     ui = WaterfallUI(ui_q)  
     ui.worker = worker  
     if args.device is not None:                     # предвыбор из --device  
