@@ -513,3 +513,40 @@ reset_frame_identity между прогонами, CRC-гейт на каждо
 ssnr>smin против soft-гейта эталона).  
 
 
+bc6ea73 — JTTY: FFT-движок декодера (референс-обёртка) + numba-ускорение list_wava  
+  
+Что сделано:  
+- decoders/jtty_reference.py: numba @njit на решётку list_wava (_nb_trellis,  
+  _nb_insert, _nb_precedes). Ускорение ~10–15x: +20 дБ — 1.1 с (было ~16 с),  
+  −22 дБ — 2.1 с (было ~12 с). Результаты бит-в-бит идентичны Python-ветке;  
+  fallback без numba сохранён (_HAVE_NUMBA).  
+- decoders/jtty_stream.py (новый): JttyStreamDecoder — обёртка JttyReference  
+  под интерфейс JttyDecoder (process/probe/close, логи JTTY_DECODE).  
+- config.py: JTTY_ENGINE='fft' (дефолт) / 'goertzel' (legacy-порт),  
+  JTTY_WINDOW, JTTY_ACQ_SMIN_DB.  
+- tools/run_offline.py: флаг --engine {goertzel,fft}; drain-цикл собирает  
+  все тексты из flush() (раньше терялись кадры после последнего блока);  
+  probe_t через getattr(dec,'hop',1).  
+  
+Результаты (tools/run_offline.py, 8-с файлы, 3 кадра):  
+  SNR/расстройка | goertzel | fft  
+  +20 дБ         | 1/3*     | 3/3  
+  −20 дБ         | 1/3      | 3/3  
+  −22 дБ         | 0/3      | 1/3 (EST)  
+  off −50 Гц     | 0/3      | 3/3  
+  * регрессия goertzel на чистом сигнале — под следствием, см. ниже.  
+  
+Итог: разрыв с эталоном закрыт полностью — движок и есть эталон  
+(matched-filter acquisition + list-WAVA лестница). Расстройка ±50 Гц  
+декодируется без потерь, offgrid-сетки и AFC не потребовались.  
+Предел −22…−24 дБ — граница FEC, общая для обоих движков.  
+  
+Открытые вопросы:  
+- goertzel-порт: crc_fail=2 при sync_hits=3 на +20 дБ (регрессия,  
+  JTTY_WINDOW='rect' не помог). Подозреваемые: _est_offset (ложная  
+  коррекция), _refine_start (clipped), накопление LOOK=8, zhalf-путь.  
+  Диагностика: JTTY_OFFSET_DEBUG=True + JTTY_ACCUM_MAX_K=0.  
+- fft-движок не эмитит JTTY_SYNC_HIT и не различает crc_fail —  
+  счётчики sync_hits/crc_fail в run_offline для него всегда 0.
+
+

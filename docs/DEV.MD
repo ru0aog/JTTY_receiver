@@ -593,3 +593,17 @@ zhalf считается в process() по выровненному frame_raw
 кандидатов + soft-гейт). Сравнение: tools/compare_ref.py.  
 
 
+## JTTY: два движка декодера (bc6ea73)  
+  
+JTTY_ENGINE выбирает тракт:  
+- 'fft' (дефолт): JttyStreamDecoder → JttyReference. Когерентный  
+  matched-filter sync (conjg(csync)·seg + FFT 8192, df2=0.732 Гц),  
+  частота и позиция из пика, list-WAVA лестница L=1/2/4 + half-symbol.  
+  numba-ускорение решётки (_nb_trellis) — realtime 4–7x.  
+- 'goertzel' (legacy): JttyDecoder — Гёрцель-метрики, score/ssnr-гейт,  
+  offgrid-сетки _OFFGRID_DF, _est_offset/_refine_start. Быстрый, но  
+  теряет кадры при расстройке >±15 Гц и на SNR < −18 дБ.  
+  
+A/B-сверка: tools/run_offline.py --engine {goertzel,fft}.
+
+
