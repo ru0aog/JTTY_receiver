@@ -13,20 +13,27 @@ NSS         = 192            # сэмплов/символ @6 кГц
 NFFT        = 8192           # FFT sync-поиска, df2 = 0.732 Гц  
 NH2         = NFFT // 2  
 N_SYNC      = 13  
-N_DATA      = 46             # TOTAL_K  
+N_DATA      = 46             # JTTY_TBCC_INFORMATION_BITS = 34 + 12  
 PAYLOAD_BITS = 34  
 CRC_BITS    = 12  
-NU          = 9              # K=10  
-NSTATES     = 1 << NU  
-G0, G1      = 0o1167, 0o1545 # = 0x277, 0x365 (tbcc.f90 select_generator_polynomials)  
-REG_MASK    = (1 << (NU + 1)) - 1  
-CRC_POLY    = 0x80F  
-CRC_TOP     = 1 << (CRC_BITS - 1)  
-CRC_MASK    = (1 << CRC_BITS) - 1  
+NU          = 9              # memory_nu, K=10  
+NSTATES     = 1 << NU        # 512  
+G0, G1      = 0o1167, 0o1545 # generator_0/1 (code_profile)  
+REG_MASK    = (1 << (NU + 1)) - 1   # 0x3FF  
+STATE_MASK  = NSTATES - 1           # 0x1FF  
+CRC_POLY    = 0x80F          # outer_polynomial  
+CRC_TOP     = 1 << (CRC_BITS - 1)   # outer_top_bit_mask 0x800  
+CRC_MASK    = (1 << CRC_BITS) - 1   # outer_register_mask 0xFFF  
 IS13        = [0,2,2,3,0,0,3,2,1,3,1,2,0]  
 ALPHABET    = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ +-./?!\"#$%,&*()_'=[]{}<>|:;"  
-GRAY4       = [0, 1, 3, 2]  
 NEG_INF     = -1.0e30  
+  
+# --- jtty_tbcc_decoder.f90 / jtty_tbcc_list_decoder.f90 ---  
+COHERENT_LENGTHS   = (1, 2, 4)   # ранги лестницы  
+CIRCULAR_PASSES    = 2           # wraps  
+PER_STATE_WIDTH    = 4           # P4: путей на состояние  
+MAX_HYPOTHESES     = 4           # H4: кандидатов на CRC  
+RESERVED_BIT       = 33          # JTTY_TBCC_RESERVED_BIT (1-based)  
   
   
 # --- ana64a.f90: аналитический сигнал + децимация x2 -------------------------  
@@ -89,79 +96,230 @@ def db(x):
     return 10.0 * np.log10(x) if x > 0 else -99.0  
   
   
-# --- tbcc.f90: build_incoming_tones + WAVA ------------------------------------  
+# --- jtty_tbcc_list_decoder.f90 ---------------------------------------------  
 def _parity(v):  
-    return bin(v & 0xFFFFFFFF).count('1') & 1  
+    return bin(v).count('1') & 1  
   
-def build_incoming_tones():  
-    tones = np.zeros((2, NSTATES), dtype=np.int8)  
-    for s in range(NSTATES):  
-        for b in range(2):  
-            reg = s | (b << NU)  
-            b0 = _parity(reg & G0)  
-            b1 = _parity(reg & G1)  
-            tones[b, s] = GRAY4[2 * b0 + b1]  
-    return tones  
+def tbcc_transition(state, bit):  
+    """jtty_tbcc_transition: (next_state, tone)."""  
+    reg = ((state << 1) | bit) & REG_MASK  
+    b0 = _parity(reg & G0)  
+    b1 = _parity(reg & G1)  
+    return reg & STATE_MASK, 2 * b0 + (b0 ^ b1)  
   
-_TONES = build_incoming_tones()  
+# Таблицы переходов (plan%next_state, plan%tone)  
+_NEXT = np.zeros((NSTATES, 2), dtype=np.int32)  
+_TONE = np.zeros((NSTATES, 2), dtype=np.int32)  
+for _s in range(NSTATES):  
+    for _b in range(2):  
+        _NEXT[_s, _b], _TONE[_s, _b] = tbcc_transition(_s, _b)  
   
+def coherent_metric(corr, first_symbol, tones):  
+    """jtty_tbcc_coherent_metric: |sum corr[tone_i, sym_i]|^2 / L.  
+    corr: (4,46) complex; tones: list длины L; first_symbol 0-based."""  
+    s = 0j  
+    for off, t in enumerate(tones):  
+        s += corr[t, first_symbol + off]  
+    return (s.real * s.real + s.imag * s.imag) / len(tones)  
   
-def tbcc_wava_fsk_decode(tone_energies, list_size=128, max_iters=2,  
-                         reserved_zero_bit=33):  
-    """Порт tbcc_wava_fsk_decode. tone_energies: (4, 46) real.  
-    Возвращает (payload34 list[int] или None, success, candidates)."""  
-    prev_m = np.zeros(NSTATES)  
-    tb = np.zeros((NSTATES, N_DATA), dtype=np.int8)  
+def tailbiting_state(bits):  
+    """jtty_tbcc_tailbiting_state: последние NU бит -> стартовое состояние."""  
+    st = 0  
+    for i in range(N_DATA - NU, N_DATA):  
+        st = ((st << 1) | bits[i]) & STATE_MASK  
+    return st  
   
-    for _ in range(max_iters):  
-        for t in range(N_DATA):  
-            curr_m = np.full(NSTATES, NEG_INF)  
-            e = tone_energies[:, t]  
+def crc_valid(bits):  
+    """jtty_tbcc_crc_valid: остаток деления на 0x80F == 0."""  
+    reg = 0  
+    for i in range(N_DATA):  
+        reg ^= bits[i] << (CRC_BITS - 1)  
+        if reg & CRC_TOP:  
+            reg = ((reg << 1) ^ CRC_POLY) & CRC_MASK  
+        else:  
+            reg = (reg << 1) & CRC_MASK  
+    return reg == 0  
+  
+def candidate_identity(bits):  
+    """jtty_tbcc_candidate_identity: 46 бит -> int64."""  
+    ident = 0  
+    for i in range(N_DATA):  
+        if bits[i]:  
+            ident |= 1 << i  
+    return ident  
+  
+def score_candidate(corr, coherent_length, bits):  
+    """jtty_tbcc_score_candidate -> (metric, closed)."""  
+    start = tailbiting_state(bits)  
+    end = start  
+    metric = 0.0  
+    for bs in range(0, N_DATA, coherent_length):  
+        bl = min(coherent_length, N_DATA - bs)  
+        tones = []  
+        for off in range(bl):  
+            end, t = _NEXT[end, bits[bs + off]], _TONE[end, bits[bs + off]]  
+            tones.append(int(t))  
+        metric += coherent_metric(corr, bs, tones)  
+    return metric, end == start  
+  
+def _insert_survivor(lst, cand, width):  
+    """insert_survivor: вставка по убыванию metric, tie -> меньший key.  
+    lst — список [metric, key, bits] длины <= width."""  
+    key = cand[1]  
+    pos = len(lst)  
+    for i, (m, k, _) in enumerate(lst):  
+        if cand[0] > m or (cand[0] == m and key < k):  
+            pos = i  
+            break  
+    if pos >= width:  
+        return  
+    lst.insert(pos, cand)  
+    del lst[width:]  
+  
+def list_wava(corr, coherent_length, prune_reserved_zero=True):  
+    """jtty_tbcc_list_wava_reference — неоптимизированная ветка,  
+    бит-в-бит (survivor_t вместо packed_survivor_t).  
+    corr: (4,46) complex. Возвращает список кандидатов  
+    [(bits, identity, clean_metric, wava_metric, start_state, crc_ok)]  
+    по убыванию clean_metric, максимум MAX_HYPOTHESES."""  
+    block_count = (N_DATA + coherent_length - 1) // coherent_length  
+    max_branch = 1 << coherent_length  
+  
+    # Предрасчёт блоков: branch_bits/end_states/metrics  
+    block_starts, block_lengths = [], []  
+    branch_bits = []       # [block][word] -> list бит  
+    branch_end = []        # [block][state][word] -> end_state  
+    branch_met = []        # [block][state][word] -> metric  
+    for bi in range(block_count):  
+        bs = bi * coherent_length  
+        bl = min(coherent_length, N_DATA - bs)  
+        block_starts.append(bs)  
+        block_lengths.append(bl)  
+        bcount = 1 << bl  
+        bb, be, bm = [], np.zeros((NSTATES, bcount), np.int32), \
+                     np.zeros((NSTATES, bcount))  
+        for w in range(bcount):  
+            ib = [(w >> (bl - 1 - o)) & 1 for o in range(bl)]  
+            bb.append(ib)  
             for s in range(NSTATES):  
-                p0 = (s >> 1) & (NSTATES - 1)  
-                m0 = prev_m[p0] + e[_TONES[0, s]]  
-                p1 = p0 | (1 << (NU - 1))  
-                m1 = prev_m[p1] + e[_TONES[1, s]]  
-                if m0 > m1:  
-                    curr_m[s] = m0; tb[s, t] = 0  
-                else:  
-                    curr_m[s] = m1; tb[s, t] = 1  
-            prev_m = curr_m  
-    curr_m = prev_m  
+                st, tones = s, []  
+                for o in range(bl):  
+                    st, t = _NEXT[st, ib[o]], _TONE[st, ib[o]]  
+                    tones.append(int(t))  
+                be[s, w] = st  
+                bm[s, w] = coherent_metric(corr, bs, tones)  
+        branch_bits.append(bb)  
+        branch_end.append(be)  
+        branch_met.append(bm)  
   
-    # traceback + tail-biting check -> sorted candidate list  
-    cands = []  # (metric, bits)  
+    # survivors: previous[state] = список [metric, key, bits]  
+    # key = (origin << N_DATA) | identity-префикс (как packed key без valid)  
+    previous = [[] for _ in range(NSTATES)]  
     for s in range(NSTATES):  
-        cs = s  
-        bits = [0] * N_DATA  
-        for t in range(N_DATA - 1, -1, -1):  
-            bits[t] = cs & 1  
-            ps = (cs >> 1) & (NSTATES - 1)  
-            if tb[cs, t] == 1:  
-                ps |= 1 << (NU - 1)  
-            cs = ps  
-        if cs == s:  
-            cands.append((curr_m[s], bits))  
-    cands.sort(key=lambda c: -c[0])  
-    cands = cands[:list_size]  
+        previous[s] = [[0.0, s << N_DATA, [0] * N_DATA]]  
   
-    # CRC + reserved-bit фильтр  
-    for metric, bits in cands:  
-        if metric <= -1.0e29:  
-            continue  
-        if bits[reserved_zero_bit - 1] != 0:   # 1-based, как в Fortran  
-            continue  
-        reg = 0  
-        for i in range(N_DATA):  
-            reg ^= bits[i] << (CRC_BITS - 1)  
-            if reg & CRC_TOP:  
-                reg = ((reg << 1) ^ CRC_POLY) & CRC_MASK  
-            else:  
-                reg = (reg << 1) & CRC_MASK  
-        if reg == 0:  
-            return bits[:PAYLOAD_BITS], True, cands  
-    return None, False, cands  
+    for _wrap in range(CIRCULAR_PASSES):  
+        # reset_frame_identity: обнулить биты, origin = state  
+        for s in range(NSTATES):  
+            for sv in previous[s]:  
+                sv[1] = s << N_DATA  
+                sv[2] = [0] * N_DATA  
+        for bi in range(block_count):  
+            bs, bl = block_starts[bi], block_lengths[bi]  
+            bcount = 1 << bl  
+            current = [[] for _ in range(NSTATES)]  
+            for s in range(NSTATES):  
+                for sv in previous[s]:  
+                    for w in range(bcount):  
+                        if prune_reserved_zero and \
+                           bs <= RESERVED_BIT - 1 < bs + bl:  
+                            if branch_bits[bi][w][RESERVED_BIT - 1 - bs] != 0:  
+                                continue  
+                        es = branch_end[bi][s, w]  
+                        ext_m = sv[0] + branch_met[bi][s, w]  
+                        ext_bits = sv[2][:]  
+                        ext_bits[bs:bs + bl] = branch_bits[bi][w]  
+                        # key: origin-биты сохраняем, дописываем branch word  
+                        ident = 0  
+                        for o in range(bl):  
+                            if branch_bits[bi][w][o]:  
+                                ident |= 1 << (N_DATA - bs - o - 1)  
+                        ext_key = sv[1] | ident  
+                        _insert_survivor(current[es],  
+                                         [ext_m, ext_key, ext_bits],  
+                                         PER_STATE_WIDTH)  
+            previous = current  
   
+    # Сбор пула замкнувшихся кандидатов  
+    pool = {}  
+    for s in range(NSTATES):  
+        for sv in previous[s]:  
+            origin = sv[1] >> N_DATA  
+            if origin != s:  
+                continue  
+            ident = sv[1] & ((1 << N_DATA) - 1)  
+            if ident in pool:  
+                if sv[0] > pool[ident][3] or \
+                   (sv[0] == pool[ident][3] and s < pool[ident][4]):
+                    pool[ident][3], pool[ident][4] = sv[0], s  
+                continue  
+            bits = [(ident >> i) & 1 for i in range(N_DATA)]  
+            cm, closed = score_candidate(corr, coherent_length, bits)  
+            if not closed:  
+                raise RuntimeError('closed TBCC survivor failed clean scoring')  
+            pool[ident] = [bits, ident, cm, sv[0], s,  
+                           crc_valid(bits)]  
+  
+    cands = sorted(pool.values(), key=lambda c: -c[2])  
+    return cands[:MAX_HYPOTHESES], len(pool)  
+  
+  
+# --- jtty_tbcc_decoder.f90: лестница -----------------------------------------  
+def jtty_tbcc_decode(zsym, zhalf):  
+    """decode_ladder: ранги L=1,2,4 на zsym, затем L=1 на zhalf.  
+    Возвращает (payload34|None, success, result-dict)."""  
+    result = dict(accepted_hypothesis_rank=0, exported_candidate_count=0,  
+                  circular_candidate_count=0, coherent_block_length=0,  
+                  evaluated_rung_count=0, accepted_identity=0,  
+                  accepted_metric=NEG_INF,  
+                  used_half_symbol_observation=False)  
+  
+    for rung, cl in enumerate(COHERENT_LENGTHS, start=1):  
+        cands, pool_count = list_wava(zsym, cl)  
+        result['exported_candidate_count'] = len(cands)  
+        result['circular_candidate_count'] = pool_count  
+        result['coherent_block_length'] = cl  
+        for rank, c in enumerate(cands, start=1):  
+            if not c[5]:                       # crc_valid  
+                continue  
+            if all(b == 0 for b in c[0][:PAYLOAD_BITS]):  
+                break                          # all-zero sentinel  
+            result.update(accepted_hypothesis_rank=rank,  
+                          accepted_identity=c[1],  
+                          accepted_metric=c[2],  
+                          evaluated_rung_count=rung)  
+            return c[0][:PAYLOAD_BITS], True, result  
+  
+    # fallback: half-symbol, только L=1 (фаза отброшена)  
+    cands, pool_count = list_wava(zhalf.astype(np.complex128), 1)  
+    result['exported_candidate_count'] = len(cands)  
+    result['circular_candidate_count'] = pool_count  
+    result['coherent_block_length'] = 1  
+    for rank, c in enumerate(cands, start=1):  
+        if not c[5]:  
+            continue  
+        if all(b == 0 for b in c[0][:PAYLOAD_BITS]):  
+            break  
+        result.update(accepted_hypothesis_rank=rank,  
+                      accepted_identity=c[1],  
+                      accepted_metric=c[2],  
+                      evaluated_rung_count=4,  
+                      used_half_symbol_observation=True)  
+        return c[0][:PAYLOAD_BITS], True, result  
+  
+    result['evaluated_rung_count'] = 4  
+    return None, False, result  
+
   
 # --- jtty_correlate_payload_symbols -------------------------------------------  
 def correlate_payload(c1, payload_start, nss=NSS):  
@@ -232,7 +390,7 @@ class JttyReference:
         smin = self.smin if smin is None else smin  
         res = dict(success=False, text='', xdt=0.0, f1=0.0, snr=-99.0,  
                    nsync=0, eom=False, zsym=None, zhalf=None, s0=None,  
-                   candidates=None)  
+                   tbcc=None)  
         iwave = np.asarray(iwave)  
         if np.sum(np.abs(iwave)) == 0:  
             return res  
@@ -294,10 +452,9 @@ class JttyReference:
         zsym, zhalf = correlate_payload(c1, pstart)  
         res['zsym'], res['zhalf'] = zsym, zhalf  
   
-        # --- WAVA: метрики = |z|^2 (энергии тонов) ---  
-        tone_e = np.abs(zsym) ** 2  
-        payload, ok, cands = tbcc_wava_fsk_decode(tone_e)  
-        res['candidates'] = cands  
+        # --- jtty_tbcc_decode: лестница list-WAVA L=1/2/4 + half-symbol ---  
+        payload, ok, tbcc_res = jtty_tbcc_decode(zsym, zhalf)  
+        res['tbcc'] = tbcc_res  
         if not ok:  
             return res  
         text, eom, valid = unpack_payload(payload)  
