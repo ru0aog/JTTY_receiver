@@ -550,3 +550,42 @@ bc6ea73 — JTTY: FFT-движок декодера (референс-обёрт
   счётчики sync_hits/crc_fail в run_offline для него всегда 0.
 
 
+db2fa5a — JTTY: исправление потери probe-hits в асинхронном fft-движке  
+  
+Проблема: после перевода JttyStreamDecoder на worker-поток (099b6c0)  
+probe-режим терял hits: probe_hits=0 на jtty_off-50.wav при  
+n_outputs=3 в decode-режиме.  
+  
+Причины (три независимых дефекта):  
+- hits застревали в _probe_q после конца файла — drain-цикл  
+  run_offline.py угадывал готовность worker'а эвристикой  
+  (400 итераций + sleep) и выходил раньше;  
+- _probe_last = -1 ловил первый hit с key=0 как дубль  
+  (abs(0 - (-1)) <= fs);  
+- put_nowait(None) в close() молча терял sentinel при полной  
+  очереди — worker оставался висеть, join выходил по таймауту.  
+  
+Что сделано:  
+- decoders/jtty_stream.py:  
+  * параметр lossless=False в __init__ — probe-режим не дропает  
+    блоки при переполнении очереди (иначе frame_start смещается  
+    относительно origin_sample и confirm_candidate отвергает hits);  
+  * _probe_last = None вместо -1;  
+  * flush() — точный барьер worker'а (sentinel + _flushed.wait),  
+    в probe-режиме хвост feed() маршрутизируется в _probe_q;  
+  * drain_probe() — забирает всю _probe_q разом;  
+  * close() — идемпотентный (_closed), блокирующий put(None),  
+    join(timeout=5.0).  
+- tools/run_offline.py:  
+  * probe-ветка выбирает движок по --engine/config.JTTY_ENGINE  
+    (fft → JttyStreamDecoder(probe_only=True, lossless=True));  
+  * drain заменён на flush() + drain_probe() вместо эвристики.  
+- decoders/jtty_probe_manager.py:  
+  * _make_probe: fft-пробник создаётся с lossless=True;  
+  * release(): ошибки close() логируются (JTTY_PROBE_CLOSE_ERR)  
+    вместо молчаливого pass.  
+  
+Результат: probe_hits=3, first_probe_s=0.5, offsets≈[-50.0]±0.08 Гц  
+на jtty_off-50.wav; decode-режим без регрессии (n_outputs=3).  
+
+

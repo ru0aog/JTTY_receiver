@@ -611,3 +611,11 @@ goertzel-движок заморожен в состоянии bc6ea73, баги
 
 
 
+Контракт асинхронного JttyStreamDecoder:  
+- process()/probe() неблокирующие; результаты — в _out/_probe_q;  
+- вызывающий обязан добирать хвост: flush() (барьер worker'а) +  
+  drain_probe() для hits;  
+- probe-экземпляры создавать с lossless=True — дроп блоков ломает  
+  привязку frame_start к origin_sample;  
+- close() идемпотентен, блокирует до завершения worker'а.  
+
