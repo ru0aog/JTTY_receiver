@@ -572,3 +572,24 @@ f0-1000@953, noise*, rtty, cw -> отклонены на sync-ступени.
 sync, не достоверность сообщения.  
 
 
+### JTTY FEC: лестница list-WAVA (490d203)  
+  
+_decode_frame при JTTY_DECODER='list' прогоняет ранги  
+COHERENT_LENGTHS=(1,2,4), затем fallback на полусимвольных  
+энергиях (rung=4, half=true в JTTY_DECODE). Каждый ранг —  
+_list_wava(sym_z, df, L) с двумя circular-проходами  
+(CIRCULAR_PASSES=2): после первого прогона ключи survivors  
+сбрасываются до origin=state (reset_frame_identity  
+референса), метрики сохраняются. CRC-12 проверяется на  
+каждом ранге, первый успех останавливает лестницу.  
+  
+zhalf считается в process() по выровненному frame_raw  
+(_retune_data_zhalf: |z_1st_half|^2+|z_2nd_half|^2 на  
+сетке freqs+offset) и передаётся в worker через _frame_q;  
+если frame_raw нет — fallback пропускается.  
+  
+Эталон для сверки: decoders/jtty_reference.py  
+(--strict = бит-в-бит референс; по умолчанию top-K  
+кандидатов + soft-гейт). Сравнение: tools/compare_ref.py.  
+
+
