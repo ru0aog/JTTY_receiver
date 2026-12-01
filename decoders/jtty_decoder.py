@@ -91,8 +91,13 @@ def _build_plan(L):
             tones[s, w] = tw  
     return end, tones  
   
-_PLAN4_END, _PLAN4_TONES = _build_plan(4)   # основной план L=4  
-_PLAN2_END, _PLAN2_TONES = _build_plan(2)   # хвост: 46 = 11*4 + 2  
+_PLAN4_END, _PLAN4_TONES = _build_plan(4)   # основной план L=4    
+_PLAN2_END, _PLAN2_TONES = _build_plan(2)   # хвост: 46 = 11*4 + 2    
+_PLAN1_END, _PLAN1_TONES = _build_plan(1)   # ранг 1 лестницы    
+    
+# лестница рангов как в референсе: L=1 -> L=2 -> L=4 -> half-symbol    
+COHERENT_LENGTHS = (1, 2, 4)    
+CIRCULAR_PASSES = 2                          # wrap-проходы list_wava    
   
 class JttyDecoder:  
     """Потоковый JTTY-декодер. process(block) -> str (может быть '')."""  
@@ -145,22 +150,21 @@ class JttyDecoder:
         # маяк повторяет посылку каждые ~236 метрик; offset-поля нужны,    
         # чтобы не усреднять метрики, посчитанные на разных частотных сетках    
         self._frame_hist = deque(maxlen=16)    
-        # план суперпереходов для list-декодера (этап 4)  
-        self._list_coh = getattr(config, 'JTTY_LIST_COHERENT', 4)  
-        if self._list_coh == 4:  
-            self._plan_end, self._plan_tones = _PLAN4_END, _PLAN4_TONES  
-        else:  
-            self._plan_end, self._plan_tones = _build_plan(self._list_coh)  
-        # хвостовой план: 46 = 11*L + tail; для L=4 tail=2, для L=2 tail=0  
-        tail = N_DATA % self._list_coh  
-        if tail:  
-            self._tail_end, self._tail_tones = (  
-                (_PLAN2_END, _PLAN2_TONES) if tail == 2  
-                else _build_plan(tail))  
-        else:  
-            self._tail_end = self._tail_tones = None  
-        self._list_width = getattr(config, 'JTTY_LIST_WIDTH', 4)  
-        self._list_hyp = getattr(config, 'JTTY_LIST_HYPOTHESES', 4)  
+        # планы суперпереходов для всех рангов лестницы    
+        self._plans = {1: (_PLAN1_END, _PLAN1_TONES),    
+                       2: (_PLAN2_END, _PLAN2_TONES),    
+                       4: (_PLAN4_END, _PLAN4_TONES)}    
+        self._tail_plans = {}                 # tail -> (end, tones)    
+        for L in COHERENT_LENGTHS:    
+            tail = N_DATA % L    
+            if tail and tail not in self._tail_plans:    
+                self._tail_plans[tail] = (    
+                    (_PLAN2_END, _PLAN2_TONES) if tail == 2    
+                    else (_PLAN1_END, _PLAN1_TONES) if tail == 1    
+                    else _build_plan(tail))    
+        self._list_width = getattr(config, 'JTTY_LIST_WIDTH', 4)    
+        self._list_hyp = getattr(config, 'JTTY_LIST_HYPOTHESES', 4)    
+        self._list_coh = getattr(config, 'JTTY_LIST_COHERENT', 4)  # legacy    
         self._decoder = getattr(config, 'JTTY_DECODER', 'wava')  
         # когерентная метрика: дераотация z к общей фазовой опоре (sample 0)  
         self._coh_metric = getattr(config, 'JTTY_COHERENT_METRIC', False)  
@@ -344,18 +348,19 @@ class JttyDecoder:
         return candidates    
   
     # -- list-декодер (порт jtty_tbcc_list_decoder.f90) ------------------------    
-    def _list_wava(self, sym_z, df=0.0):  
-        """List-WAVA по суперпереходам (векторизованная версия).  
-        P путей на состояние, когерентные метрики блоков по L символов,  
-        дедупликация по ключу (биты+origin).  
-        sym_z: (46,4) комплексные корреляции тонов.  
-        df — смещение частоты сигнала (fpk), нужно когерентной метрике.  
-        Возвращает список (metric, key) замкнутых кандидатов по убыванию.  
-        key: биты 0..45 — входное слово (по L бит на блок, MSB-first),  
-        биты 46..55 — origin (стартовое состояние)."""  
-        L = self._list_coh  
-        P = self._list_width  
-        H = self._list_hyp  
+    def _list_wava(self, sym_z, df=0.0, L=None):    
+        """List-WAVA по суперпереходам (векторизованная версия).    
+        L — coherent_block_length ранга (1/2/4); None — legacy JTTY_LIST_COHERENT.    
+        Два circular-прохода: после первого прогона identity сбрасывается    
+        (origin=state, биты=0), метрики сохраняются — как reset_frame_identity    
+        в референсе."""    
+        if L is None:    
+            L = self._list_coh    
+        plan_end, plan_tones = self._plans[L]    
+        tail = N_DATA % L    
+        tail_end, tail_tones = self._tail_plans.get(tail, (None, None))    
+        P = self._list_width    
+        H = self._list_hyp    
         nbr = 1 << L  
         nblocks = N_DATA // L                      # 11 при L=4  
         tail = N_DATA - nblocks * L                # 2 при L=4  
@@ -432,17 +437,24 @@ class JttyDecoder:
             new_k[ns2[take], rank[take]] = kf2[take]    
             return new_m, new_k    
   
-        # прогон по суперблокам  
-        for b in range(nblocks):  
-            metric, key = run_block(  
-                sym_z[b * L:(b + 1) * L],  
-                self._plan_end, self._plan_tones, L, b, metric, key)  
-  
-        # хвостовой блок (tail < L) — план _tail_*  
-        if tail:  
-            metric, key = run_block(  
-                sym_z[nblocks * L:],  
-                self._tail_end, self._tail_tones, tail, nblocks, metric, key)  
+        # circular-проходы: после первого прогона сбрасываем identity    
+        # (origin=state, data-биты=0), метрики survivors сохраняем —    
+        # второй прогон даёт путям замкнуться на своё истинное s0    
+        for _wrap in range(CIRCULAR_PASSES):    
+            if _wrap:    
+                # reset_frame_identity: ключ = origin только, биты чистые    
+                valid = np.isfinite(metric)    
+                key = np.where(valid,    
+                               (np.arange(NSTATES, dtype=np.int64)[:, None]    
+                                << N_DATA), -1)    
+            for b in range(nblocks):    
+                metric, key = run_block(    
+                    sym_z[b * L:(b + 1) * L],    
+                    plan_end, plan_tones, L, b, metric, key)    
+            if tail:    
+                metric, key = run_block(    
+                    sym_z[nblocks * L:],    
+                    tail_end, tail_tones, tail, nblocks, metric, key)    
   
         # замыкание: кандидат валиден, если origin == конечное состояние  
         closed = []  
@@ -568,6 +580,25 @@ class JttyDecoder:
             z[j] = tw @ seg    
         return z    
 
+    def _retune_data_zhalf(self, frame_raw, offset):    
+        """Полусимвольные энергии (46,4): |z_1st_half|^2 + |z_2nd_half|^2    
+        на сетке freqs+offset — аналог zhalf в референсе."""    
+        half = self.nsps // 2    
+        n = np.arange(half)    
+        tw = np.exp(-2j * np.pi *    
+                    (np.array(self.freqs) + offset)[:, None]    
+                    * n[None, :] / self.fs)            # (4, nsps/2)    
+        zh = np.empty((N_DATA, 4))    
+        base = N_SYNC * self.nsps    
+        for j in range(N_DATA):    
+            seg = frame_raw[base + j * self.nsps:    
+                            base + (j + 1) * self.nsps]    
+            zh[j] = (np.abs(tw @ seg[:half]) ** 2 +      
+                     np.abs(tw @ seg[half:]) ** 2)      
+        # _list_wava ожидает комплексные z и сам берёт |z|^2 —      
+        # отдаём sqrt(энергии), чтобы после abs^2 вышло ровно zh      
+        return np.sqrt(zh)      
+
     def _refine_start(self, start_smp, offset=0.0):    
         """Подстройка старта кадра с шагом 8 сэмплов в пределах ±hop    
         по энергии sync-шаблона (13 символов, ожидаемые тоны).    
@@ -640,11 +671,12 @@ class JttyDecoder:
                 'offset_ok': bool(ok),    
                 'frame_start': self._frame_start}    
 
-    def _list_bits(self, key):  
+    def _list_bits(self, key, L=None): 
         """Распаковать packed-ключ в 46 бит для _crc12/_unpack_text5.  
         Ветка w блока b занимает биты b*L..b*L+L-1, внутри ветки MSB-first:  
         бит в момент i = (w >> (L-1-i)) & 1."""  
-        L = self._list_coh  
+        if L is None:    
+            L = self._list_coh 
         nblocks = N_DATA // L  
         tail = N_DATA % L  
         bits = np.zeros(N_DATA, dtype=np.int8)  
@@ -672,29 +704,49 @@ class JttyDecoder:
         """Декодировать один захваченный кадр (WAVA/list + CRC -> _out).    
         Вызывается из worker-потока; при переполнении _frame_q —    
         синхронно из process() (офлайн-режим, кадры не теряются)."""    
-        data_e, snr_db, sync_score, frame_start, df = item    
-        try:    
-            text = ''    
-            if self._decoder == 'list':          
-                cands = [(m, self._list_bits(k))        
-                         for m, k in self._list_wava(data_e, df)]        
-            else:        
-                cands = self._wava(data_e)        
-            for _, bits in cands:    
-                if self._crc12(bits):    
-                    text = self._unpack_text5(bits)    
-                    break    
-            if not text:      
-                # CRC не сошёлся — просим process откатить пометку до      
-                # старта кадра (границу меняет только DSP-поток,      
-                # иначе гонка: worker откатывает после того, как      
-                # process уже пропустил соседние позиции)      
-                self._out.append((None, frame_start))      
-                logger.emit("JTTY_CRC_FAIL", sync=sync_score,      
-                            snr=snr_db)      
-                return      
-            logger.emit("JTTY_DECODE", text=text, sync=sync_score,      
-                        snr=snr_db, decoder=self._decoder)      
+        data_e, snr_db, sync_score, frame_start, df, zhalf = item      
+        try:      
+            text = ''      
+            rung = 0    
+            if self._decoder == 'list':    
+                # лестница как в референсе: L=1 -> L=2 -> L=4 -> half.    
+                # CRC проверяется на каждом ранге — первый успех стопит.    
+                for rung, L in enumerate(COHERENT_LENGTHS, start=1):    
+                    cands = [(m, self._list_bits(k, L))    
+                             for m, k in self._list_wava(data_e, df, L)]    
+                    for _, bits in cands:    
+                        if self._crc12(bits):    
+                            text = self._unpack_text5(bits)    
+                            break    
+                    if text:    
+                        break    
+                if not text and zhalf is not None:    
+                    # fallback: полусимвольные энергии, L=1    
+                    rung = 4    
+                    cands = [(m, self._list_bits(k, 1))    
+                             for m, k in self._list_wava(zhalf, df, 1)]    
+                    for _, bits in cands:    
+                        if self._crc12(bits):    
+                            text = self._unpack_text5(bits)    
+                            break    
+            else:          
+                cands = self._wava(data_e)          
+                for _, bits in cands:      
+                    if self._crc12(bits):      
+                        text = self._unpack_text5(bits)      
+                        break      
+            if not text:        
+                # CRC не сошёлся — просим process откатить пометку до        
+                # старта кадра (границу меняет только DSP-поток,        
+                # иначе гонка: worker откатывает после того, как        
+                # process уже пропустил соседние позиции)        
+                self._out.append((None, frame_start))        
+                logger.emit("JTTY_CRC_FAIL", sync=sync_score,        
+                            snr=snr_db, rung=rung)        
+                return        
+            logger.emit("JTTY_DECODE", text=text, sync=sync_score,        
+                        snr=snr_db, decoder=self._decoder,      
+                        rung=rung, half=(rung == 4))        
             self._out.append((text, frame_start))      
         except Exception as e:    
             logger.emit("DECODER_ERROR", mode='JTTY', details=repr(e))    
@@ -866,9 +918,13 @@ class JttyDecoder:
         # кадр -> worker; при переполнении очереди кадр отбрасывается,  
         # а не копит отставание от реального времени  
         try:  
-            self._frame_q.put_nowait(        
-                (data_z, self.snr_db, self.sync_score,        
-                 self._frame_start, df)) 
+            # полусимвольные метрики для fallback-ранга — только если    
+            # есть выровненный frame_raw (иначе None, fallback пропустится)    
+            zhalf = (self._retune_data_zhalf(frame_raw, use_off)    
+                     if frame_raw is not None else None)    
+            self._frame_q.put_nowait(          
+                (data_z, self.snr_db, self.sync_score,          
+                 self._frame_start, df, zhalf))   
             # помечаем весь кадр СРАЗУ — иначе sync на соседних позициях  
             # (3-4 хита на кадр) поставит дубли в очередь до того, как  
             # worker успеет декодировать и пометить _last_frame_end  
@@ -879,9 +935,11 @@ class JttyDecoder:
             # В реальном времени ветка почти недостижима (worker успевает).    
             self._last_frame_end = self._frame_start + 4 * N_SYM      
             logger.emit("JTTY_QUEUE_FULL", sync=self.sync_score)      
-            self._decode_frame(        
-                (data_z, self.snr_db, self.sync_score,        
-                 self._frame_start, df))  
+            zhalf = (self._retune_data_zhalf(frame_raw, use_off)    
+                     if frame_raw is not None else None)    
+            self._decode_frame(          
+                (data_z, self.snr_db, self.sync_score,          
+                 self._frame_start, df, zhalf))    
         return self._pop_out()  
   
     def _pop_out(self):    
