@@ -568,26 +568,30 @@ class JttyDecoder:
             z[j] = tw @ seg    
         return z    
 
-    def _refine_start(self, start_smp, offset=0.0):  
-        """Подстройка старта кадра с шагом 8 сэмплов в пределах ±hop/2  
-        по энергии sync-шаблона (13 символов, ожидаемые тоны).  
-        Возвращает (start_smp, frame_raw) или (start_smp, None)."""  
-        n = np.arange(self.nsps)  
-        t = np.array(SYNC)  
-        tw = np.exp(-2j * np.pi *  
-                    (np.array(self.freqs)[t] + offset)[:, None]  
-                    * n[None, :] / self.fs)               # (13, nsps)  
-        half = self.hop // 2  
-        best_s, best_e, best_raw = start_smp, -1.0, None  
-        for d in range(-half, half + 1, 8):  
-            raw = self._raw_copy(start_smp + d, N_SYM * self.nsps)  
-            if raw is None:  
-                continue  
-            segs = raw[:N_SYNC * self.nsps].reshape(N_SYNC, self.nsps)  
-            e = float(np.sum(np.abs(np.einsum('jn,jn->j', tw, segs)) ** 2))  
-            if e > best_e:  
-                best_s, best_e, best_raw = start_smp + d, e, raw  
-        return best_s, best_raw  
+    def _refine_start(self, start_smp, offset=0.0):    
+        """Подстройка старта кадра с шагом 8 сэмплов в пределах ±hop    
+        по энергии sync-шаблона (13 символов, ожидаемые тоны).    
+        Возвращает (start_smp, frame_raw, clipped): clipped=True —    
+        максимум на краю диапазона, истинный сдвиг за его пределами."""    
+        n = np.arange(self.nsps)    
+        t = np.array(SYNC)    
+        tw = np.exp(-2j * np.pi *    
+                    (np.array(self.freqs)[t] + offset)[:, None]    
+                    * n[None, :] / self.fs)               # (13, nsps)    
+        lim = self.hop                                  # ±128 сэмплов    
+        best_s, best_e, best_raw = start_smp, -1.0, None    
+        best_d = 0    
+        for d in range(-lim, lim + 1, 8):    
+            raw = self._raw_copy(start_smp + d, N_SYM * self.nsps)    
+            if raw is None:    
+                continue    
+            segs = raw[:N_SYNC * self.nsps].reshape(N_SYNC, self.nsps)    
+            e = float(np.sum(np.abs(np.einsum('jn,jn->j', tw, segs)) ** 2))    
+            if e > best_e:    
+                best_s, best_e, best_raw = start_smp + d, e, raw    
+                best_d = d    
+        clipped = abs(best_d) == lim    
+        return best_s, best_raw, clipped    
 
     # -- probe-режим (автодетектор): sync + offset без WAVA/CRC --------------    
     def probe(self, block):    
@@ -763,20 +767,22 @@ class JttyDecoder:
         else:          
             offset, ok, boundary, ratio = self._est_offset(frame_raw)          
             offset_valid = bool(ok)        
-            use_off = offset if (ok and abs(offset) > 1.5) else 0.0  
-            # точный старт по сэмплам (после оценки частоты)  
-            fine_smp, fine_raw = self._refine_start(frame_start_smp, use_off)  
-            if fine_raw is not None:  
-                frame_raw = fine_raw  
-                # повторная оценка offset на выровненном кадре  
-                offset, ok, boundary, ratio = self._est_offset(frame_raw)  
-                offset_valid = bool(ok)  
-                use_off = offset if (ok and abs(offset) > 1.5) else 0.0  
-            logger.emit("JTTY_OFFSET", offset=round(offset, 2),          
-                        ok=bool(ok), boundary=bool(boundary),          
-                        peak_ratio=round(ratio, 2),          
-                        pos=self._frame_start,  
-                        fine=fine_smp - frame_start_smp)          
+            use_off = offset if (ok and abs(offset) > 1.5) else 0.0    
+            # точный старт по сэмплам (после оценки частоты)    
+            fine_smp, fine_raw, clipped = self._refine_start(    
+                frame_start_smp, use_off)    
+            if fine_raw is not None:    
+                frame_raw = fine_raw    
+                # повторная оценка offset на выровненном кадре    
+                offset, ok, boundary, ratio = self._est_offset(frame_raw)    
+                offset_valid = bool(ok)    
+                use_off = offset if (ok and abs(offset) > 1.5) else 0.0    
+            logger.emit("JTTY_OFFSET", offset=round(offset, 2),            
+                        ok=bool(ok), boundary=bool(boundary),            
+                        peak_ratio=round(ratio, 2),            
+                        pos=self._frame_start,    
+                        fine=fine_smp - frame_start_smp,    
+                        fine_clipped=bool(clipped))            
             # data-метрики ВСЕГДА из raw от уточнённого старта:  
             # q[i+4j] привязаны к сетке hop и сдвинуты до ±hop/2  
             data_z_new = self._retune_data_z(frame_raw, use_off)            
