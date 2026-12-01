@@ -589,3 +589,35 @@ n_outputs=3 в decode-режиме.
 на jtty_off-50.wav; decode-режим без регрессии (n_outputs=3).  
 
 
+158eac1 — JTTY: fixed-режим end-to-end, WAV_EOF и чистое завершение  
+  
+Проблема: приложение декодировало все кадры, но зависало после  
+окончания WAV — DSP-цикл вечно ждал блоки, которых больше не будет.  
+  
+Что сделано:  
+- audio/audio_source.py: sentinel AUDIO_EOF в очереди после конца  
+  WAV; range() исправлен на len(mono) — последний неполный блок  
+  дополняется нулями, а не теряется.  
+- JTTY_receiver.py: DspWorker.run() выходит по AUDIO_EOF  
+  (DSP_WAV_EOF), перед выходом добирает хвост через  
+  fixed_dec.flush(); UI.poll() останавливает mainloop, когда  
+  worker завершился; finally в main() — worker.join(timeout=3)  
+  до закрытия декодеров; прогрев numba-JIT при старте  
+  (холостой JttyStreamDecoder на 5 с нулей).  
+- decoders/jtty_stream.py: try/except вокруг feed()/flush() в  
+  _work — исключение логируется (JTTY_WORKER_ERR) и не убивает  
+  worker; _flushed.set() в finally — flush() не виснет при  
+  падении; _submit() ранний выход после _flushed/_closed;  
+  close() — put_nowait(None) с освобождением места при Full  
+  (блокирующий put мог зависнуть, если worker мёртв и очередь  
+  полна); flush() — ранний выход при мёртвом worker'е.  
+- config.py: FIXED_MODE=True — autodetect/пробники отключены  
+  (fft-пробники перегружали CPU: AUDIO_DROP, подвисание UI).  
+  
+Проверка: python JTTY_receiver.py --wav tools/jtty_off-50.wav —  
+AUDIO_OPENED -> 3x JTTY_DECODE (RU0AOG/B TEST, df=-50) ->  
+AUDIO_EOF -> DSP_WAV_EOF -> чистое завершение без зависания.  
+Пауза ~1 с перед выходом — flush() ждёт догон worker'а,  
+ожидаемо для асинхронной модели.  
+
+

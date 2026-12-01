@@ -619,3 +619,13 @@ goertzel-движок заморожен в состоянии bc6ea73, баги
   привязку frame_start к origin_sample;  
 - close() идемпотентен, блокирует до завершения worker'а.  
 
+Контракт завершения WAV: AudioSource кладёт AUDIO_EOF в очередь  
+после последнего блока; потребитель обязан выйти по sentinel'у,  
+а не по timeout. Перед выходом — flush() декодера (барьер  
+worker'а), иначе хвостовые декоды теряются.  
+  
+FIXED_MODE=True: probe_mgr=None, сканер только для отображения,  
+один fixed_dec на FIXED_JTTY_F0. Autodetect-ветка (SignalManager  
++ JttyProbeManager) сохранена, но на слабом CPU с fft-движком  
+не вытягивает — возврат через FIXED_MODE=False.  
+
