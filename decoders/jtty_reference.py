@@ -382,8 +382,13 @@ def unpack_payload(payload34):
   
 # --- jtty_decode.f90: главная процедура ----------------------------------------  
 class JttyReference:  
-    def __init__(self, f0=953.125, ftol=100.0, smin=3.0, input_fs=16000):  
-        self.f0, self.ftol, self.smin = f0, ftol, smin  
+    def __init__(self, f0=953.125, ftol=100.0, smin=3.0, input_fs=16000,      
+                 strict=False, top_k=3, soft_min=0.45, verbose=False):      
+        self.f0, self.ftol, self.smin = f0, ftol, smin      
+        self.strict = strict      
+        self.top_k = top_k    
+        self.soft_min = soft_min    
+        self.verbose = verbose    
         self.input_fs = input_fs  
         frac = Fraction(FS_REF / input_fs).limit_denominator(1000)  
         self._rs_up, self._rs_down = frac.numerator, frac.denominator  
@@ -405,10 +410,17 @@ class JttyReference:
         return np.clip(x, -32768, 32767).astype(np.int16)  
   
     # -- один чанк int16 @12k -> dict --  
-    def decode_chunk(self, iwave, f0=None, ftol=None, smin=None):  
-        f0 = self.f0 if f0 is None else f0  
-        ftol = self.ftol if ftol is None else ftol  
-        smin = self.smin if smin is None else smin  
+    def decode_chunk(self, iwave, f0=None, ftol=None, smin=None,      
+                     strict=None, top_k=None, soft_min=None):      
+        """strict=True — бит-в-бит референс: один кандидат, гейт nsync>6.      
+        strict=False — топ-K кандидатов + интерполяция f + мягкий гейт.      
+        None — наследовать настройки объекта."""      
+        f0 = self.f0 if f0 is None else f0      
+        ftol = self.ftol if ftol is None else ftol      
+        smin = self.smin if smin is None else smin      
+        strict = self.strict if strict is None else strict    
+        top_k = self.top_k if top_k is None else top_k    
+        soft_min = self.soft_min if soft_min is None else soft_min    
         res = dict(success=False, text='', xdt=0.0, f1=0.0, snr=-99.0,  
                    nsync=0, eom=False, zsym=None, zhalf=None, s0=None,  
                    tbcc=None)  
@@ -428,64 +440,97 @@ class JttyReference:
         # --- sync-поиск: matched filter + FFT ---  
         ja = max(3, int((f0 - ftol) / df2))  
         jb = min(NH2 - 2, int((f0 + ftol) / df2))  
-        sbest = 0.0; fbest = 0.0; xdtbest = 0.0; s0 = None  
-        n13 = 13 * NSS  
+        n13 = 13 * NSS    
         # Референс ищет в первой четверти кадра (nframe6/4), т.к. чанк    
         # выровнен по слоту. У нас окно свободное — ищем по всему чанку,    
         # куда помещается полный кадр (sync + 46 символов данных).    
         i0_max = max(0, nchunk6 - nframe6)    
+        # Топ-K гипотез (i0, j): strict-режим использует только лучшую.    
+        # Локальный максимум: пик должен быть >= соседей по i0 (шаг 12)    
+        # — иначе один кадр даст десятки дублей вокруг истинного пика.    
+        cand = []                       # (spk, i0, j, s)    
+        prev_spk = {}                   # sm-пики предыдущей позиции i0    
         for i0 in range(0, i0_max + 1, 12):    
             c = np.zeros(NFFT, dtype=np.complex128)    
             c[:n13] = np.conj(self.csync) * c0[i0:i0 + n13]    
-            C = np.fft.fft(c)  
-            s = np.abs(C[:NH2 + 1]) ** 2  
-            sm = np.zeros(NH2 + 1)  
-            j0, j1 = ja, jb  
-            sm[j0:j1 + 1] = (s[j0-2:j1-1] + 2*s[j0-1:j1] + 3*s[j0:j1+1]  
-                             + 2*s[j0+1:j1+2] + s[j0+2:j1+3])  
-            j = j0 + int(np.argmax(sm[j0:j1 + 1]))  
-            spk = sm[j]  
-            if spk > sbest:  
-                s0 = s; sbest = spk; fbest = j * df2; xdtbest = i0 * dt  
-        res['s0'] = s0  
-        xdt, f1 = xdtbest, fbest  
-        res['xdt'], res['f1'] = xdt, f1  
-  
-        # --- сдвиг на -f1, верификация sync ---  
-        c1 = twkfreq(c0[:nchunk6], -f1)  
-        pt = pa = 0.0  
-        irx = [-1] * 13          # незаполненные = -1 (не совпадут с is13)  
-        for j in range(13):  
-            i0 = nint(xdt / dt) + j * NSS  
-            if i0 + NSS > nchunk6:  
-                break  
-            pow4 = np.abs(np.conj(self.ctones).T @ c1[i0:i0 + NSS]) ** 2  
-            irx[j] = int(np.argmax(pow4))  
-            pt += pow4[IS13[j]]  
-            pa += pow4.sum()  
-        nsync = sum(1 for j in range(13) if irx[j] == IS13[j])  
-        pn = (pa - pt) / 3.0  
-        ssnr = db(pt / pn) if pn > 0 else -99.0  
-        res['snr'], res['nsync'] = ssnr, nsync  
-        if not (nsync > 6 and ssnr > smin):  
-            return res  
-  
-        # --- коррелятор данных ---  
-        pstart = nint(xdt / dt) + 13 * NSS  
-        zsym, zhalf = correlate_payload(c1, pstart)  
-        res['zsym'], res['zhalf'] = zsym, zhalf  
-  
-        # --- jtty_tbcc_decode: лестница list-WAVA L=1/2/4 + half-symbol ---  
-        payload, ok, tbcc_res = jtty_tbcc_decode(zsym, zhalf)  
-        res['tbcc'] = tbcc_res  
-        if not ok:  
-            return res  
-        text, eom, valid = unpack_payload(payload)  
-        res['eom'] = eom  
-        if valid:  
-            res['success'] = True  
-            res['text'] = text  
-        return res  
+            C = np.fft.fft(c)    
+            s = np.abs(C[:NH2 + 1]) ** 2    
+            sm = np.zeros(NH2 + 1)    
+            j0, j1 = ja, jb    
+            sm[j0:j1 + 1] = (s[j0-2:j1-1] + 2*s[j0-1:j1] + 3*s[j0:j1+1]    
+                             + 2*s[j0+1:j1+2] + s[j0+2:j1+3])    
+            j = j0 + int(np.argmax(sm[j0:j1 + 1]))    
+            spk = sm[j]    
+            cand.append((spk, i0, j, s))    
+            prev_spk[i0] = spk    
+        # оставляем локальные максимумы по времени и топ-K по высоте    
+        loc = [c for c in cand    
+               if c[0] >= prev_spk.get(c[1] - 12, -1)    
+               and c[0] >= prev_spk.get(c[1] + 12, -1)]    
+        if not loc:    
+            loc = cand    
+        loc.sort(key=lambda c: -c[0])    
+        cand = loc[:top_k] if not strict else loc[:1]    
+        res['s0'] = cand[0][3] if cand else None    
+    
+        # --- перебор гипотез: верификация -> коррелятор -> FEC ---    
+        for spk, i0best, jbest, s in cand:    
+            xdt = i0best * dt    
+            f1 = jbest * df2    
+            # параболическая интерполяция частоты по sm[j-1..j+1]    
+            if not strict and ja < jbest < jb:    
+                sm_j = (s[jbest-2] + 2*s[jbest-1] + 3*s[jbest]    
+                        + 2*s[jbest+1] + s[jbest+2])    
+                sm_m = (s[jbest-3] + 2*s[jbest-2] + 3*s[jbest-1]    
+                        + 2*s[jbest] + s[jbest+1])    
+                sm_p = (s[jbest-1] + 2*s[jbest] + 3*s[jbest+1]    
+                        + 2*s[jbest+2] + s[jbest+3])    
+                denom = sm_m - 2*sm_j + sm_p    
+                if denom < 0:    
+                    f1 += 0.5 * (sm_m - sm_p) / denom * df2    
+            res['xdt'], res['f1'] = xdt, f1    
+    
+            c1 = twkfreq(c0[:nchunk6], -f1)    
+            pt = pa = 0.0    
+            irx = [-1] * 13    
+            for j in range(13):    
+                i0 = nint(xdt / dt) + j * NSS    
+                if i0 + NSS > nchunk6:    
+                    break    
+                pow4 = np.abs(np.conj(self.ctones).T @ c1[i0:i0 + NSS]) ** 2    
+                irx[j] = int(np.argmax(pow4))    
+                pt += pow4[IS13[j]]    
+                pa += pow4.sum()    
+            nsync = sum(1 for j in range(13) if irx[j] == IS13[j])    
+            pn = (pa - pt) / 3.0    
+            ssnr = db(pt / pn) if pn > 0 else -99.0    
+            res['snr'], res['nsync'] = ssnr, nsync    
+    
+            if strict:    
+                gate = nsync > 6 and ssnr > smin    
+            else:    
+                # мягкий гейт: доля энергии на ожидаемых sync-тонах    
+                soft = pt / pa if pa > 0 else 0.0    
+                gate = (nsync > 6 and ssnr > smin) or \
+                       (soft > soft_min and ssnr > smin - 3.0)    
+            if not gate:    
+                continue    
+    
+            pstart = nint(xdt / dt) + 13 * NSS    
+            zsym, zhalf = correlate_payload(c1, pstart)    
+            res['zsym'], res['zhalf'] = zsym, zhalf    
+    
+            payload, ok, tbcc_res = jtty_tbcc_decode(zsym, zhalf)    
+            res['tbcc'] = tbcc_res    
+            if not ok:    
+                continue    
+            text, eom, valid = unpack_payload(payload)    
+            res['eom'] = eom    
+            if valid:    
+                res['success'] = True    
+                res['text'] = text    
+                return res    
+        return res    
   
     # -- потоковый вход: скользящее окно --  
     def feed(self, block):  
@@ -497,7 +542,11 @@ class JttyReference:
         while self._next_win + win <= self._buf_start + len(self._buf):  
             off = self._next_win - self._buf_start  
             chunk = self._to_ref(self._buf[off:off + win])  
-            r = self.decode_chunk(chunk)  
+            r = self.decode_chunk(chunk, strict=self.strict,    
+                                  top_k=self.top_k, soft_min=self.soft_min)    
+            if self.verbose:    
+                print(f'  win @{self._next_win/self.input_fs:6.2f}s '    
+                      f'nsync={r["nsync"]} snr={r["snr"]:.1f}', flush=True)    
             if r['success']:  
                 key = self._next_win + int(r['xdt'] * self.input_fs)  
                 if all(abs(key - p) > self.input_fs for p in self._seen):  
@@ -513,29 +562,37 @@ class JttyReference:
             self._buf_start += drop    
         return out    
     
-    def flush(self):    
-        """Докормить нулями, чтобы прогнать оставшиеся неполные окна.    
-        Вызывать в конце потока/файла — иначе кадры в хвосте теряются."""    
-        win = int(self.chunk_s * self.input_fs)    
-        hop = int(self.hop_s * self.input_fs)    
-        # сколько сэмплов не хватает, чтобы последнее окно стало полным    
-        tail_end = self._buf_start + len(self._buf)    
-        need = self._next_win + win - tail_end    
-        if need <= 0:    
-            return []    
-        return self.feed(np.zeros(need, dtype=np.float32))    
+    def flush(self):        
+        """Докормить нулями до конца последнего окна — один вызов feed."""        
+        win = int(self.chunk_s * self.input_fs)        
+        tail_end = self._buf_start + len(self._buf)        
+        need = self._next_win + win - tail_end        
+        if need <= 0:        
+            return []        
+        return self.feed(np.zeros(need, dtype=np.float32))        
   
   
-if __name__ == '__main__':  
-    import sys  
-    from scipy.io import wavfile  
-    fs, data = wavfile.read(sys.argv[1])  
-    if data.ndim > 1:  
-        data = data[:, 0]  
-    x = data.astype(np.float32)  
-    if data.dtype == np.int16:  
-        x /= 32767.0  
-    ref = JttyReference(input_fs=fs)    
+if __name__ == '__main__':    
+    import sys    
+    from scipy.io import wavfile    
+    strict = '--strict' in sys.argv      
+    verbose = '-v' in sys.argv or '--verbose' in sys.argv    
+    top_k = 3    
+    for a in sys.argv[1:]:    
+        if a.startswith('--topk='):    
+            top_k = int(a.split('=', 1)[1])    
+    argv = [a for a in sys.argv[1:]    
+            if not a.startswith('--') and a != '-v']      
+    fs, data = wavfile.read(argv[0])    
+    if data.ndim > 1:    
+        data = data[:, 0]    
+    x = data.astype(np.float32)    
+    if data.dtype == np.int16:    
+        x /= 32767.0    
+    # по умолчанию — расширенный режим (top-K + мягкий гейт);    
+    # --strict для сверки с чистым референсом    
+    ref = JttyReference(input_fs=fs, strict=strict,    
+                        top_k=top_k, verbose=verbose)        
     for i in range(0, len(x), 8192):      
         for r in ref.feed(x[i:i + 8192]):      
             print(f"t={r['sample_index']/fs:7.2f}s f1={r['f1']:8.2f}Hz "    
