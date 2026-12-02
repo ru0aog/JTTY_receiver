@@ -1,11 +1,14 @@
 # scanner/jtty_scan_proc.py — worker-процесс полосового JTTY-сканера.  
 # Запускается через multiprocessing (spawn на Windows): вся NumPy/Numba-  
 # нагрузка в отдельном адресном пространстве, GIL с DSP/UI не делится.  
-# IPC-контракт:  
-#   in_q  <- (seg_float32, t0_abs)  снимок аудио + абс. время начала, сек  
-#          None                     poison pill — завершение  
-#   out_q -> ('scan_result', confirmed, visible, last_hit_abs)  
-#          ('error', repr_str)  
+# IPC-контракт:    
+#   in_q  <- {'type':'scan', 't_abs':int64, 'iwave':int16}    
+#            t_abs — монотонный счётчик сэмплов @cfg['FS'] начала снимка    
+#            None                     poison pill — завершение    
+#   out_q -> ('scan_result', confirmed, visible, last_hit_abs)    
+#            visible = [(f, last_hit_abs)] — per-frequency heartbeat    
+#          ('error', repr_str)    
+# Временная шкала внутри — секунды: t_abs / FS + i0 / FS6.    
 # Один пакет scan_result на один скан — порядок событий детерминирован.  
 import numpy as np  
 from scipy.signal import resample_poly  
@@ -17,17 +20,22 @@ from scanner.jtty_scan_lib import (FS_REF, FS6, DF2,
                                   _HAVE_NUMBA)  
   
   
-def _warmup(csync, ja, jb, i0_step, thr_db, max_peaks):  
-    """Прогрев Numba в дочернем процессе: JIT-компиляция не должна  
-    попадать в первый реальный скан. cache=True отработает с диска."""  
-    if not _HAVE_NUMBA:  
-        return  
-    try:  
-        c0 = np.zeros(8192, dtype=np.complex64)  
-        scan_chunk(c0, 4096, csync, ja, jb, i0_step, thr_db,  
-                   max_peaks=max_peaks)  
-    except Exception:  
-        pass  
+def _warmup(out_q):    
+    """Прогрев Numba в дочернем процессе: JIT-компиляция не должна    
+    попадать в первый реальный скан. cache=True отработает с диска.    
+    Вызываем _nms_rows напрямую с реальной сигнатурой (rows, cols, h,    
+    bounds) — scan_chunk на нулях может не дойти до ядра."""    
+    if not _HAVE_NUMBA:    
+        return    
+    try:    
+        from scanner.jtty_scan_lib import _nms_rows    
+        rows = np.array([[0, 1], [0, 1]], dtype=np.int64)    
+        cols = np.array([[0, 1], [0, 1]], dtype=np.int64)    
+        h = np.array([1.0, 2.0])    
+        bounds = np.array([0, 1, 2], dtype=np.int64)    
+        _nms_rows(rows, cols, h, bounds)    
+    except Exception as e:    
+        out_q.put(('error', f'warmup: {e!r}'))    
   
   
 def scan_proc_main(in_q, out_q, cfg):  
@@ -39,12 +47,14 @@ def scan_proc_main(in_q, out_q, cfg):
     thr_db = cfg['SCAN_THR_DB']  
     max_peaks = cfg['SCAN_MAX_PEAKS']  
     min_hits = cfg['SCAN_MIN_HITS']  
-    lost_s = cfg['SCAN_LOST_S']  
-    keep_s = cfg['SCAN_HITS_KEEP_S']  
-    fs = cfg['FS']  
-    frac = Fraction(FS_REF / fs).limit_denominator(1000)  
-  
-    _warmup(csync, ja, jb, i0_step, thr_db, max_peaks)  
+    lost_s = cfg['SCAN_LOST_S']    
+    keep_s = cfg['SCAN_HITS_KEEP_S']    
+    dedup_dt = cfg['SCAN_DEDUP_DT']          # сек, допуск по времени    
+    dedup_df = cfg['SCAN_DEDUP_DF']          # Гц, допуск по частоте    
+    fs = cfg['FS']    
+    frac = Fraction(FS_REF / fs).limit_denominator(1000)    
+    
+    _warmup(out_q)    
   
     hits = []                                 # (t_abs, f, pk_db)    
     # дедуп-индекс: ключ (f_округл, t_округл) -> True. Допуски дедупа    
@@ -55,15 +65,17 @@ def scan_proc_main(in_q, out_q, cfg):
         item = in_q.get()                     # блокирующе — CPU не жрём    
         if item is None:                      # poison pill    
             return    
-        seg, t0_abs = item  
-        try:  
-            if len(seg) < fs:                    # <1 с аудио — скан бессмыслен  
-                continue  
-            # seg — float32 нормализованный [-1,1] @fs (формат RingBuffer).  
-            # Если кольцо хранит int16-шкалу — убрать *32767 ниже.  
-            x = resample_poly(seg.astype(np.float64),  
-                              frac.numerator, frac.denominator)  
-            iwave = np.clip(x * 32767.0, -32768, 32767).astype(np.int16)    
+        if not isinstance(item, dict) or item.get('type') != 'scan':    
+            out_q.put(('error', f'bad packet: {type(item)}'))    
+            continue    
+        iwave_in = item['iwave']               # int16 @fs    
+        t0_abs = item['t_abs'] / fs            # сэмплы -> секунды    
+        try:    
+            if len(iwave_in) < fs:               # <1 с аудио — скан бессмыслен    
+                continue    
+            x = resample_poly(iwave_in.astype(np.float64),    
+                              frac.numerator, frac.denominator)    
+            iwave = np.clip(x, -32768, 32767).astype(np.int16)    
             c0 = ana64a(iwave)    
             n6 = len(iwave) // 2    
             c0[n6:] = 0.0    
@@ -75,13 +87,14 @@ def scan_proc_main(in_q, out_q, cfg):
                 t = t0_abs + i0 / FS6         # абс. шкала — монотонная    
                 f = j * DF2    
                 # дедуп перекрывающихся окон: (f, t_abs) с допусками    
-                # ±3 Гц / ±1 с — проверяем соседние ячейки сетки 6Гц×2с    
-                kt, kf = int(t / 2.0), int(f / 6.0)    
-                dup = False    
-                for dt in (-1, 0, 1):    
-                    for df in (-1, 0, 1):    
-                        for ht, hf in dedup.get((kt + dt, kf + df), ()):    
-                            if abs(t - ht) < 1.0 and abs(f - hf) < 3.0:    
+                # из cfg. Сетка ячеек = 2×допуск — проверка 3×3 соседних    
+                # покрывает все пары в пределах допуска.    
+                kt, kf = int(t / (2 * dedup_dt)), int(f / (2 * dedup_df))    
+                dup = False      
+                for dt in (-1, 0, 1):      
+                    for df in (-1, 0, 1):      
+                        for ht, hf in dedup.get((kt + dt, kf + df), ()):      
+                            if abs(t - ht) < dedup_dt and abs(f - hf) < dedup_df:     
                                 dup = True    
                                 break    
                         if dup:    
@@ -97,9 +110,10 @@ def scan_proc_main(in_q, out_q, cfg):
             hits = [h for h in hits if h[0] > cut]    
             # пересборка dedup-индекса по живым hits — дешевле, чем    
             # точечное удаление; раз в скан, O(len(hits))    
-            dedup = {}    
-            for ht, hf, _ in hits:    
-                dedup.setdefault((int(ht / 2.0), int(hf / 6.0)),    
+            dedup = {}      
+            for ht, hf, _ in hits:      
+                dedup.setdefault((int(ht / (2 * dedup_dt)),    
+                                  int(hf / (2 * dedup_df))),    
                                  []).append((ht, hf))    
   
             confirmed = confirm_periodic(hits, min_hits=min_hits)  

@@ -39,14 +39,22 @@ class JttyBandScanner:
     def is_alive(self):  
         return self._proc.is_alive()  
   
-    def stop(self):  
-        """Полный shutdown: poison pill -> join -> terminate -> закрытие  
-        mp-очередей. Идемпотентен."""  
-        try:  
-            self.in_q.put_nowait(None)          # poison pill  
-        except Exception:  
-            pass  
-        self._proc.join(timeout=3.0)  
+    def stop(self):    
+        """Полный shutdown: poison pill -> join -> terminate -> закрытие    
+        mp-очередей. Идемпотентен."""    
+        try:    
+            self.in_q.put_nowait(None)          # poison pill    
+        except queue.Full:    
+            # очередь полна — освобождаем слот, иначе процесс    
+            # никогда не получит None и уйдёт в terminate    
+            try:    
+                self.in_q.get_nowait()    
+                self.in_q.put_nowait(None)    
+            except Exception:    
+                pass    
+        except Exception:    
+            pass    
+        self._proc.join(timeout=3.0)    
         if self._proc.is_alive():  
             self._proc.terminate()  
             self._proc.join(timeout=2.0)  
@@ -56,3 +64,7 @@ class JttyBandScanner:
                 q.close()  
             except Exception:  
                 pass
+            
+    def join(self, timeout=None):    
+        """Совместимость со старым контрактом: join уже внутри stop()."""    
+        self._proc.join(timeout=timeout)
