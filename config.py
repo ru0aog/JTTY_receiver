@@ -158,8 +158,18 @@ JTTY_PROBE_MAX_BW = 400.0      # гейт полосы для JTTY-пробни�
 JTTY_PROBE_MIN_SNR = 20.0      # fft: не назначать пробник на треки слабее, дБ;    
                                # шумовые треки snr 13-19 съедали все слоты    
                                # (в логе JTTY_PROBE_ASSIGN на snr 18-21)    
-MAX_JTTY_DECODERS = 3          # бюджет полных JTTY-декодеров (worker-потоки)    
+MAX_JTTY_DECODERS = 3          # бюджет полных JTTY-декодеров (worker-потоки)  
+JTTY_ONLY = True               # только JTTY: CW/RTTY-декодеры не создаются;    
+                               # classify работает (нужен для JTTY-пробников),    
+                               # треки остаются для UI и probe-назначения    
                                # общий для трековых и сканерных    
+JTTY_TRACKER = False           # False: трекер/classify/probe отключены —    
+                               # единственный источник детекции band-сканер.    
+                               # На живом входе трекер создаёт сотни шумовых    
+                               # треков (SNR ~13 дБ по всей полосе) и грузит    
+                               # DSP-поток (AUDIO_DROP сериями).    
+                               # True — старый конвейер Scanner->SignalManager    
+                               # ->classify->probe работает параллельно.    
 JTTY_DECODER_GRACE_S = 15.0    # декодер живёт после TRACK_LOST, ждёт пересоздания    
   
 # --- JTTY BAND SCANNER (фоновый поток, tools/jtty_sync_scan) ----------------    
@@ -194,7 +204,7 @@ LOG_LEVEL         = "INFO"
 PEAK_MAX_BW_HZ    = 500        # области шире — не сигнал (поднятый фон, перегруз)  
 
 # --- FIXED CHANNEL (отладка без автопоиска) ----------------------------------  
-FIXED_MODE        = True       # True — один канал на FIXED_FREQ, сканер off  
+FIXED_MODE        = False      # True — один канал на FIXED_FREQ, сканер off  
 
 FIXED_FREQ        = 1000.0     # центральная частота канала, Гц  
 FIXED_MARK        = 1090.0     # измеренный верхний тон, Гц  

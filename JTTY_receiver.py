@@ -180,132 +180,136 @@ class DspWorker(threading.Thread):
                         self.fixed_text[-60:])])  
                     continue  
   
-                tracks = self.manager.update(cands)  
-                live = {t.id for t in tracks}  
-                now_s = blk.sample_start / config.FS   # единая шкала  
-                self._classified &= live  
-                # TRACK_LOST: освободить пробники умерших JTTY-треков  
-                for tid in self._jtty_tracks - live:  
-                    self.probe_mgr.release_track(tid)  
-                self._jtty_tracks &= live  
-                grace_s = getattr(config, 'JTTY_DECODER_GRACE_S', 15.0)  
-                for tid in set(self._jtty_decoders) - live:  
-                    # grace period: декодер живёт ещё JTTY_DECODER_GRACE_S,  
-                    # ждём пересоздания трека рядом по частоте  
-                    dec = self._jtty_decoders.pop(tid)  
-                    tr = next((t for t in tracks if t.id == tid), None)  
-                    self._jtty_orphans[tid] = (  
-                        dec, getattr(dec, 'f0', 0.0),  
-                        self._jtty_texts.get(tid, ''), now_s)  
-                    logger.emit("JTTY_DECODER_ORPHAN", track_id=tid)  
-                # истёкшие orphans закрываем  
-                for tid, (dec, f0, txt, lost_s) in \
-                        list(self._jtty_orphans.items()):  
-                    if now_s - lost_s > grace_s:  
-                        dec.close()  
-                        del self._jtty_orphans[tid]  
-                        self._jtty_texts.pop(tid, None)  
-                        logger.emit("JTTY_DECODER_CLOSE", track_id=tid,  
-                                    reason='grace_expired')  
-                for t in tracks:  
-                    if t.decoder is None and t.id not in self._classified:  
-                        mode = classify(t, sp)  
-                        if mode:  
-                            t.mode = mode  
-                            # JTTY-пробники: на JTTY-треки И на RTTY-треки  
-                            # в узкой полосе — classify() по bandwidth  
-                            # не различает JTTY ~94 Гц и узкий RTTY;  
-                            # sync-confirm отсеет ложные кандидаты  
-                            jtty_probe_bw = getattr(config,  
-                                                    'JTTY_PROBE_MAX_BW', 150.0)  
-                            if mode == 'JTTY' or \
-                                    (mode == 'RTTY' and  
-                                     t.bandwidth_hz < jtty_probe_bw):  
-                                # сетка пробников вокруг пика трека;  
-                                # полный декодер — после sync_confirmed (7D)  
-                                # PROBE_JTTY_F0_STEPS — список смещений f0, Гц  
-                                steps = getattr(config,  
-                                                'LIVE_JTTY_F0_STEPS',  
-                                                [-8, 0, 8])  
-                                f0c = getattr(t, 'center_hz',  
-                                              t.peak_hz) \
-                                    - 1.5 * config.JTTY_TONE_STEP  
-                                # бонус JTTY-классифицированным трекам при  
-                                # вытеснении: реальный сигнал (bw ~94 Гц)  
-                                # проигрывает шуму по SNR — бонус выравнивает  
-                                eff_snr = t.snr_db + (  
-                                    getattr(config,  
-                                            'JTTY_PRIORITY_BONUS_DB', 10.0)  
-                                    if mode == 'JTTY' else 0.0)  
-                                for df in steps:      
-                                    self.probe_mgr.assign(      
-                                        t.id, f0c + df, now_s,      
-                                        snr=eff_snr)      
-                                self._jtty_tracks.add(t.id)  
-                            if mode != 'JTTY':  
-                                t.decoder = make_decoder(t)   # CW/RTTY  
-                            logger.emit("TRACK_CLASSIFIED",  
-                                        track_id=t.id, mode=mode,  
-                                        bw=round(t.bandwidth_hz, 1),  
-                                        snr=round(t.snr_db, 1))  
-                            self._classified.add(t.id)  
-                    if t.decoder is not None:  
-                        try:  
-                            t.text = (t.text +  
-                                      t.decoder.process(samples))[-4096:]  
-                            if t.id in self._jtty_decoders:  
-                                self._jtty_texts[t.id] = t.text  
-                        except Exception as e:  
-                            logger.emit("DECODER_ERROR", level="ERROR",  
-                                        track_id=t.id, mode=t.mode,  
-                                        details=repr(e))  
-  
-                # пробники получают каждый блок; sync_confirmed ->  
-                # полный декодер на f0_initial (7D), дедуп по треку  
-                for cand in self.probe_mgr.feed(samples, blk.sample_start,  
-                                                now_s):  
-                    logger.emit("JTTY_SYNC_CONFIRMED", **cand)  
-                    tid = cand['track_id']  
-                    if tid in self._jtty_decoders:  
-                        continue            # декодер на трек уже запущен  
-                    if len(self._jtty_decoders) >= getattr(  
-                            config, 'MAX_JTTY_DECODERS', 3):  
-                        logger.emit("JTTY_DECODE_SKIP", track_id=tid,  
-                                    reason='decoder_budget')  
-                        continue  
-                    tr = next((t for t in tracks if t.id == tid), None)  
-                    if tr is None:  
-                        continue            # трек умер  
-                    if tr.decoder is not None:  
-                        # sync-confirm сильнее классификации по bw:  
-                        # заменяем RTTY-декодер на JTTY  
-                        if hasattr(tr.decoder, 'close'):  
-                            tr.decoder.close()  
-                        logger.emit("JTTY_DECODER_REPLACE",  
-                                    track_id=tid, old_mode=tr.mode)  
-                    # переиспользовать orphan-декодер, если f0 близко —  
-                    # текст и состояние AFC сохраняются  
-                    reused = None  
-                    for otid, (odec, of0, otext, _) in \
-                            list(self._jtty_orphans.items()):  
-                        if abs(cand['f0_initial'] - of0) < 40.0:  
-                            reused = (otid, odec, otext)  
-                            break  
-                    if reused is not None:  
-                        otid, dec, otext = reused  
-                        del self._jtty_orphans[otid]  
-                        tr.text = otext     # продолжаем текст  
-                        logger.emit("JTTY_DECODER_RESUME",  
-                                    track_id=tid, from_track=otid)  
-                    else:    
-                        dec = make_jtty_decoder(cand['f0_initial'])    
-                        logger.emit("JTTY_DECODE_START", track_id=tid,    
-                                    f0=round(cand['f0_initial'], 2),    
-                                    engine=getattr(config, 'JTTY_ENGINE',    
-                                                   'goertzel'))    
-                    tr.decoder = dec        # общий цикл кормит process()  
-                    tr.mode = 'JTTY'  
-                    self._jtty_decoders[tid] = dec
+                now_s = blk.sample_start / config.FS   # единая шкала    
+                tracks = []    
+                if getattr(config, 'JTTY_TRACKER', True):    
+                    tracks = self.manager.update(cands)    
+                    live = {t.id for t in tracks}    
+                    self._classified &= live    
+                    # TRACK_LOST: освободить пробники умерших JTTY-треков    
+                    for tid in self._jtty_tracks - live:    
+                        self.probe_mgr.release_track(tid)    
+                    self._jtty_tracks &= live    
+                    grace_s = getattr(config, 'JTTY_DECODER_GRACE_S', 15.0)    
+                    for tid in set(self._jtty_decoders) - live:    
+                        # grace period: декодер живёт ещё JTTY_DECODER_GRACE_S,    
+                        # ждём пересоздания трека рядом по частоте    
+                        dec = self._jtty_decoders.pop(tid)    
+                        tr = next((t for t in tracks if t.id == tid), None)    
+                        self._jtty_orphans[tid] = (    
+                            dec, getattr(dec, 'f0', 0.0),    
+                            self._jtty_texts.get(tid, ''), now_s)    
+                        logger.emit("JTTY_DECODER_ORPHAN", track_id=tid)    
+                    # истёкшие orphans закрываем    
+                    for tid, (dec, f0, txt, lost_s) in \
+                            list(self._jtty_orphans.items()):    
+                        if now_s - lost_s > grace_s:    
+                            dec.close()    
+                            del self._jtty_orphans[tid]    
+                            self._jtty_texts.pop(tid, None)    
+                            logger.emit("JTTY_DECODER_CLOSE", track_id=tid,    
+                                        reason='grace_expired')    
+                    for t in tracks:    
+                        if t.decoder is None and t.id not in self._classified:    
+                            mode = classify(t, sp)    
+                            if mode:    
+                                t.mode = mode    
+                                # JTTY-пробники: на JTTY-треки И на RTTY-треки    
+                                # в узкой полосе — classify() по bandwidth    
+                                # не различает JTTY ~94 Гц и узкий RTTY;    
+                                # sync-confirm отсеет ложные кандидаты    
+                                jtty_probe_bw = getattr(config,    
+                                                        'JTTY_PROBE_MAX_BW', 150.0)    
+                                if mode == 'JTTY' or \
+                                        (mode == 'RTTY' and    
+                                         t.bandwidth_hz < jtty_probe_bw):    
+                                    # сетка пробников вокруг пика трека;    
+                                    # полный декодер — после sync_confirmed (7D)    
+                                    # PROBE_JTTY_F0_STEPS — список смещений f0, Гц    
+                                    steps = getattr(config,    
+                                                    'LIVE_JTTY_F0_STEPS',    
+                                                    [-8, 0, 8])    
+                                    f0c = getattr(t, 'center_hz',    
+                                                  t.peak_hz) \
+                                        - 1.5 * config.JTTY_TONE_STEP    
+                                    # бонус JTTY-классифицированным трекам при    
+                                    # вытеснении: реальный сигнал (bw ~94 Гц)    
+                                    # проигрывает шуму по SNR — бонус выравнивает    
+                                    eff_snr = t.snr_db + (    
+                                        getattr(config,    
+                                                'JTTY_PRIORITY_BONUS_DB', 10.0)    
+                                        if mode == 'JTTY' else 0.0)    
+                                    for df in steps:        
+                                        self.probe_mgr.assign(        
+                                            t.id, f0c + df, now_s,        
+                                            snr=eff_snr)        
+                                    self._jtty_tracks.add(t.id)    
+                                if mode != 'JTTY' and not getattr(    
+                                        config, 'JTTY_ONLY', False):    
+                                    t.decoder = make_decoder(t)   # CW/RTTY    
+                                logger.emit("TRACK_CLASSIFIED",    
+                                            track_id=t.id, mode=mode,    
+                                            bw=round(t.bandwidth_hz, 1),    
+                                            snr=round(t.snr_db, 1))    
+                                self._classified.add(t.id)    
+                        if t.decoder is not None:    
+                            try:    
+                                t.text = (t.text +    
+                                          t.decoder.process(samples))[-4096:]    
+                                if t.id in self._jtty_decoders:    
+                                    self._jtty_texts[t.id] = t.text    
+                            except Exception as e:    
+                                logger.emit("DECODER_ERROR", level="ERROR",    
+                                            track_id=t.id, mode=t.mode,    
+                                            details=repr(e))    
+    
+                    # пробники получают каждый блок; sync_confirmed ->    
+                    # полный декодер на f0_initial (7D), дедуп по треку    
+                    for cand in self.probe_mgr.feed(samples, blk.sample_start,    
+                                                    now_s):    
+                        logger.emit("JTTY_SYNC_CONFIRMED", **cand)    
+                        tid = cand['track_id']    
+                        if tid in self._jtty_decoders:    
+                            continue            # декодер на трек уже запущен    
+                        if len(self._jtty_decoders) >= getattr(    
+                                config, 'MAX_JTTY_DECODERS', 3):    
+                            logger.emit("JTTY_DECODE_SKIP", track_id=tid,    
+                                        reason='decoder_budget')    
+                            continue    
+                        tr = next((t for t in tracks if t.id == tid), None)    
+                        if tr is None:    
+                            continue            # трек умер    
+                        if tr.decoder is not None:    
+                            # sync-confirm сильнее классификации по bw:    
+                            # заменяем RTTY-декодер на JTTY    
+                            if hasattr(tr.decoder, 'close'):    
+                                tr.decoder.close()    
+                            logger.emit("JTTY_DECODER_REPLACE",    
+                                        track_id=tid, old_mode=tr.mode)    
+                        # переиспользовать orphan-декодер, если f0 близко —    
+                        # текст и состояние AFC сохраняются    
+                        reused = None    
+                        for otid, (odec, of0, otext, _) in \
+                                list(self._jtty_orphans.items()):    
+                            if abs(cand['f0_initial'] - of0) < 40.0:    
+                                reused = (otid, odec, otext)    
+                                break    
+                        if reused is not None:    
+                            otid, dec, otext = reused    
+                            del self._jtty_orphans[otid]    
+                            tr.text = otext     # продолжаем текст    
+                            logger.emit("JTTY_DECODER_RESUME",    
+                                        track_id=tid, from_track=otid)    
+                        else:      
+                            dec = make_jtty_decoder(cand['f0_initial'])      
+                            logger.emit("JTTY_DECODE_START", track_id=tid,      
+                                        f0=round(cand['f0_initial'], 2),      
+                                        engine=getattr(config, 'JTTY_ENGINE',      
+                                                       'goertzel'))      
+                        tr.decoder = dec        # общий цикл кормит process()    
+                        tr.mode = 'JTTY'    
+                        self._jtty_decoders[tid] = dec    
+
                 # --- band-сканер: события confirmed/visible ---    
                 while True:    
                     try:    
