@@ -3,9 +3,10 @@
 # весь goertzel-декод идёт в worker-потоке — DSP не блокируется.  
 # Интерфейс как у JttyDecoder: process(block)->str, close(), .f0, .text,  
 # ._in_q (для JTTY_DEC_QSIZE), set_lossless().  
-import queue, threading  
-  
-from decoders.jtty_decoder import JttyDecoder  
+import queue, threading    
+    
+from diagnostics import logger    
+from decoders.jtty_decoder import JttyDecoder    
   
   
 class JttyAsyncDecoder:  
@@ -28,14 +29,16 @@ class JttyAsyncDecoder:
   
     def process(self, block):  
         """Поставить блок worker'у, забрать свежий текст. Не блокирует DSP."""  
-        try:  
-            self._in_q.put_nowait(block)  
-        except queue.Full:  
-            try:  
-                self._in_q.get_nowait()          # drop-oldest  
-                self._in_q.put_nowait(block)  
-            except queue.Empty:  
-                pass  
+        try:    
+            self._in_q.put_nowait(block)    
+        except queue.Full:    
+            try:    
+                self._in_q.get_nowait()          # drop-oldest    
+                self._in_q.put_nowait(block)    
+                logger.log('JTTY_DEC_DROP',    
+                           {'f0': round(self.f0, 2)})    
+            except queue.Empty:    
+                pass    
         out = ''  
         while True:  
             try:  
@@ -52,13 +55,14 @@ class JttyAsyncDecoder:
                 continue  
             if blk is None:  
                 break  
-            try:  
-                txt = self._dec.process(blk)  
-                if txt:  
-                    self.text = (self.text + txt)[-4096:]  
-                    self._out_q.put(txt)  
-            except Exception:  
-                pass                              # не убиваем worker  
+            try:    
+                txt = self._dec.process(blk)    
+                if txt:    
+                    self.text = (self.text + txt)[-4096:]    
+                    self._out_q.put(txt)    
+            except Exception as e:    
+                logger.log('JTTY_DEC_ERR',    
+                           {'f0': round(self.f0, 2), 'err': repr(e)})    
   
     def close(self):  
         self.closed = True  

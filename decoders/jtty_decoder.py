@@ -140,8 +140,11 @@ class JttyDecoder:
         self._offset_debug_on = getattr(config, 'JTTY_OFFSET_DEBUG', False)    
         self._sample_idx = 0    # абсолютный индекс следующего сэмпла    
         self._raw_begin = 0     # абсолютный индекс _raw[0]    
-        self._last_frame_end = -1                      # антидубль кадров  
-        self._frame_start = -1                         # старт текущего кадра  
+        self._last_frame_end = -1                      # антидубль кадров    
+        self._frame_start = -1                         # старт текущего кадра    
+        self._tried = set()                            # позиции, уже ушедшие    
+                                                     # на декод (антидубль    
+                                                     # без блокировки соседей)    
 
         # состояние для отладки  
         self.sync_score = 0  
@@ -264,8 +267,10 @@ class JttyDecoder:
         for i in range(len(q) - need + 1 - LOOK):      
             if base + i < raw_hi:      
                 continue                    # сэмплы кадра уже перезаписаны    
-            if base + i < self._last_frame_end:  
-                continue                             # кадр уже декодирован  
+            if base + i < self._last_frame_end:    
+                continue                             # кадр уже декодирован    
+            if base + i in self._tried:    
+                continue                             # позиция уже на декоде    
             # когерентная метрика как в jtty_decode.f90:  
             # pt = энергия ожидаемых sync-тонов, pa = полная энергия  
             score = 0  
@@ -298,11 +303,12 @@ class JttyDecoder:
                 if self._sym_idx % 256 < 4:    
                     logger.emit("JTTY_SYNC_MAX", score=best_sc)    
                 return None    
-        i, score, pt, ssnr = best    
-        # помечаем только старт — при CRC-фейле соседние позиции  
-        # останутся доступны для повторной попытки  
-        self._last_frame_end = base + i + 1  
-        self._frame_start = base + i          # для антидубля после декода  
+        i, score, pt, ssnr = best      
+        # позиция уходит на декод — в _tried, а watermark НЕ двигаем:    
+        # при CRC-фейле соседние позиции (настоящий sync в ±1-2 hop)    
+        # останутся доступны для повторной попытки    
+        self._tried.add(base + i)    
+        self._frame_start = base + i          # для антидубля после декода    
         self.sync_score = score  
         self.sync_snr = float(ssnr)  
         # контроль: захваченный кадр — argmax-тоны sync-символов  
@@ -1004,14 +1010,18 @@ class JttyDecoder:
         откатываем антидубль до старта кадра для повторной попытки."""    
         if not self._out:    
             return ''    
-        text, frame_start = self._out.popleft()    
-        if text is None:      
-            # откат только если граница ещё внутри этого кадра —      
-            # иначе отмотаем пометку более позднего кадра      
-            if self._last_frame_end <= frame_start + 4 * N_SYM:      
-                self._last_frame_end = frame_start + 1      
-            return ''    
-        return text    
+        text, frame_start = self._out.popleft()        
+        if text is None:          
+            # CRC-фейл: откатываем watermark до старта кадра —      
+            # соседние кандидаты освобождаются для retry.      
+            # Повтор той же позиции не пройдёт: она в _tried.      
+            if self._last_frame_end <= frame_start + 4 * N_SYM:        
+                self._last_frame_end = frame_start + 1        
+            return ''        
+        # успешный декод: кадр закрыт, чистим _tried от старых позиций    
+        self._tried = {t for t in self._tried    
+                       if t > self._last_frame_end - 4 * N_SYM}    
+        return text      
   
     def close(self):    
         """Остановить worker-поток (вызывать при выходе из приложения)."""    
