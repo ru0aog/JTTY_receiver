@@ -75,15 +75,13 @@ class DspWorker(threading.Thread):
         self._scan_visible = []        # heartbeat частот от сканера      
         self._scan_last_hit = {}       # f -> t_abs последнего hit (heartbeat)
         self._scan_closed = {}         # f0 -> now_s закрытия (SCAN_RECREATE_S)  
-        import multiprocessing as mp    
-        self._mp_ctx = mp.get_context('spawn')    
-        self._scan_q = self._mp_ctx.Queue(maxsize=64)   # IPC: процесс -> DSP    
-        self._band_scanner = None      
+        self._band_scanner = None  
+        self._next_scan_s = 0.0        # время следующего снимка для сканера  
         if getattr(config, 'JTTY_BAND_SCAN', False) and \
-                not getattr(config, 'FIXED_MODE', False):    
-            from scanner.jtty_band_scanner import JttyBandScanner    
-            self._band_scanner = JttyBandScanner(self.ring, self._scan_q)    
-            self._band_scanner.start()    
+                not getattr(config, 'FIXED_MODE', False):  
+            from scanner.jtty_band_scanner import JttyBandScanner  
+            self._band_scanner = JttyBandScanner()   # in_q/res_q внутри  
+            self._band_scanner.start()  
         self.fixed_dec = None  
         self.fixed_text = ''  
         self._pending_src = None  
@@ -149,6 +147,13 @@ class DspWorker(threading.Thread):
         self._scan_visible = []  
         self._scan_last_hit = {}  
         self._scan_closed = {}  
+        self._next_scan_s = 0.0  
+        # перезапуск сканер-процесса: старый буфер/история hits не валидны  
+        if self._band_scanner is not None:  
+            self._band_scanner.stop()  
+            from scanner.jtty_band_scanner import JttyBandScanner  
+            self._band_scanner = JttyBandScanner()  
+            self._band_scanner.start()  
   
     def run(self):  
         import traceback  
@@ -186,8 +191,24 @@ class DspWorker(threading.Thread):
                         self.fixed_text[-60:])])  
                     continue  
   
-                now_s = blk.sample_start / config.FS   # единая шкала    
-                tracks = []    
+                now_s = blk.sample_start / config.FS   # единая шкала  
+                # --- band-сканер: снимок хвоста кольца раз в SCAN_INTERVAL_S  
+                if (self._band_scanner is not None  
+                        and now_s >= self._next_scan_s):  
+                    self._next_scan_s = now_s + config.SCAN_INTERVAL_S  
+                    hist_n = int(config.SCAN_HISTORY_S * config.FS)  
+                    end = self.ring.write_pos          # монотонный счётчик  
+                    start = max(0, end - hist_n)  
+                    seg = self.ring.read(start, end - start)  
+                    if seg is not None and len(seg) > 0:  
+                        pkt = {'type': 'scan',  
+                               't_abs': np.int64(start),   # сэмплы, не сек  
+                               'iwave': (seg * 32767).astype(np.int16)}  
+                        try:  
+                            self._band_scanner.in_q.put_nowait(pkt)  
+                        except queue.Full:  
+                            pass               # сканер занят — дроп снимка  
+                tracks = []      
                 if getattr(config, 'JTTY_TRACKER', True):    
                     tracks = self.manager.update(cands)    
                     live = {t.id for t in tracks}    
@@ -317,57 +338,71 @@ class DspWorker(threading.Thread):
                         self._jtty_decoders[tid] = dec    
 
                 # --- band-сканер: события confirmed/visible ---    
-                if (self._band_scanner is not None    
-                        and not self._band_scanner.is_alive()):    
-                    logger.emit("JTTY_SCAN_ERR", level="ERROR",    
-                                err='scanner process died')    
-                    self._band_scanner = None   # не спамим каждый блок    
-                while True:      
-                    try:    
-                        ev = self._scan_q.get_nowait()    
-                    except queue.Empty:    
-                        break    
-                    if ev[0] == 'visible':      
-                        # ('visible', [(f, last_hit_abs), ...]) — heartbeat    
-                        self._scan_visible = [f for f, _ in ev[1]]    
-                        self._scan_last_hit = {f: t for f, t in ev[1]}    
-                        continue      
-                    if ev[0] in ('err', 'error'):  
-                        logger.emit("JTTY_SCAN_ERR", level="ERROR",  
-                                    err=ev[1])  
-                        continue  
-                    if ev[0] != 'confirmed' or len(ev) != 4:  
-                        logger.emit("JTTY_SCAN_ERR", level="ERROR",  
-                                    err=f'unknown event {ev[0]!r}')  
-                        continue  
-                    _, f_med, n_hits, pk = ev  
-                    # дедуп: живой декодер на близкой f0 (сканерный или    
-                    # трековый) — не плодим второй    
-                    dup = any(abs(f_med - f0s) < 40.0  
-                              for f0s in self._scan_decoders)  
-                    dup = dup or any(    
-                        abs(f_med - getattr(d, 'f0', 0.0)) < 40.0    
-                        for d in self._jtty_decoders.values())    
-                    if dup:    
-                        continue    
-                    # не пересоздавать сразу после close (SCAN_RECREATE_S)  
-                    rec_s = getattr(config, 'SCAN_RECREATE_S', 60.0)  
-                    self._scan_closed = {f: t for f, t in  
-                                         self._scan_closed.items()  
-                                         if now_s - t < rec_s}  
-                    if any(abs(f_med - f) < 40.0 for f in self._scan_closed):  
-                        continue  
-                    total = (len(self._jtty_decoders) +  
-                             len(self._scan_decoders))    
-                    if total >= getattr(config, 'MAX_JTTY_DECODERS', 3):    
-                        logger.emit("JTTY_DECODE_SKIP", f=round(f_med, 1),    
-                                    reason='decoder_budget')    
-                        continue    
-                    dec = make_jtty_decoder(f_med)    
-                    self._scan_decoders[f_med] = [dec, '', now_s, 0.0]    
-                    logger.emit("JTTY_SCAN_DECODE_START",    
-                                f0=round(f_med, 2), hits=n_hits)    
-  
+                if (self._band_scanner is not None  
+                        and not self._band_scanner.is_alive()):  
+                    logger.emit("JTTY_SCAN_ERR", level="ERROR",  
+                                err='scanner process died')  
+                    self._band_scanner.stop()   # закрыть очереди, join  
+                    self._band_scanner = None   # не спамим каждый блок  
+                
+                if self._band_scanner is not None:  
+                    while True:  
+                        try:  
+                            msg = self._band_scanner.res_q.get_nowait()  
+                        except queue.Empty:  
+                            break  
+                        if msg[0] == 'error':  
+                            logger.emit("JTTY_SCAN_ERR", level="ERROR",  
+                                        err=msg[1])  
+                            continue  
+                        if msg[0] != 'scan_result' or len(msg) != 4:  
+                            logger.emit("JTTY_SCAN_ERR", level="ERROR",  
+                                        err=f'unknown msg {msg[0]!r}')  
+                            continue  
+                        _, confirmed, vis, _last_hit = msg  
+                        # heartbeat: [(f, last_hit_abs), ...] — per-frequency  
+                        self._scan_visible = [f for f, _ in vis]  
+                        self._scan_last_hit = {f: t for f, t in vis}  
+                        for f_med, n_hits, _t0, pk in confirmed:  
+                            logger.emit("JTTY_SCAN_CONFIRMED",  
+                                        f=round(f_med, 2), hits=n_hits,  
+                                        pk=round(pk, 1))  
+                        for f_med, n_hits, _t0, pk in confirmed:  
+                            # дедуп: живой декодер на близкой f0 (сканерный,  
+                            # трековый или orphan) — не плодим второй  
+                            dup = any(abs(f_med - f0s) < 40.0  
+                                      for f0s in self._scan_decoders)  
+                            dup = dup or any(  
+                                abs(f_med - getattr(d, 'f0', 0.0)) < 40.0  
+                                for d in self._jtty_decoders.values())  
+                            dup = dup or any(  
+                                abs(f_med - of0) < 40.0  
+                                for _, of0, _, _  
+                                in self._jtty_orphans.values())  
+                            if dup:  
+                                continue  
+                            # не пересоздавать сразу после close  
+                            # (SCAN_RECREATE_S)  
+                            rec_s = getattr(config, 'SCAN_RECREATE_S', 60.0)  
+                            self._scan_closed = {  
+                                f: t for f, t in self._scan_closed.items()  
+                                if now_s - t < rec_s}  
+                            if any(abs(f_med - f) < 40.0  
+                                   for f in self._scan_closed):  
+                                continue  
+                            total = (len(self._jtty_decoders) +  
+                                     len(self._scan_decoders))  
+                            if total >= getattr(config,  
+                                                'MAX_JTTY_DECODERS', 3):  
+                                logger.emit("JTTY_DECODE_SKIP",  
+                                            f=round(f_med, 1),  
+                                            reason='decoder_budget')  
+                                continue  
+                            dec = make_jtty_decoder(f_med)  
+                            self._scan_decoders[f_med] = [dec, '', now_s, 0.0]  
+                            logger.emit("JTTY_SCAN_DECODE_START",  
+                                        f0=round(f_med, 2), hits=n_hits)  
+                            
                 # кормление сканерных декодеров + heartbeat + close    
                 for f0, rec in list(self._scan_decoders.items()):    
                     dec = rec[0]    
@@ -642,17 +677,13 @@ def main():
             dec.close()  
         for dec, f0, txt, lost_s in worker._jtty_orphans.values():    
             dec.close()    
-        if worker._band_scanner is not None:    
-            worker._band_scanner.stop()       # stop_event + poison pill    
-            worker._band_scanner.join(timeout=3.0)  # join + terminate внутри    
-        try:    
-            worker._scan_q.cancel_join_thread()    
-            worker._scan_q.close()    
-        except Exception:    
-            pass    
+        if worker._band_scanner is not None:  
+            worker._band_scanner.stop()   # poison pill + terminate + join  
         for rec in worker._scan_decoders.values():  
             rec[0].close()  
         logger.stop()  
   
 if __name__ == "__main__":  
+    import multiprocessing as mp  
+    mp.freeze_support()          # обязательно для spawn на Windows  
     main()  

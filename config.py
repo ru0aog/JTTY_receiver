@@ -192,8 +192,14 @@ SCAN_LOST_S      = 30.0        # декодер закрывается, если
                                # в heartbeat-списке дольше этого    
 SCAN_RECREATE_S  = 60.0        # повторный CONFIRMED на той же f не создаёт    
                                # декодер, если прошло меньше после close    
-SCAN_HITS_KEEP_S = 90.0        # история hits для confirm_periodic, с    
-TRACK_MAX_STEP_HZ    = 20      # макс. сдвиг центра трека за сканирование, Гц  
+SCAN_HITS_KEEP_S = 90.0        # история hits для confirm_periodic, с      
+                               # ИНВАРИАНТ: >= SCAN_LOST_S + SCAN_INTERVAL_S +    
+                               # SCAN_HISTORY_S — иначе heartbeat-окно    
+                               # (hits за SCAN_LOST_S) всегда пусто    
+SCAN_DEDUP_DT      = 0.5       # дедуп hits между перекрывающимися снимками:    
+                               # совпадение по времени, с    
+SCAN_DEDUP_DF      = 3.0       # ...и по частоте, Гц    
+TRACK_MAX_STEP_HZ    = 20      # макс. сдвиг центра трека за сканирование, Гц    
 
 
 # --- UI --------------------------------------------------------------------  
