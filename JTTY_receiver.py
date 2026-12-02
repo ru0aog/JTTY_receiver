@@ -71,10 +71,13 @@ class DspWorker(threading.Thread):
         self._jtty_orphans = {}        # track_id -> (dec, f0, text, lost_s)    
         self._jtty_texts = {}          # track_id -> последний текст декодера    
         # band-сканер: f0 -> [dec, text, last_seen_s, closed_at]    
-        self._scan_decoders = {}    
-        self._scan_visible = []        # heartbeat частот от сканера    
-        self._scan_q = queue.Queue()    
-        self._band_scanner = None    
+        self._scan_decoders = {}      
+        self._scan_visible = []        # heartbeat частот от сканера      
+        self._scan_last_hit = {}       # f -> t_abs последнего hit (heartbeat)    
+        import multiprocessing as mp    
+        self._mp_ctx = mp.get_context('spawn')    
+        self._scan_q = self._mp_ctx.Queue(maxsize=64)   # IPC: процесс -> DSP    
+        self._band_scanner = None      
         if getattr(config, 'JTTY_BAND_SCAN', False) and \
                 not getattr(config, 'FIXED_MODE', False):    
             from scanner.jtty_band_scanner import JttyBandScanner    
@@ -311,13 +314,24 @@ class DspWorker(threading.Thread):
                         self._jtty_decoders[tid] = dec    
 
                 # --- band-сканер: события confirmed/visible ---    
-                while True:    
+                if (self._band_scanner is not None    
+                        and not self._band_scanner.is_alive()):    
+                    logger.emit("JTTY_SCAN_ERR", level="ERROR",    
+                                err='scanner process died')    
+                    self._band_scanner = None   # не спамим каждый блок    
+                while True:      
                     try:    
                         ev = self._scan_q.get_nowait()    
                     except queue.Empty:    
                         break    
-                    if ev[0] == 'visible':    
-                        self._scan_visible = ev[1]    
+                    if ev[0] == 'visible':      
+                        # ('visible', [(f, last_hit_abs), ...]) — heartbeat    
+                        self._scan_visible = [f for f, _ in ev[1]]    
+                        self._scan_last_hit = {f: t for f, t in ev[1]}    
+                        continue      
+                    if ev[0] == 'err':    
+                        logger.emit("JTTY_SCAN_ERR", level="ERROR",    
+                                    err=ev[1])    
                         continue    
                     _, f_med, n_hits, pk = ev    
                     # дедуп: живой декодер на близкой f0 (сканерный или    
@@ -349,7 +363,11 @@ class DspWorker(threading.Thread):
                     except Exception as e:    
                         logger.emit("DECODER_ERROR", level="ERROR",    
                                     mode='JTTY_SCAN', details=repr(e))    
-                    if any(abs(f0 - v) < 40.0 for v in self._scan_visible):    
+                    # живём, пока сканер видит hits на этой частоте —    
+                    # last_hit_abs свежий (в пределах SCAN_LOST_S)    
+                    hit_t = max((t for f, t in self._scan_last_hit.items()    
+                                 if abs(f0 - f) < 40.0), default=0.0)    
+                    if now_s - hit_t < getattr(config, 'SCAN_LOST_S', 30.0):    
                         rec[2] = now_s          # частота видна — живём    
                     elif now_s - rec[2] > getattr(config,    
                                                   'SCAN_LOST_S', 30.0):    
@@ -588,7 +606,11 @@ def main():
     # потоков, иначе первый цикл сканирования съест интервал    
     if getattr(config, 'JTTY_BAND_SCAN', False):    
         try:    
-            from tools.jtty_sync_scan import _nms_rows_numba, _HAVE_NUMBA    
+            # прогрев в РОДИТЕЛЬСКОМ процессе бесполезен для spawn-    
+            # дочернего — там свой интерпретатор. Оставлено только    
+            # для прогрева кеша на диске (cache=True): первая    
+            # компиляция пишет кеш, дочерний процесс подхватит его.    
+            from scanner.jtty_scan_lib import _nms_rows_numba, _HAVE_NUMBA      
             if _HAVE_NUMBA:    
                 _nms_rows_numba(np.zeros((2, 8)), np.array([0, 4, 4, 8]),    
                                 np.array([0, 1, 0, 1]),    
@@ -621,9 +643,8 @@ def main():
             dec.close()  
         for dec, f0, txt, lost_s in worker._jtty_orphans.values():    
             dec.close()    
-        if worker._band_scanner is not None:    
-            worker._band_scanner.stop()    
-            worker._band_scanner.join(timeout=2.0)    
+        if worker._band_scanner is not None:      
+            worker._band_scanner.stop()       # stop_event + terminate + join     
         for rec in worker._scan_decoders.values():    
             rec[0].close()    
         logger.stop()    

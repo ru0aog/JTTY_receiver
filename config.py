@@ -172,10 +172,15 @@ JTTY_TRACKER = False           # False: трекер/classify/probe отключ
                                # ->classify->probe работает параллельно.    
 JTTY_DECODER_GRACE_S = 15.0    # декодер живёт после TRACK_LOST, ждёт пересоздания    
   
-# --- JTTY BAND SCANNER (фоновый поток, tools/jtty_sync_scan) ----------------    
-JTTY_BAND_SCAN   = True        # полосовой сканер sync-шаблоном: любой JTTY    
-                               # в полосе получает декодер без трека    
-SCAN_INTERVAL_S  = 5.0         # период сканирования буфера, с    
+# --- JTTY BAND SCANNER (отдельный процесс, scanner/jtty_scan_proc) ----------      
+# Spawn-процесс: NumPy/Numba-нагрузка не делит GIL с DSP-потоком и Tkinter.      
+# DSP шлёт снимки RingBuffer через in_q, получает события через out_q.      
+JTTY_BAND_SCAN   = True        # полосовой сканер sync-шаблоном: любой JTTY      
+                               # в полосе получает декодер без трека      
+SCAN_INTERVAL_S  = 5.0         # период сканирования буфера, с      
+SCAN_IN_Q_SIZE   = 2           # глубина очереди снимков -> scanner process;      
+                               # при переполнении снимок дропается (сканер      
+                               # занят — следующий цикл пришлёт новый)      
 SCAN_HISTORY_S   = 12.0        # глубина снимка ring buffer, с    
                                # (>= 4-5 hits с периодом 2.496 с для confirm)    
 SCAN_FMIN        = 100.0       # полоса поиска, Гц    
