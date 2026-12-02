@@ -4,7 +4,7 @@
 # Пик в спектре = сигнал: позиция пика -> f_true, сдвиг i0 -> t_sync.  
 # Использование:  
 #   python tools/jtty_sync_scan.py tools/jtty_snr-5.wav [--fmin 100] [--fmax 2900]  
-#        [--thr-db 8] [--hop-ms 2] [--chunk-s 4.0] [--hop-s 1.5]  
+#        [--thr-db 8] [--hop-ms 2] [--chunk-s 4.0] [--hop-s 1.5] [--min-hits 4]  
 # Пайплайн: скользящее окно -> scan_chunk (пики) -> confirm_periodic  
 # (решётка 2.496 с + стабильность фазы/амплитуды + слияние юбок) -> CONFIRMED.  
   
@@ -114,13 +114,13 @@ def confirm_periodic(hits, period=SYNC_PERIOD, tol=0.15, min_hits=4,
             if len(cur) > len(on_grid):  
                 on_grid, best_t0 = cur, t0  
         if len(on_grid) >= min_hits:  
-            # (1) стабильность фазы: остатки t mod period у сигнала  
+            # этап 3 — стабильность фазы: остатки t mod period у сигнала  
             # кучные (±~20 мс — квант i0_step), у шума разбросаны до ±tol  
             resid = [((h[0] - best_t0) % period) for h in on_grid]  
             resid = [min(r, period - r) for r in resid]   # свёртка к [0, period/2]  
             if max(resid) - min(resid) > 0.10:  
                 continue                    # фаза гуляет — шум  
-            # (2) стабильность амплитуды: у сигнала pk_db близки,  
+            # этап 4 — стабильность амплитуды: у сигнала pk_db близки,  
             # у шума разброс большой  
             pks = [h[2] for h in on_grid]  
             if max(pks) - float(np.median(pks)) > 8.0:  
@@ -149,36 +149,47 @@ def confirm_periodic(hits, period=SYNC_PERIOD, tol=0.15, min_hits=4,
 
 def main():  
     argv = sys.argv[1:]  
-    wav = next(a for a in argv if not a.startswith('--'))  
+    wav = next((a for a in argv if not a.startswith('--')), None)  
+    if wav is None:  
+        sys.exit('usage: jtty_sync_scan.py file.wav '  
+                 '[--fmin Hz] [--fmax Hz] [--thr-db N] [--hop-ms N] '  
+                 '[--chunk-s N] [--hop-s N] [--min-hits N]')  
     def opt(name, default):  
+        flag = f'--{name}'  
         for a in argv:  
-            if a.startswith(f'--{name}='):  
+            if a.startswith(flag + '='):  
                 return float(a.split('=', 1)[1])  
+        if flag in argv:  
+            i = argv.index(flag)  
+            if i + 1 < len(argv) and not argv[i + 1].startswith('--'):  
+                return float(argv[i + 1])  
         return default  
     fmin   = opt('fmin', 100.0)  
     fmax   = opt('fmax', 2900.0)  
     thr_db = opt('thr-db', 8.0)     # пик над медианой шума, дБ  
     chunk_s = opt('chunk-s', 4.0)  
     hop_s   = opt('hop-s', 1.5)  
-    i0_step = int(opt('hop-ms', 2.0) * FS6 / 1000)   # шаг по времени, сэмплы @6k  
+    i0_step = max(1, int(opt('hop-ms', 2.0) * FS6 / 1000))  # сэмплы @6k  
     min_hits = int(opt('min-hits', 4))               # hits на решётке для confirm  
   
     fs, data = wavfile.read(wav)  
     if data.ndim > 1:  
         data = data[:, 0]  
-    x = data.astype(np.float32)  
+    x = data.astype(np.float64)  
     if data.dtype == np.int16:  
         x /= 32767.0  
+    elif np.abs(x).max() > 1.5:      # float-WAV вне [-1,1] — нормализуем  
+        x /= np.abs(x).max()  
   
     # -> int16 @12k  
-    frac = Fraction(FS_REF / fs).limit_denominator(1000)  
-    xr = resample_poly(x * 32767.0, frac.numerator, frac.denominator) \
-        if fs != FS_REF else x * 32767.0  
-    iwave = np.clip(xr, -32768, 32767).astype(np.int16)  
+    if fs != FS_REF:  
+        frac = Fraction(FS_REF / fs).limit_denominator(1000)  
+        x = resample_poly(x, frac.numerator, frac.denominator)  
+    iwave = np.clip(x * 32767.0, -32768, 32767).astype(np.int16)  
   
     csync = gen_syncwave()  
     ja = max(3, int(fmin / DF2))  
-    jb = min(NH2 - 2, int(fmax / DF2))  
+    jb = min(NH2 - 6, int(fmax / DF2))   # +5 бинов запас под сглаживание  
   
     win = int(chunk_s * FS_REF)  
     hop = int(hop_s * FS_REF)  
@@ -187,8 +198,8 @@ def main():
         c0 = ana64a(iwave[w0:w0 + win])  
         n6 = win // 2  
         c0[n6:] = 0.0  
-        for spk, i0, j, pk_db in scan_chunk(c0, n6, csync, ja, jb,  
-                                            i0_step, thr_db):  
+        for _spk, i0, j, pk_db in scan_chunk(c0, n6, csync, ja, jb,  
+                                             i0_step, thr_db):  
             t = w0 / FS_REF + i0 / FS6  
             f = j * DF2  
             if any(abs(t - h[0]) < 1.0 and abs(f - h[1]) < 3.0  
@@ -206,8 +217,9 @@ if __name__ == '__main__':
 
 # Что делает  
 # ana64a + gen_syncwave — взяты из decoders/jtty_reference.py без изменений.  
-# scan_chunk — порт цикла do i0=0,nframe6/4,12 из jtty_decode.f90:114-137:  
-# на каждом сдвиге i0 — argmax сглаженного спектра выше медианы на thr_db.  
+# scan_chunk — порт цикла do i0=0,nframe6/4,12 из jtty_decode.f90:114-137,  
+# но сканирует весь чанк (i0 = 0..n_valid-N13), а не четверть кадра:  
+# на каждом сдвиге — argmax сглаженного спектра выше медианы на thr_db.  
 # confirm_periodic — решётка 2.496 с + фильтры фазы/амплитуды + слияние  
 # юбок по времён hits; вывод — только CONFIRMED-строки (f, hits, t, peak).  
 #  
@@ -236,5 +248,7 @@ if __name__ == '__main__':
 # python tools/gen_jtty_wav.py --snr -15 --out tools/jtty_snr-15.wav  
 # python tools/jtty_sync_scan.py tools/jtty_snr-15.wav --thr-db 12  
 # python tools/gen_jtty_wav.py --snr -20 --out tools/jtty_snr-20.wav  
-# python tools/jtty_sync_scan.py tools/jtty_snr-20.wav --thr-db 10  
+# python tools/jtty_sync_scan.py tools/jtty_snr-20.wav  
+# (на -20 дБ порог не поднимать: слабые sync-пики 9-12 дБ отсеются,  
+#  hits < min_hits и сигнал потеряется; шум режут фильтры, не порог)  
 #  
