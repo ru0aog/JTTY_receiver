@@ -15,6 +15,43 @@ from scipy.io import wavfile
 from scipy.signal import resample_poly, find_peaks  
 from fractions import Fraction  
   
+try:  
+    from numba import njit  
+    _HAVE_NUMBA = True  
+except ImportError:  
+    _HAVE_NUMBA = False  
+  
+if _HAVE_NUMBA:  
+    @njit(cache=True)  
+    def _nms_rows(rows, cols, h, bounds):  
+        """Жадный NMS distance=5 по строкам — точная семантика SciPy:  
+        обход по убыванию высоты (stable), пик подавляет соседей  
+        в той же строке на расстоянии <5. Подавленный не подавляет.  
+        bounds — границы строк в отсортированных (rows, cols)."""  
+        n = len(h)  
+        # argsort(-h) уже от высоких к низким — обход ПРЯМОЙ.  
+        # kind='stable': при равной высоте меньший gi раньше —  
+        # совпадает с tie-breaking fallback (меньшая позиция выигрывает).  
+        order = np.argsort(-h, kind='mergesort')  
+        keep = np.ones(n, dtype=np.bool_)  
+        for oi in range(n):  
+            gi = order[oi]  
+            if not keep[gi]:  
+                continue  
+            k, j = rows[gi], cols[gi]  
+            # соседи в той же строке: ищем по позиции внутри bounds  
+            s0 = bounds[k]  
+            e0 = bounds[k + 1]  
+            for p in range(gi - 1, s0 - 1, -1):  
+                if j - cols[p] >= 5:  
+                    break  
+                keep[p] = False  
+            for p in range(gi + 1, e0):  
+                if cols[p] - j >= 5:  
+                    break  
+                keep[p] = False  
+        return keep  
+  
 # --- константы из decoders/jtty_reference.py ---  
 FS_REF = 12000          # референс ждёт 12 кГц  
 FS6    = 6000           # после ana64a  
@@ -85,10 +122,11 @@ def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0,
         # сглаживание — та же формула, векторно по всем сдвигам  
         sm_all = (s[:, ja-2:jb+1] + 2*s[:, ja-1:jb+2] + 3*s[:, ja:jb+3]  
                   + 2*s[:, ja+1:jb+4] + s[:, ja+2:jb+5])  
+        
         if prof is not None:  
             prof['fft'] += time.perf_counter() - t0  
             t0 = time.perf_counter()  
-
+  
         # --- поиск пиков: точная семантика find_peaks(distance=5) + порог ---  
         # порог по медиане строки — та же формула pk_db, что раньше  
         meds = np.median(sm_all, axis=1)  
@@ -97,6 +135,9 @@ def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0,
             pk_db_all = 10 * np.log10(sm_all / np.where(ok_med, meds, 1.0)[:, None])  
         above = (pk_db_all >= thr_db) & ok_med[:, None]  
         m = sm_all.shape[1]  
+        if prof is not None:  
+            prof['median'] += time.perf_counter() - t0  
+            t0 = time.perf_counter()  
   
         # strict-пики (плато длины 1): sm[j] > обоих соседей  
         cand_mask = np.zeros(sm_all.shape, dtype=bool)  
@@ -104,7 +145,7 @@ def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0,
                               (sm_all[:, 1:-1] > sm_all[:, 2:]))  
   
         # плато длины >= 2: обходим только позиции с равными соседями  
-        # выше порога (в шуме — единицы). SciPy: подъём слева, спуск  
+        # (в шуме — единицы). SciPy: подъём слева, спуск  
         # справа, края массива не пики, индекс (l + r) // 2.  
         eq = (sm_all[:, 1:] == sm_all[:, :-1])  
         for k, i in zip(*np.nonzero(eq)):  
@@ -117,41 +158,58 @@ def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0,
             if (i > 0 and v > sm_all[k, i - 1]  
                     and r < m - 1 and v > sm_all[k, r + 1]):  
                 cand_mask[k, (i + r) // 2] = True  
-  
-        # точный NMS distance=5 по строке — алгоритм  
-        # scipy _select_by_peak_distance: argsort по высоте, обход  
-        # с конца, подавление соседей ближе distance  
-        rows, cols = np.nonzero(cand_mask)     # cols отсортированы в строке  
-        if len(rows):  
-            bounds = np.flatnonzero(np.diff(rows)) + 1  
-            starts = np.concatenate(([0], bounds))  
-            for s0, js in zip(starts, np.split(cols, bounds)):  
-                k = rows[s0]  
-                if len(js) == 1:  
-                    keep = np.ones(1, dtype=bool)  
-                else:  
-                    h = sm_all[k, js]  
-                    keep = np.ones(len(js), dtype=bool)  
-                    order = np.argsort(h)       # как в SciPy  
-                    for idx in order[::-1]:  
-                        if not keep[idx]:  
-                            continue  
-                        p = idx - 1  
-                        while p >= 0 and js[idx] - js[p] < 5:  
-                            keep[p] = False  
-                            p -= 1  
-                        p = idx + 1  
-                        while p < len(js) and js[p] - js[idx] < 5:  
-                            keep[p] = False  
-                            p += 1  
-                # порог ПОСЛЕ NMS: подпороговый пик тоже подавляет  
-                # соседей — семантика find_peaks + фильтрация по pk_db  
-                for j in js[keep]:  
-                    if above[k, j]:  
-                        raw.append((sm_all[k, j], int(i0s[k]),  
-                                    ja + int(j), pk_db_all[k, j]))  
         if prof is not None:  
-            prof['peaks'] += time.perf_counter() - t0  
+            prof['local_max'] += time.perf_counter() - t0  
+            t0 = time.perf_counter()  
+
+        # NMS distance=5 — жадный, точная семантика SciPy: обход по  
+        # убыванию высоты, пик подавляет соседей в той же строке  
+        # ближе 5 бинов; подавленный сам никого не подавляет.  
+        # Numba-ядро при наличии, иначе per-row Python fallback.  
+        rows, cols = np.nonzero(cand_mask)  
+        if len(rows):  
+            h_all = sm_all[rows, cols]  
+            # границы строк: bounds[k]..bounds[k+1] — индексы строки k  
+            n_rows = sm_all.shape[0]  
+            bounds = np.zeros(n_rows + 1, dtype=np.int64)  
+            bounds[1:] = np.cumsum(np.bincount(  
+                rows, minlength=n_rows))  
+            if _HAVE_NUMBA:  
+                keep = _nms_rows(rows, cols, h_all, bounds)  
+            else:  
+                # fallback: тот же жадный NMS, per-row Python  
+                keep = np.ones(len(rows), dtype=bool)  
+                for k in range(n_rows):  
+                    s0, e0 = bounds[k], bounds[k + 1]  
+                    if e0 - s0 <= 1:  
+                        continue  
+                    js = cols[s0:e0]  
+                    h = h_all[s0:e0]  
+                    order = np.argsort(-h, kind='stable')  
+                    alive = np.ones(len(js), dtype=bool)  
+                    for idx in order:  
+                        if not alive[idx]:  
+                            continue  
+                        j0 = js[idx]  
+                        # подавляем только ближних соседей — без  
+                        # создания маски на всю строку  
+                        for p in range(idx - 1, -1, -1):  
+                            if j0 - js[p] >= 5:  
+                                break  
+                            alive[p] = False  
+                        for p in range(idx + 1, len(js)):  
+                            if js[p] - j0 >= 5:  
+                                break  
+                            alive[p] = False  
+                    keep[s0:e0] = alive  
+            # порог ПОСЛЕ NMS: подпороговый пик тоже подавляет соседей  
+            for gi in np.nonzero(keep)[0]:  
+                k, j = rows[gi], cols[gi]  
+                if above[k, j]:  
+                    raw.append((sm_all[k, j], int(i0s[k]),  
+                                ja + int(j), pk_db_all[k, j]))  
+        if prof is not None:  
+            prof['nms'] += time.perf_counter() - t0  
 
     raw.sort(key=lambda r: -r[0])  
     # NMS по корзинам (i0-шаг, частота): кандидат подавляется, если  
@@ -164,10 +222,13 @@ def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0,
         q = i0 // i0_step  
         fq = j // 4  
         suppressed = False  
-        for dq in (-4, -3, -2, -1, 0, 1, 2, 3, 4):  
+        for dq in range(-4, 5):  
             for dfq in (-1, 0, 1):  
-                for old_j in buckets.get((q + dq, fq + dfq), ()):  
-                    if abs(j - old_j) <= 3:  
+                for old_i0, old_j in buckets.get((q + dq, fq + dfq), ()):  
+                    # точное условие исходного any(): корзины — только  
+                    # ускоряющая структура, не замена проверки  
+                    if (abs(i0 - old_i0) <= 4 * i0_step  
+                            and abs(j - old_j) <= 3):  
                         suppressed = True  
                         break  
                 if suppressed:  
@@ -177,7 +238,7 @@ def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0,
         if suppressed:  
             continue  
         out.append(r)  
-        buckets.setdefault((q, fq), []).append(j)  
+        buckets.setdefault((q, fq), []).append((i0, j))  
     if diag_fs:  
         sel = out[:max_peaks]  
         diag = ' '.join(  
@@ -308,7 +369,7 @@ def main():
   
     win = int(chunk_s * FS_REF)  
     hop = int(hop_s * FS_REF)  
-    prof = {'fft': 0.0, 'peaks': 0.0}   # профиль scan_chunk  
+    prof = {'fft': 0.0, 'median': 0.0, 'local_max': 0.0, 'nms': 0.0}  
     hits = []                       # все кандидаты (t, f, pk_db)  
     for w0 in range(0, len(iwave) - win + 1, hop):  
         c0 = ana64a(iwave[w0:w0 + win])  
@@ -332,7 +393,8 @@ def main():
             print(f'# hit t={t:7.2f}s f={f:8.2f}Hz pk={p:5.1f}dB',  
                   file=sys.stderr)  
   
-    print(f"# prof: fft={prof['fft']:.1f}s peaks={prof['peaks']:.1f}s",  
+    print(f"# prof: fft={prof['fft']:.1f}s median={prof['median']:.1f}s "  
+          f"local_max={prof['local_max']:.1f}s nms={prof['nms']:.1f}s",  
           file=sys.stderr)  
   
     # confirm: только сигналы с периодом sync 2.496 с  
