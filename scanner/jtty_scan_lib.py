@@ -326,4 +326,496 @@ def confirm_periodic(hits, period=SYNC_PERIOD, tol=0.15, min_hits=4,
                 break  
         if not dup:  
             merged.append(o)  
-    return [(f, n, t0, pk) for f, n, t0, pk, _ in merged]  
+    return [(f, n, t0, pk) for f, n, t0, pk, _ in merged]    
+  
+  
+# ============================================================================  
+# ДЕКОД КАДРА — порт из decoders/jtty_reference.py (бит-в-бит).  
+# Используется decoders/jtty_scan_decoder.py: сканер даёт (i0, f1),  
+# здесь — верификация sync -> коррелятор payload -> list-WAVA -> CRC -> TEXT5.  
+# ============================================================================  
+  
+N_DATA       = 46             # 34 payload + 12 CRC  
+PAYLOAD_BITS = 34  
+CRC_BITS     = 12  
+NU           = 9              # memory_nu, K=10  
+NSTATES      = 1 << NU        # 512  
+G0, G1       = 0o1167, 0o1545  
+REG_MASK     = (1 << (NU + 1)) - 1  
+STATE_MASK   = NSTATES - 1  
+CRC_POLY     = 0x80F  
+CRC_TOP      = 1 << (CRC_BITS - 1)  
+CRC_MASK     = (1 << CRC_BITS) - 1  
+ALPHABET     = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ +-./?!\"#$%,&*()_'=[]{}<>|:;"  
+NEG_INF      = -1.0e30  
+  
+COHERENT_LENGTHS = (1, 2, 4)  
+CIRCULAR_PASSES  = 2  
+PER_STATE_WIDTH  = 4  
+MAX_HYPOTHESES   = 4  
+RESERVED_BIT     = 33         # 1-based  
+  
+  
+def gen_ctones(nss=NSS):  
+    """Эталоны 4 тонов для коррелятора (gen_ctones.f90)."""  
+    twopi = 2.0 * np.pi  
+    baud = FS6 / nss  
+    dt = 1.0 / FS6  
+    ct = np.zeros((nss, 4), dtype=np.complex128)  
+    for i in range(4):  
+        phi = 0.0  
+        dphi = twopi * i * baud * dt  
+        for j in range(nss):  
+            ct[j, i] = complex(np.cos(phi), np.sin(phi))  
+            phi += dphi  
+    return ct  
+  
+  
+def twkfreq(x, df_hz, fs=FS6):  
+    """Сдвиг частоты комплексного сигнала (twkfreq.f90)."""  
+    n = np.arange(len(x))  
+    return x * np.exp(2j * np.pi * df_hz * n / fs)  
+  
+  
+def _db(x):  
+    return 10.0 * np.log10(x) if x > 0 else -99.0  
+  
+  
+def _nint(x):  
+    """Fortran NINT: half away from zero."""  
+    return int(np.floor(x + 0.5)) if x >= 0 else -int(np.floor(-x + 0.5))  
+  
+  
+# --- TBCC: таблицы переходов -------------------------------------------------  
+def _parity(v):  
+    return bin(v).count('1') & 1  
+  
+  
+def _tbcc_transition(state, bit):  
+    reg = ((state << 1) | bit) & REG_MASK  
+    b0 = _parity(reg & G0)  
+    b1 = _parity(reg & G1)  
+    return reg & STATE_MASK, 2 * b0 + (b0 ^ b1)  
+  
+  
+_NEXT = np.zeros((NSTATES, 2), dtype=np.int32)  
+_TONE = np.zeros((NSTATES, 2), dtype=np.int32)  
+for _s in range(NSTATES):  
+    for _b in range(2):  
+        _NEXT[_s, _b], _TONE[_s, _b] = _tbcc_transition(_s, _b)  
+  
+  
+def _coherent_metric(corr, first_symbol, tones):  
+    s = 0j  
+    for off, t in enumerate(tones):  
+        s += corr[t, first_symbol + off]  
+    return (s.real * s.real + s.imag * s.imag) / len(tones)  
+  
+  
+def _tailbiting_state(bits):  
+    st = 0  
+    for i in range(N_DATA - NU, N_DATA):  
+        st = ((st << 1) | bits[i]) & STATE_MASK  
+    return st  
+  
+  
+def _crc_valid(bits):  
+    reg = 0  
+    for i in range(N_DATA):  
+        reg ^= bits[i] << (CRC_BITS - 1)  
+        if reg & CRC_TOP:  
+            reg = ((reg << 1) ^ CRC_POLY) & CRC_MASK  
+        else:  
+            reg = (reg << 1) & CRC_MASK  
+    return reg == 0  
+  
+  
+def _candidate_identity(bits):  
+    ident = 0  
+    for i in range(N_DATA):  
+        if bits[i]:  
+            ident |= 1 << i  
+    return ident  
+  
+  
+def _score_candidate(corr, coherent_length, bits):  
+    start = _tailbiting_state(bits)  
+    end = start  
+    metric = 0.0  
+    for bs in range(0, N_DATA, coherent_length):  
+        bl = min(coherent_length, N_DATA - bs)  
+        tones = []  
+        for off in range(bl):  
+            end, t = _NEXT[end, bits[bs + off]], _TONE[end, bits[bs + off]]  
+            tones.append(int(t))  
+        metric += _coherent_metric(corr, bs, tones)  
+    return metric, end == start  
+  
+  
+def _survivor_precedes(cand, sv, prefix_length):  
+    if cand[1] != sv[1]:  
+        return cand[1] > sv[1]  
+    if cand[2] != sv[2]:  
+        return cand[2] < sv[2]  
+    for i in range(prefix_length):  
+        if cand[3][i] != sv[3][i]:  
+            return cand[3][i] < sv[3][i]  
+    return False  
+  
+  
+def _insert_survivor(lst, cand, width, prefix_length):  
+    for i, sv in enumerate(lst):  
+        if not sv[0]:  
+            continue  
+        if sv[2] != cand[2]:  
+            continue  
+        if sv[3][:prefix_length] != cand[3][:prefix_length]:  
+            continue  
+        if cand[1] <= sv[1]:  
+            return  
+        del lst[i]  
+        break  
+    pos = len(lst)  
+    for i, sv in enumerate(lst):  
+        if (not sv[0]) or _survivor_precedes(cand, sv, prefix_length):  
+            pos = i  
+            break  
+    if pos >= width:  
+        return  
+    lst.insert(pos, cand)  
+    del lst[width:]  
+  
+  
+if _HAVE_NUMBA:  
+    @njit(cache=True)  
+    def _nb_precedes(cm, co, cb, sm, so, sb, prefix):  
+        if cm != sm:  
+            return cm > sm  
+        if co != so:  
+            return co < so  
+        for i in range(prefix):  
+            if cb[i] != sb[i]:  
+                return cb[i] < sb[i]  
+        return False  
+  
+    @njit(cache=True)  
+    def _nb_insert(met, org, bits, cnt, cm, co, cb, width, prefix):  
+        for i in range(cnt):  
+            if org[i] != co:  
+                continue  
+            same = True  
+            for j in range(prefix):  
+                if bits[i, j] != cb[j]:  
+                    same = False  
+                    break  
+            if same:  
+                if cm <= met[i]:  
+                    return cnt  
+                for k in range(i, cnt - 1):  
+                    met[k] = met[k + 1]  
+                    org[k] = org[k + 1]  
+                    bits[k, :] = bits[k + 1, :]  
+                cnt -= 1  
+                break  
+        pos = cnt  
+        for i in range(cnt):  
+            if _nb_precedes(cm, co, cb, met[i], org[i], bits[i], prefix):  
+                pos = i  
+                break  
+        if pos >= width:  
+            return cnt  
+        n = cnt if cnt < width else width - 1  
+        for k in range(n, pos, -1):  
+            met[k] = met[k - 1]  
+            org[k] = org[k - 1]  
+            bits[k, :] = bits[k - 1, :]  
+        met[pos] = cm  
+        org[pos] = co  
+        bits[pos, :] = cb  
+        return cnt + 1 if cnt < width else width  
+  
+    @njit(cache=True)  
+    def _nb_trellis(bend, bmet, bbits, bstarts, blens, bcounts,  
+                    reserved0, width, passes, ndata):  
+        ns = 512  
+        pm = np.zeros((ns, width))  
+        po = np.zeros((ns, width), np.int32)  
+        pb = np.zeros((ns, width, ndata), np.int8)  
+        pc = np.zeros(ns, np.int32)  
+        cm_ = np.zeros((ns, width))  
+        co_ = np.zeros((ns, width), np.int32)  
+        cb_ = np.zeros((ns, width, ndata), np.int8)  
+        cc = np.zeros(ns, np.int32)  
+        for s in range(ns):  
+            pc[s] = 1  
+            po[s, 0] = s  
+        for _ in range(passes):  
+            for s in range(ns):  
+                for i in range(pc[s]):  
+                    po[s, i] = s  
+                    pb[s, i, :] = 0  
+            for bi in range(len(bstarts)):  
+                bs = bstarts[bi]  
+                bl = blens[bi]  
+                bc = bcounts[bi]  
+                has_res = bs <= reserved0 < bs + bl  
+                cc[:] = 0  
+                for s in range(ns):  
+                    for i in range(pc[s]):  
+                        m0 = pm[s, i]  
+                        o0 = po[s, i]  
+                        for w in range(bc):  
+                            if has_res and bbits[bi, w, reserved0 - bs] != 0:  
+                                continue  
+                            es = int(bend[bi, s, w])  
+                            ext = pb[s, i].copy()  
+                            for o in range(bl):  
+                                ext[bs + o] = bbits[bi, w, o]  
+                            cc[es] = _nb_insert(  
+                                cm_[es], co_[es], cb_[es], cc[es],  
+                                m0 + bmet[bi, s, w], o0, ext,  
+                                width, bs + bl)  
+                pm, cm_ = cm_, pm  
+                po, co_ = co_, po  
+                pb, cb_ = cb_, pb  
+                pc, cc = cc, pc  
+        return pm, po, pb, pc  
+  
+  
+def list_wava(corr, coherent_length, prune_reserved_zero=True):  
+    """jtty_tbcc_list_wava — бит-в-бит порт. corr: (4,46) complex.  
+    Возвращает (cands, pool_count)."""  
+    block_count = (N_DATA + coherent_length - 1) // coherent_length  
+  
+    block_starts, block_lengths = [], []  
+    branch_bits, branch_end, branch_met = [], [], []  
+    for bi in range(block_count):  
+        bs = bi * coherent_length  
+        bl = min(coherent_length, N_DATA - bs)  
+        block_starts.append(bs)  
+        block_lengths.append(bl)  
+        bcount = 1 << bl  
+        bb = [[(w >> (bl - 1 - o)) & 1 for o in range(bl)]  
+              for w in range(bcount)]  
+        be = np.zeros((NSTATES, bcount), np.int32)  
+        bm = np.zeros((NSTATES, bcount))  
+        for w in range(bcount):  
+            ib = bb[w]  
+            for s in range(NSTATES):  
+                st, tones = s, []  
+                for o in range(bl):  
+                    tones.append(int(_TONE[st, ib[o]]))  
+                    st = _NEXT[st, ib[o]]  
+                be[s, w] = st  
+                bm[s, w] = _coherent_metric(corr, bs, tones)  
+        branch_bits.append(bb)  
+        branch_end.append(be)  
+        branch_met.append(bm)  
+  
+    if _HAVE_NUMBA and prune_reserved_zero:  
+        maxbc = max(1 << bl for bl in block_lengths)  
+        bend = np.zeros((block_count, NSTATES, maxbc), np.int32)  
+        bmet = np.zeros((block_count, NSTATES, maxbc))  
+        bbits = np.zeros((block_count, maxbc, N_DATA), np.int8)  
+        bstarts = np.array(block_starts, np.int32)  
+        blens = np.array(block_lengths, np.int32)  
+        bcounts = np.array([1 << bl for bl in block_lengths], np.int32)  
+        for bi in range(block_count):  
+            bc = int(bcounts[bi])  
+            bend[bi, :, :bc] = branch_end[bi]  
+            bmet[bi, :, :bc] = branch_met[bi]  
+            for w in range(bc):  
+                bbits[bi, w, :block_lengths[bi]] = branch_bits[bi][w]  
+        pm, po, pb, pc = _nb_trellis(  
+            bend, bmet, bbits, bstarts, blens, bcounts,  
+            RESERVED_BIT - 1, PER_STATE_WIDTH, CIRCULAR_PASSES, N_DATA)  
+        previous = [[[True, float(pm[s, i]), int(po[s, i]),  
+                      pb[s, i].tolist()]  
+                     for i in range(int(pc[s]))]  
+                    for s in range(NSTATES)]  
+    else:  
+        previous = [[] for _ in range(NSTATES)]  
+        for s in range(NSTATES):  
+            previous[s] = [[True, 0.0, s, [0] * N_DATA]]  
+        for _wrap in range(CIRCULAR_PASSES):  
+            for s in range(NSTATES):  
+                for sv in previous[s]:  
+                    if sv[0]:  
+                        sv[2] = s  
+                        sv[3] = [0] * N_DATA  
+            for bi in range(block_count):  
+                bs, bl = block_starts[bi], block_lengths[bi]  
+                bcount = 1 << bl  
+                contains_reserved = (bs <= RESERVED_BIT - 1 < bs + bl)  
+                current = [[] for _ in range(NSTATES)]  
+                for s in range(NSTATES):  
+                    for sv in previous[s]:  
+                        if not sv[0]:  
+                            continue  
+                        for w in range(bcount):  
+                            if prune_reserved_zero and contains_reserved and \
+                               branch_bits[bi][w][RESERVED_BIT - 1 - bs] != 0:  
+                                continue  
+                            es = int(branch_end[bi][s, w])  
+                            ext = [True, sv[1] + branch_met[bi][s, w],  
+                                   sv[2], sv[3][:]]  
+                            ext[3][bs:bs + bl] = branch_bits[bi][w]  
+                            _insert_survivor(current[es], ext,  
+                                             PER_STATE_WIDTH, bs + bl)  
+                previous = current  
+  
+    pool = {}  
+    for s in range(NSTATES):  
+        for sv in previous[s]:  
+            if not sv[0] or sv[2] != s:  
+                continue  
+            ident = _candidate_identity(sv[3])  
+            if ident in pool:  
+                if sv[1] > pool[ident][3] or \
+                   (sv[1] == pool[ident][3] and s < pool[ident][4]):  
+                    pool[ident][3], pool[ident][4] = sv[1], s  
+                continue  
+            cm, closed = _score_candidate(corr, coherent_length, sv[3])  
+            if not closed:  
+                raise RuntimeError('closed TBCC survivor failed clean scoring')  
+            pool[ident] = [sv[3], ident, cm, sv[1], s, _crc_valid(sv[3])]  
+  
+    cands = sorted(pool.values(),  
+                   key=lambda c: (-c[2], c[1], c[4], -c[3]))  
+    return cands[:MAX_HYPOTHESES], len(pool)  
+  
+  
+def jtty_tbcc_decode(zsym, zhalf):  
+    """Лестница L=1,2,4 на zsym, затем L=1 на zhalf.  
+    -> (payload34|None, success, result-dict)."""  
+    result = dict(accepted_hypothesis_rank=0, exported_candidate_count=0,  
+                  circular_candidate_count=0, coherent_block_length=0,  
+                  evaluated_rung_count=0, accepted_identity=0,  
+                  accepted_metric=NEG_INF,  
+                  used_half_symbol_observation=False)  
+  
+    for rung, cl in enumerate(COHERENT_LENGTHS, start=1):  
+        cands, pool_count = list_wava(zsym, cl)  
+        result['exported_candidate_count'] = len(cands)  
+        result['circular_candidate_count'] = pool_count  
+        result['coherent_block_length'] = cl  
+        for rank, c in enumerate(cands, start=1):  
+            if not c[5]:  
+                continue  
+            if all(b == 0 for b in c[0][:PAYLOAD_BITS]):  
+                break  
+            result.update(accepted_hypothesis_rank=rank,  
+                          accepted_identity=c[1],  
+                          accepted_metric=c[2],  
+                          evaluated_rung_count=rung)  
+            return c[0][:PAYLOAD_BITS], True, result  
+  
+    cands, pool_count = list_wava(zhalf.astype(np.complex128), 1)  
+    result['exported_candidate_count'] = len(cands)  
+    result['circular_candidate_count'] = pool_count  
+    result['coherent_block_length'] = 1  
+    for rank, c in enumerate(cands, start=1):  
+        if not c[5]:  
+            continue  
+        if all(b == 0 for b in c[0][:PAYLOAD_BITS]):  
+            break  
+        result.update(accepted_hypothesis_rank=rank,  
+                      accepted_identity=c[1],  
+                      accepted_metric=c[2],  
+                      evaluated_rung_count=4,  
+                      used_half_symbol_observation=True)  
+        return c[0][:PAYLOAD_BITS], True, result  
+  
+    result['evaluated_rung_count'] = 4  
+    return None, False, result  
+  
+  
+def correlate_payload(c1, payload_start, nss=NSS):  
+    """zsym (4,46) complex, zhalf (4,46) real."""  
+    ref = np.exp(2j * np.pi * np.outer(np.arange(4), np.arange(nss)) / nss)  
+    zsym = np.zeros((4, N_DATA), dtype=np.complex128)  
+    zhalf = np.zeros((4, N_DATA))  
+    half = nss // 2  
+    avail = min(N_DATA, (len(c1) - payload_start) // nss)  
+    for sym in range(avail):  
+        first = payload_start + sym * nss  
+        seg = c1[first:first + nss]  
+        z = np.conj(ref) @ seg  
+        zsym[:, sym] = z  
+        e = np.abs(ref[:, :half] @ np.conj(seg[:half])) ** 2 + \
+            np.abs(ref[:, half:] @ np.conj(seg[half:])) ** 2  
+        zhalf[:, sym] = np.sqrt(e)  
+    return zsym, zhalf  
+  
+  
+def unpack_payload(payload34):  
+    """34 бита MSB-first -> (text, eom, valid)."""  
+    atom = 0  
+    for i in range(32):  
+        atom = (atom << 1) | payload34[i]  
+    reserved = payload34[32]  
+    eom = payload34[33]  
+    if reserved != 0 or atom == 0 or (atom & 0x03) != 3:  
+        return '', eom, False  
+    packed = atom >> 2  
+    chars = []  
+    for i in range(4, -1, -1):  
+        idx = (packed >> (6 * i)) & 0x3F  
+        chars.append(ALPHABET[idx])  
+    return ''.join(chars), eom, True  
+  
+  
+# --- точка входа для JttyScanDecoder ------------------------------------------  
+_CTONES = gen_ctones(NSS)          # эталоны тонов — один раз на модуль  
+  
+  
+def decode_frame(c0, i0, f1, n_valid, smin=3.0, soft_min=0.45):  
+    """Декод одного кадра по известным (i0, f1) из scan_chunk.  
+  
+    c0      — complex @6k (ana64a), длина >= n_valid  
+    i0      — начало sync-слова, сэмплы @6k  
+    f1      — частота первого тона, Гц (уже с интерполяцией, если есть)  
+    n_valid — число валидных сэмплов в c0  
+    smin    — порог ssnr, дБ  
+    soft_min— порог мягкого гейта (доля энергии на sync-тонах)  
+  
+    Возвращает dict(text, f1, snr, nsync, eom, tbcc) или None —  
+    кадр не прошёл гейт/FEC. AFC: caller берёт res['f1'] - f0."""  
+    nframe6 = 59 * NSS  
+    if i0 < 0 or i0 + nframe6 > n_valid:  
+        return None  
+  
+    c1 = twkfreq(c0[:n_valid], -f1)  
+  
+    # --- верификация sync: 13 символов против IS13 ---  
+    pt = pa = 0.0  
+    irx = [-1] * 13  
+    for j in range(13):  
+        s0 = i0 + j * NSS  
+        if s0 + NSS > n_valid:  
+            break  
+        pow4 = np.abs(np.conj(_CTONES).T @ c1[s0:s0 + NSS]) ** 2  
+        irx[j] = int(np.argmax(pow4))  
+        pt += pow4[IS13[j]]  
+        pa += pow4.sum()  
+    nsync = sum(1 for j in range(13) if irx[j] == IS13[j])  
+    pn = (pa - pt) / 3.0  
+    ssnr = _db(pt / pn) if pn > 0 else -99.0  
+  
+    soft = pt / pa if pa > 0 else 0.0  
+    gate = (nsync > 6 and ssnr > smin) or \
+           (soft > soft_min and ssnr > smin - 3.0)  
+    if not gate:  
+        return None  
+  
+    # --- payload: 46 символов -> list-WAVA -> CRC -> TEXT5 ---  
+    pstart = i0 + 13 * NSS  
+    zsym, zhalf = correlate_payload(c1, pstart)  
+    payload, ok, tbcc_res = jtty_tbcc_decode(zsym, zhalf)  
+    if not ok:  
+        return None  
+    text, eom, valid = unpack_payload(payload)  
+    if not valid:  
+        return None  
+    return dict(text=text, f1=f1, snr=ssnr, nsync=nsync,  
+                eom=eom, tbcc=tbcc_res)  

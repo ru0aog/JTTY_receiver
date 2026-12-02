@@ -15,8 +15,9 @@ from scanner.scanner import Scanner
 from tracking.signal_manager import SignalManager  
 from decoders.cw_decoder import CwDecoder  
 from decoders.rtty_decoder import RttyDecoder  
-from decoders.jtty_decoder import JttyDecoder    
-from decoders.jtty_probe_manager import JttyProbeManager    
+from decoders.jtty_decoder import JttyDecoder          # только FIXED_MODE/трекер    
+from decoders.jtty_scan_decoder import JttyScanDecoder  # сканерный путь    
+from decoders.jtty_probe_manager import JttyProbeManager      
   
 def make_jtty_decoder(f0):      
     """Фабрика JTTY-декодера по config.JTTY_ENGINE."""      
@@ -415,15 +416,11 @@ class DspWorker(threading.Thread):
                                             f=round(f_med, 1),  
                                             reason='decoder_budget')  
                                 continue  
-                            # сканер даёт f_med с точностью ~0.4 Гц —      
-                            # ограничение гёрцеля (±15 Гц) не играет;      
-                            # JttyDecoder лёгкий, JttyReference не нужен      
-                            dec = JttyDecoder(f_med)      
-                            if hasattr(dec, 'set_lossless'):      
-                                dec.set_lossless(False)      
-                            elif hasattr(dec, 'lossless'):      
-                                dec.lossless = False      
-                            self._scan_decoders[f_med] = [dec, '', now_s, 0.0]    
+                            # сканер даёт f_med (~0.4 Гц) и t0 — декодер    
+                            # ищет sync в узком окне f0±ftol, t0±tol;    
+                            # AFC подстраивает f0 между кадрами    
+                            dec = JttyScanDecoder(f_med)    
+                            self._scan_decoders[f_med] = [dec, '', now_s, 0.0]      
                             logger.emit("JTTY_SCAN_DECODE_START",  
                                         f0=round(f_med, 2), hits=n_hits)  
                             
@@ -693,17 +690,12 @@ def main():
     src = AudioSource(wav=args.wav, device=args.device)    
     worker = DspWorker(src, ui_q)    
     
-    # прогрев numba-JIT: первый feed() компилирует @njit-функции —    
-    # делаем это до старта DSP-потока, иначе компиляция съест    
-    # аудиоблоки и даст всплеск AUDIO_DROP    
-    # прогрев декодера, который реально работает в сканерном пути    
-    _w = JttyDecoder(getattr(config, 'FIXED_JTTY_F0', 953.125))    
+    # прогрев сканерного декодера: worker-поток, аллокации,    
+    # Numba-ядра decode_frame (если портированы с @njit) —    
+    # до старта DSP-потока, иначе компиляция съест аудиоблоки    
+    _w = JttyScanDecoder(getattr(config, 'FIXED_JTTY_F0', 953.125))    
     _w.process(np.zeros(config.FS * 2, dtype=np.float32))    
-    if hasattr(_w, 'flush'):    
-        _w.flush()    
     _w.close()    
-    # прогрев Numba-NMS сканера: первая компиляция ~1-2 с — до старта    
-    # потоков, иначе первый цикл сканирования съест интервал    
     ui = WaterfallUI(ui_q)  
     ui.worker = worker  
     if args.device is not None:                     # предвыбор из --device  
