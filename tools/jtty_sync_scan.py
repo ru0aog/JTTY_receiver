@@ -11,7 +11,7 @@
 import sys  
 import numpy as np  
 from scipy.io import wavfile  
-from scipy.signal import resample_poly  
+from scipy.signal import resample_poly, find_peaks  
 from fractions import Fraction  
   
 # --- константы из decoders/jtty_reference.py ---  
@@ -56,10 +56,12 @@ def gen_syncwave(nss=NSS):
     return csync  
   
   
-def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0):  
+def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0,  
+               max_peaks=8):  
     """Один чанк complex @6k -> список кандидатов (spk, i0, j, pk_db).  
-    На каждом сдвиге i0 — argmax сглаженного спектра, если он выше  
-    медианы шума на thr_db. Дедуп: пик живёт на соседних i0 — берём max."""  
+    На каждом сдвиге i0 — ВСЕ локальные максимумы сглаженного спектра  
+    (find_peaks, distance=5 бинов) выше медианы на thr_db, не более  
+    max_peaks по мощности. Дедуп: пик живёт на соседних i0 — берём max."""  
     i0_max = n_valid - N13  
     raw = []  
     for i0 in range(0, i0_max + 1, i0_step):  
@@ -70,11 +72,13 @@ def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0):
         sm = (s[ja-2:jb+1] + 2*s[ja-1:jb+2] + 3*s[ja:jb+3]  
               + 2*s[ja+1:jb+4] + s[ja+2:jb+5])  
         noise = np.median(sm) or 1e-30  
-        k = int(np.argmax(sm))  
-        pk_db = 10 * np.log10(sm[k] / noise)  
-        if pk_db >= thr_db:  
-            raw.append((sm[k], i0, ja + k, pk_db))  
-    # дедуп по (i0, j)-окрестности: один пик виден на нескольких сдвигах  
+        # локальные максимумы, разнесённые >= 5 бинов (NMS по частоте)  
+        for k in find_peaks(sm, distance=5)[0]:  
+            pk_db = 10 * np.log10(sm[k] / noise)  
+            if pk_db >= thr_db:  
+                raw.append((sm[k], i0, ja + k, pk_db))  
+    # дедуп по (i0, j)-окрестности: один пик виден на нескольких сдвигах;  
+    # сортировка по мощности — слабый пик не вытесняет сильного соседа  
     raw.sort(key=lambda c: -c[0])  
     out = []  
     for spk, i0, j, pk_db in raw:  
@@ -82,7 +86,7 @@ def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0):
                for o in out):  
             continue                # дубль того же пика  
         out.append((spk, i0, j, pk_db))  
-    return out  
+    return out[:max_peaks]  
   
 def confirm_periodic(hits, period=SYNC_PERIOD, tol=0.15, min_hits=4,  
                      f_tol=3.0):  
@@ -171,6 +175,8 @@ def main():
     hop_s   = opt('hop-s', 1.5)  
     i0_step = max(1, int(opt('hop-ms', 2.0) * FS6 / 1000))  # сэмплы @6k  
     min_hits = int(opt('min-hits', 4))               # hits на решётке для confirm  
+    diag_f = [float(v) for a in argv if a.startswith('--diag-f=')  
+              for v in a.split('=', 1)[1].split(',')]  # частоты для отладки  
   
     fs, data = wavfile.read(wav)  
     if data.ndim > 1:  
@@ -206,6 +212,12 @@ def main():
                    for h in hits):  
                 continue  
             hits.append((t, f, pk_db))  
+  
+    # диагностика: сырые hits вблизи заданных частот (до confirm)  
+    for t, f, p in hits:  
+        if any(abs(f - df) < 5 for df in diag_f):  
+            print(f'# hit t={t:7.2f}s f={f:8.2f}Hz pk={p:5.1f}dB',  
+                  file=sys.stderr)  
   
     # confirm: только сигналы с периодом sync 2.496 с  
     for f_med, n, t0, pk in confirm_periodic(hits, min_hits=min_hits):  
