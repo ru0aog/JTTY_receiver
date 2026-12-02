@@ -96,9 +96,11 @@ class DspWorker(threading.Thread):
             from scanner.jtty_band_scanner import JttyBandScanner  
             self._band_scanner = JttyBandScanner()   # in_q/res_q внутри  
             self._band_scanner.start()  
-        self.fixed_dec = None  
-        self.fixed_text = ''  
-        self._pending_src = None  
+        self.fixed_dec = None    
+        self.fixed_text = ''    
+        self._pending_src = None      
+        self._pending_dec_f0 = None   # f0 ручного декодера из UI (клик)      
+        self._now_s = 0.0             # текущее время потока (sample_start/FS)    
         # JTTY probe manager — только в AUTO_DETECT; в FIXED_MODE  
         # пробники не нужны (один канал, без трекера)  
         self.probe_mgr = None if getattr(config, 'FIXED_MODE', False) \
@@ -120,10 +122,16 @@ class DspWorker(threading.Thread):
             else:  
                 self.fixed_dec = CwDecoder(config.FIXED_FREQ)  
   
-    def set_source(self, src):  
-        """Подменить источник (вызывается из UI-потока).  
-        Открытие — ленивое, в run(): UI не блокируется на драйвере."""  
-        self._pending_src = src  
+    def set_source(self, src):    
+        """Подменить источник (вызывается из UI-потока).    
+        Открытие — ленивое, в run(): UI не блокируется на драйвере."""    
+        self._pending_src = src    
+    
+    def set_manual_decoder(self, f0_hz):    
+        """Создать JTTY-декодер на частоте f0 (клик по спектроскопу).    
+        Вызывается из UI-потока; создание — в run(), владение как у    
+        сканерных декодеров."""    
+        self._pending_dec_f0 = float(f0_hz)    
   
     def _apply_pending_src(self):  
         src = getattr(self, '_pending_src', None)  
@@ -168,7 +176,33 @@ class DspWorker(threading.Thread):
             from scanner.jtty_band_scanner import JttyBandScanner  
             self._band_scanner = JttyBandScanner()  
             self._band_scanner.start()  
-  
+
+    def _apply_pending_dec(self):    
+        """Создать декодер по клику UI. Дедуп по SCAN_F_TOL — повторный    
+        клик рядом с живым декодером не плодит дубль."""    
+        f0 = getattr(self, '_pending_dec_f0', None)    
+        if f0 is None:    
+            return    
+        self._pending_dec_f0 = None    
+        f_tol = getattr(config, 'SCAN_F_TOL', 40.0)    
+        dup = any(abs(f0 - f0s) < f_tol for f0s in self._scan_decoders)    
+        dup = dup or any(    
+            abs(f0 - getattr(d, 'f0', getattr(d, 'f0_hz', 0.0))) < f_tol    
+            for d in self._jtty_decoders.values())    
+        if dup:    
+            logger.emit("JTTY_MANUAL_DECODE_SKIP", f0=round(f0, 1),    
+                        reason='dup')    
+            return    
+        total = len(self._jtty_decoders) + len(self._scan_decoders)    
+        if total >= getattr(config, 'MAX_JTTY_DECODERS', 3):    
+            logger.emit("JTTY_MANUAL_DECODE_SKIP", f0=round(f0, 1),    
+                        reason='decoder_budget')    
+            return    
+        dec = JttyAsyncDecoder(f0)      
+        # та же шкала, что у heartbeat: sample_start/FS (обновляется в цикле)      
+        self._scan_decoders[f0] = [dec, '', getattr(self, '_now_s', 0.0), 0.0]      
+        logger.emit("JTTY_MANUAL_DECODE_START", f0=round(f0, 2))      
+
     def run(self):  
         import traceback  
         try:  
@@ -178,8 +212,9 @@ class DspWorker(threading.Thread):
             logger.emit("AUDIO_ERROR", level="ERROR", error=str(e))  
         while not self._stop_event.is_set():  
             try:  
-                self._apply_pending_src()       # подмена источника из UI  
-                blk = self.src.read()      
+                self._apply_pending_src()       # подмена источника из UI    
+                self._apply_pending_dec()       # ручной декодер из UI    
+                blk = self.src.read()        
                 if blk is AUDIO_EOF:      
                     logger.emit("DSP_WAV_EOF")      
                     try:    
@@ -211,8 +246,9 @@ class DspWorker(threading.Thread):
                         self.fixed_text[-60:])])  
                     continue  
   
-                now_s = blk.sample_start / config.FS   # единая шкала    
-                # --- band-сканер: потоковая подача блоков. Окно истории    
+                now_s = blk.sample_start / config.FS   # единая шкала      
+                self._now_s = now_s   # для _apply_pending_dec: метка старта      
+                # --- band-сканер: потоковая подача блоков. Окно истории      
                 # и триггер скана — внутри scan-процесса (вариант 2):    
                 # скан стартует сразу, как только набралось минимальное    
                 # окно, без привязки к таймеру DSP.    
@@ -501,8 +537,9 @@ class DspWorker(threading.Thread):
 class WaterfallUI:  
     def __init__(self, ui_q):  
         self.ui_q = ui_q  
-        self.root = tk.Tk()  
-        self.root.title("JTTY receiver")  
+        self.root = tk.Tk()    
+        self.root.title("JTTY Receiver")    
+        self.root.resizable(False, False)   # фиксированный размер окна    
         self.worker = None          # назначается из main()  
   
         # --- выбор аудиовхода ---  
@@ -523,19 +560,21 @@ class WaterfallUI:
   
         # --- спектроскоп (линия текущего спектра) ---  
         self.spec_h = 80  
-        self.spec_cv = tk.Canvas(self.root, width=config.WF_W,  
-                                 height=self.spec_h, bg='black')  
-        self.spec_cv.pack()  
+        self.spec_cv = tk.Canvas(self.root, width=config.WF_W,    
+                                 height=self.spec_h, bg='black')    
+        self.spec_cv.pack()    
+        self.spec_cv.bind('<Button-1>', self.on_spec_click)    
         for f in range(500, config.BAND_HI, 500):   # частотная сетка  
             x = (f - config.BAND_LO) / (config.BAND_HI - config.BAND_LO) * config.WF_W  
             self.spec_cv.create_line(x, 0, x, self.spec_h, fill='#333333')  
             self.spec_cv.create_text(x + 2, 6, text=str(f), anchor='nw',  
                                      fill='#666666', font=('Consolas', 7))  
   
-        # --- регулировки уровня отображения ---  
-        self.cv = tk.Canvas(self.root, width=config.WF_W, height=config.WF_H,      
-                            bg='black', highlightthickness=0)      
-        self.cv.pack(fill='x')      
+        # --- водопад ---    
+        self.cv = tk.Canvas(self.root, width=config.WF_W, height=config.WF_H,        
+                            bg='black', highlightthickness=0)        
+        self.cv.pack(fill='x')        
+        self.cv.bind('<Button-1>', self.on_spec_click)   # клик -> декодер    
   
         # --- регулировки уровня отображения (под водопадом) ---    
         adj = tk.Frame(self.root)    
@@ -692,6 +731,17 @@ class WaterfallUI:
             logger.emit("AUDIO_SOURCE", wav=path)    
         except Exception as e:    
             logger.emit("AUDIO_ERROR", error=str(e))    
+
+    def on_spec_click(self, ev):    
+        """Клик по спектроскопу -> ручной JTTY-декодер на этой частоте."""    
+        if self.worker is None:    
+            return    
+        span = config.BAND_HI - config.BAND_LO    
+        f = config.BAND_LO + ev.x / config.WF_W * span    
+        # f0 = нижний тон: клик по центру полосы -> f0 = f - 1.5*шаг    
+        f0 = f - 1.5 * config.JTTY_TONE_STEP    
+        self.worker.set_manual_decoder(f0)    
+        logger.emit("UI_SPEC_CLICK", f=round(f, 1), f0=round(f0, 1))    
 
     def update_lanes(self, tracks):    
         width = int(self.lanes['width'])    
