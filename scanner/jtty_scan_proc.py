@@ -46,44 +46,81 @@ def scan_proc_main(in_q, out_q, cfg):
   
     _warmup(csync, ja, jb, i0_step, thr_db, max_peaks)  
   
-    hits = []                                 # (t_abs, f, pk_db)  
-    while True:  
-        item = in_q.get()                     # блокирующе — CPU не жрём  
-        if item is None:                      # poison pill  
-            return  
+    hits = []                                 # (t_abs, f, pk_db)    
+    # дедуп-индекс: ключ (f_округл, t_округл) -> True. Допуски дедупа    
+    # (±3 Гц, ±1 с) покрываются проверкой 3×3 соседних ячеек сетки    
+    # 6 Гц × 2 с — грубая сетка + точная проверка внутри неё.    
+    dedup = {}                                # (int, int) -> [(t, f)]    
+    while True:    
+        item = in_q.get()                     # блокирующе — CPU не жрём    
+        if item is None:                      # poison pill    
+            return    
         seg, t0_abs = item  
         try:  
-            # float32 @fs -> int16 @12k — тот же путь, что в offline main()  
+            if len(seg) < fs:                    # <1 с аудио — скан бессмыслен  
+                continue  
+            # seg — float32 нормализованный [-1,1] @fs (формат RingBuffer).  
+            # Если кольцо хранит int16-шкалу — убрать *32767 ниже.  
             x = resample_poly(seg.astype(np.float64),  
                               frac.numerator, frac.denominator)  
-            iwave = np.clip(x * 32767.0, -32768, 32767).astype(np.int16)  
-            c0 = ana64a(iwave)  
-            n6 = len(iwave) // 2  
-            c0[n6:] = 0.0  
-            seg_end = t0_abs + len(iwave) / FS_REF  
-  
-            for _spk, i0, j, pk_db in scan_chunk(  
-                    c0, n6, csync, ja, jb, i0_step, thr_db,  
-                    max_peaks=max_peaks):  
-                t = t0_abs + i0 / FS6         # абс. шкала — монотонная  
-                f = j * DF2  
-                # дедуп перекрывающихся окон: (f, t_abs) с допусками  
-                if any(abs(t - h[0]) < 1.0 and abs(f - h[1]) < 3.0  
-                       for h in hits):  
-                    continue  
-                hits.append((t, f, pk_db))  
-  
-            cut = seg_end - keep_s  
-            hits = [h for h in hits if h[0] > cut]  
+            iwave = np.clip(x * 32767.0, -32768, 32767).astype(np.int16)    
+            c0 = ana64a(iwave)    
+            n6 = len(iwave) // 2    
+            c0[n6:] = 0.0    
+            seg_end = t0_abs + len(iwave) / FS_REF    
+    
+            for _spk, i0, j, pk_db in scan_chunk(    
+                    c0, n6, csync, ja, jb, i0_step, thr_db,    
+                    max_peaks=max_peaks):    
+                t = t0_abs + i0 / FS6         # абс. шкала — монотонная    
+                f = j * DF2    
+                # дедуп перекрывающихся окон: (f, t_abs) с допусками    
+                # ±3 Гц / ±1 с — проверяем соседние ячейки сетки 6Гц×2с    
+                kt, kf = int(t / 2.0), int(f / 6.0)    
+                dup = False    
+                for dt in (-1, 0, 1):    
+                    for df in (-1, 0, 1):    
+                        for ht, hf in dedup.get((kt + dt, kf + df), ()):    
+                            if abs(t - ht) < 1.0 and abs(f - hf) < 3.0:    
+                                dup = True    
+                                break    
+                        if dup:    
+                            break    
+                    if dup:    
+                        break    
+                if dup:    
+                    continue    
+                hits.append((t, f, pk_db))    
+                dedup.setdefault((kt, kf), []).append((t, f))    
+    
+            cut = seg_end - keep_s    
+            hits = [h for h in hits if h[0] > cut]    
+            # пересборка dedup-индекса по живым hits — дешевле, чем    
+            # точечное удаление; раз в скан, O(len(hits))    
+            dedup = {}    
+            for ht, hf, _ in hits:    
+                dedup.setdefault((int(ht / 2.0), int(hf / 6.0)),    
+                                 []).append((ht, hf))    
   
             confirmed = confirm_periodic(hits, min_hits=min_hits)  
-            # heartbeat: частоты с hits за последние SCAN_LOST_S  
-            vis = sorted({round(h[1], 1) for h in hits  
-                          if h[0] > seg_end - lost_s})  
-            last_hit_abs = max((h[0] for h in hits), default=0.0)  
-            out_q.put(('scan_result',  
-                       [(f, n, t0, pk) for f, n, t0, pk in confirmed],  
-                       vis, last_hit_abs))  
-        except Exception as e:  
-            out_q.put(('error', repr(e)))  
+            # heartbeat: для каждой видимой частоты — время её последнего    
+            # hit. DSP продлевает жизнь декодера по СВОЕЙ частоте, а не по    
+            # глобальному максимуму (иначе шумовой hit на другой частоте    
+            # будет держать мёртвый декодер вечно).    
+            last_by_f = {}    
+            for h in hits:    
+                if h[0] > seg_end - lost_s:    
+                    k = round(h[1], 1)    
+                    if h[0] > last_by_f.get(k, 0.0):    
+                        last_by_f[k] = h[0]    
+            # sorted по (f, t) — f первый элемент кортежа, порядок по частоте  
+            vis = sorted(last_by_f.items())        # [(f, last_hit_abs)]  
+            last_hit_abs = max(last_by_f.values(), default=0.0)    
+            out_q.put(('scan_result',    
+                       [(f, n, t0, pk) for f, n, t0, pk in confirmed],    
+                       vis, last_hit_abs))    
+        except Exception as e:    
+            import traceback    
+            out_q.put(('error',    
+                       f'{e!r}\n{traceback.format_exc(limit=5)}'))    
 
