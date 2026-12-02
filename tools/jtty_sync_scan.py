@@ -57,38 +57,67 @@ def gen_syncwave(nss=NSS):
   
   
 def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0,  
-               max_peaks=8, diag_fs=()):  
+               max_peaks=8, diag_fs=(), batch_size=128):  
     """Один чанк complex @6k -> список кандидатов (spk, i0, j, pk_db).  
-    На каждом сдвиге i0 — ВСЕ локальные максимумы сглаженного спектра  
-    (find_peaks, distance=5 бинов) выше медианы на thr_db, не более  
-    max_peaks по мощности. Дедуп: пик живёт на соседних i0 — берём max."""  
+    Батч-FFT по batch_size сдвигов — та же сетка i0, та же логика:  
+    на каждом сдвиге ВСЕ локальные максимумы (find_peaks, distance=5)  
+    выше медианы на thr_db, не более max_peaks по мощности (multi-signal).  
+    Дедуп: пик живёт на соседних i0 — берём max."""  
     i0_max = n_valid - N13  
+    if i0_max < 0:  
+        return []  
     raw = []  
-    for i0 in range(0, i0_max + 1, i0_step):  
-        c = np.zeros(NFFT, dtype=np.complex128)  
-        c[:N13] = np.conj(csync) * c0[i0:i0 + N13]  
-        s = np.abs(np.fft.fft(c)[:NH2 + 1]) ** 2  
-        # треугольное сглаживание 5 бинов (jtty_decode.f90:124)  
-        sm = (s[ja-2:jb+1] + 2*s[ja-1:jb+2] + 3*s[ja:jb+3]  
-              + 2*s[ja+1:jb+4] + s[ja+2:jb+5])  
-        noise = np.median(sm) or 1e-30  
-        # локальные максимумы, разнесённые >= 5 бинов (NMS по частоте)  
-        for k in find_peaks(sm, distance=5)[0]:  
-            pk_db = 10 * np.log10(sm[k] / noise)  
-            if pk_db >= thr_db:  
-                raw.append((sm[k], i0, ja + k, pk_db))  
-    # дедуп по (i0, j)-окрестности: один пик виден на нескольких сдвигах;  
-    # сортировка по мощности — слабый пик не вытесняет сильного соседа  
-    raw.sort(key=lambda c: -c[0])  
+    csync_conj = np.conj(csync)  
+    offsets = np.arange(N13)  
+    i0_values = np.arange(0, i0_max + 1, i0_step, dtype=np.int64)  
+    for start in range(0, len(i0_values), batch_size):  
+        i0s = i0_values[start:start + batch_size]  
+        n = len(i0s)  
+        # окна для всех сдвигов батча — те же i0, что в исходном цикле  
+        seg = c0[i0s[:, None] + offsets[None, :]]  
+        block = np.zeros((n, NFFT), dtype=np.complex128)  
+        block[:, :N13] = seg * csync_conj[None, :]  
+        spec = np.fft.fft(block, axis=1)[:, :NH2 + 1]  
+        s = np.abs(spec) ** 2  
+        # сглаживание — та же формула, векторно по всем сдвигам  
+        sm_all = (s[:, ja-2:jb+1] + 2*s[:, ja-1:jb+2] + 3*s[:, ja:jb+3]  
+                  + 2*s[:, ja+1:jb+4] + s[:, ja+2:jb+5])  
+        for k in range(n):  
+            sm = sm_all[k]  
+            med = np.median(sm)  
+            if med <= 0:  
+                continue  
+            for j in find_peaks(sm, distance=5)[0]:  
+                pk_db = 10 * np.log10(sm[j] / med)  
+                if pk_db >= thr_db:  
+                    # j — индекс в sm_all (бин ja+j), не абсолютный  
+                    raw.append((sm[j], int(i0s[k]), ja + j, pk_db))  
+    raw.sort(key=lambda r: -r[0])  
+    # NMS по корзинам (i0-шаг, частота): кандидат подавляется, если  
+    # рядом (±4 шага i0, ±3 бина) уже есть более сильный — то же  
+    # условие, что у any(), но O(1) на кандидата вместо O(n)  
     out = []  
-    for spk, i0, j, pk_db in raw:  
-        if any(abs(i0 - o[1]) <= 4 * i0_step and abs(j - o[2]) <= 3  
-               for o in out):  
-            continue                # дубль того же пика  
-        out.append((spk, i0, j, pk_db))  
+    buckets = {}  
+    for r in raw:  
+        spk, i0, j, pk_db = r  
+        q = i0 // i0_step  
+        fq = j // 4  
+        suppressed = False  
+        for dq in (-4, -3, -2, -1, 0, 1, 2, 3, 4):  
+            for dfq in (-1, 0, 1):  
+                for old_j in buckets.get((q + dq, fq + dfq), ()):  
+                    if abs(j - old_j) <= 3:  
+                        suppressed = True  
+                        break  
+                if suppressed:  
+                    break  
+            if suppressed:  
+                break  
+        if suppressed:  
+            continue  
+        out.append(r)  
+        buckets.setdefault((q, fq), []).append(j)  
     if diag_fs:  
-        # кандидаты у диагностических частот до cap / после cap —  
-        # видно, вытесняет ли cap реальные пики (X/0 = вытеснил)  
         sel = out[:max_peaks]  
         diag = ' '.join(  
             f'{f0:.1f}Hz='  
