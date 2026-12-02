@@ -833,4 +833,80 @@ snr-20 7 hits — идентично добатчевой версии.
   доказанное удаление артефактов. CONFIRMED идентичны.  
 
 
+
+
+
+  ## JTTY: band-сканер в отдельном процессе + Goertzel-декодеры (b1ea59b)  
   
+Живой полосовой сканер вынесен из потока в spawn-процесс; сканерные  
+декодеры переведены с JttyStreamDecoder (JttyReference) на JttyDecoder  
+(Goertzel + list-WAVA). Тормоза UI устранены.  
+  
+### Архитектура  
+  
+DspWorker (DSP-поток)  
+  -> раз в SCAN_INTERVAL_S: снимок RingBuffer (SCAN_HISTORY_S)  
+     -> in_q: {'type':'scan', 't_abs':int64 сэмплы, 'iwave':int16}  
+  -> scanner/jtty_scan_proc.py (процесс):  
+     resample 16k->12k -> ana64a -> scan_chunk -> confirm_periodic  
+     -> res_q: ('scan_result', confirmed, visible, last_hit_abs)  
+  -> DSP: 'confirmed' -> JttyDecoder(f_med) в _scan_decoders  
+          'visible'  -> heartbeat _scan_last_hit[f] = last_hit_abs  
+  
+- `scanner/jtty_band_scanner.py` — фасад: Process + in_q/res_q +  
+  start/stop/is_alive. Потоков внутри нет: снимки и дренаж — в DSP-потоке.  
+- `scanner/jtty_scan_lib.py` — библиотечная копия алгоритма из  
+  tools/jtty_sync_scan.py (без CLI). Единый источник правок алгоритма;  
+  tools-версия синхронизируется вручную для контрольных прогонов.  
+- `scanner/jtty_scan_proc.py` — worker-процесс: дедуп hits по  
+  (t,f)-сетке (SCAN_DEDUP_DT/DF), история SCAN_HITS_KEEP_S,  
+  per-frequency heartbeat [(f, last_hit_abs)].  
+  
+### Временная шкала  
+  
+t_abs — монотонный счётчик сэмплов (ring.write_pos / FS), НЕ позиция  
+в кольце и НЕ time.time(). Все метки hits/heartbeat — в этой шкале;  
+DSP сравнивает с now_s = sample_start/FS. Инвариант:  
+SCAN_HITS_KEEP_S >= SCAN_LOST_S + SCAN_INTERVAL_S + SCAN_HISTORY_S.  
+  
+### Почему Goertzel вместо JttyReference  
+  
+JttyReference.feed() — ~40x медленнее realtime (matched-filter  
+acquisition по всей решётке i0): JTTY_FEED_SLOW 600-5000 мс на 64-мс  
+блок, рост _frame_q, DSP_SLOW 150-430 мс от GIL-конкуренции.  
+Band-сканер выдаёт f_med с точностью ~0.4 Гц — главное ограничение  
+Goertzel (потеря кадров при расстройке >±15 Гц) не играет.  
+JttyDecoder: ~115 мс/кадр в worker-потоке, DSP_SLOW <100 мс.  
+  
+### Конфиг (config.py)  
+  
+SCAN_HISTORY_S=12, SCAN_INTERVAL_S=5, SCAN_FMIN/FMAX, SCAN_THR_DB,  
+SCAN_MAX_PEAKS=8, SCAN_MIN_HITS, SCAN_LOST_S=30, SCAN_RECREATE_S=60,  
+SCAN_HITS_KEEP_S=90, SCAN_IN_Q_SIZE=2, SCAN_DEDUP_DT=0.5,  
+SCAN_DEDUP_DF=3.0, MAX_JTTY_DECODERS=3.  
+  
+### Диагностические события  
+  
+JTTY_SCAN_METRIC (scan_ms, n_hits, n_confirmed, n_visible) — один на  
+скан; JTTY_SCAN_CONFIRMED, JTTY_SCAN_DECODE_START/CLOSE,  
+JTTY_DEC_QSIZE (глубина _frame_q декодеров), DSP_SLOW (блок >50 мс),  
+JTTY_SCAN_ERR (warmup/init/scan ошибки процесса).  
+  
+### Подтверждение (mix2.wav, два маяка)  
+  
+CONFIRMED 952.88 Гц (27 hits) и 1199.71 Гц (19 hits) — совпадает с  
+offline tools/jtty_sync_scan.py. Оба декодируются ("decoder":"list"),  
+ноль AUDIO_DROP, DSP_SLOW 50-93 мс только на кадрах.  
+  
+### Известные ограничения  
+  
+- В WAV-режиме при переполнении _frame_q кадр декодируется синхронно  
+  в process() — периодические DSP_SLOW ~50-90 мс, не баг.  
+- Numba-ядро _nms_rows: warmup в дочернем процессе; при ошибке  
+  компиляции — fallback (медленнее, но корректно). Сигнатура  
+  (rows, cols, h, bounds) — все аргументы 1D int64/float64.  
+- JttyStreamDecoder/JttyReference сохранены для A/B-сверки  
+  (tools/run_offline.py --engine fft), в живом тракте не используются.  
+
+
+
