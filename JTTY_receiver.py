@@ -540,6 +540,11 @@ class WaterfallUI:
   
         self.lanes = tk.Text(self.root, width=110, height=config.MAX_LANES,    
                              bg='black', fg='lightgreen', font=('Consolas', 9))    
+        self.lanes.pack()    
+        # ширина окна = ширина текстового поля (110 chars Consolas 9)    
+        self.root.update_idletasks()    
+        w = self.lanes.winfo_reqwidth() + 4   # +бордюры    
+        self.root.geometry(f"{w}x{self.root.winfo_reqheight()}")    
         self.lanes.pack()  
         self.wf_img = tk.PhotoImage(width=config.WF_W, height=config.WF_H)  
         self._wf_item = self.cv.create_image(0, 0, anchor='nw',  
