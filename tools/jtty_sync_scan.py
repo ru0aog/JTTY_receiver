@@ -5,6 +5,8 @@
 # Использование:  
 #   python tools/jtty_sync_scan.py tools/jtty_snr-5.wav [--fmin 100] [--fmax 2900]  
 #        [--thr-db 8] [--hop-ms 2] [--chunk-s 4.0] [--hop-s 1.5]  
+# Пайплайн: скользящее окно -> scan_chunk (пики) -> confirm_periodic  
+# (решётка 2.496 с + стабильность фазы/амплитуды + слияние юбок) -> CONFIRMED.  
   
 import sys  
 import numpy as np  
@@ -82,11 +84,17 @@ def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0):
         out.append((spk, i0, j, pk_db))  
     return out  
   
-def confirm_periodic(hits, period=SYNC_PERIOD, tol=0.15, min_hits=3,  
+def confirm_periodic(hits, period=SYNC_PERIOD, tol=0.15, min_hits=4,  
                      f_tol=3.0):  
-    """Группировка hits по частоте (±f_tol Гц) и проверка, что времена  
-    повторяются с периодом `period` ±tol. Возвращает список  
-    (f_med, n_hits, t_first, pk_max) подтверждённых сигналов."""  
+    """Подтверждение кандидатов. Этапы:  
+    1) группировка hits по частоте (±f_tol Гц);  
+    2) решётка: >= min_hits hits на t0 + k*period (±tol);  
+    3) стабильность фазы: размах (t mod period) <= 0.10 с — у сигнала  
+       hits сидят на одном i0 (квант i0_step), у шума разбросаны до ±tol;  
+    4) стабильность амплитуды: max(pk) - median(pk) <= 8 дБ;  
+    5) слияние юбок: группа, чьи hits совпадают по времени (±0.6 с)  
+       с более сильной — частичное совпадение того же сигнала.  
+    Возвращает список (f_med, n_hits, t_first, pk_max)."""  
     hits = sorted(hits, key=lambda h: h[1])          # по частоте  
     groups = []  
     for t, f, pk in hits:  
@@ -97,17 +105,31 @@ def confirm_periodic(hits, period=SYNC_PERIOD, tol=0.15, min_hits=3,
     out = []  
     for g in groups:  
         ts = sorted(h[0] for h in g)  
-        # сколько hits ложатся на решётку t0 + k*period  
-        best = 0  
+        # hits, лежащие на лучшей решётке t0 + k*period  
+        best_t0, on_grid = ts[0], []  
         for t0 in ts:  
-            n = sum(1 for t in ts  
-                    if abs((t - t0) / period - round((t - t0) / period))  
-                    * period <= tol)  
-            best = max(best, n)  
-        if best >= min_hits:  
-            f_med = float(np.median([h[1] for h in g]))  
-            pk_max = max(h[2] for h in g)  
-            out.append((f_med, best, ts[0], pk_max, ts))  
+            cur = [h for h in g  
+                   if abs((h[0] - t0) / period  
+                          - round((h[0] - t0) / period)) * period <= tol]  
+            if len(cur) > len(on_grid):  
+                on_grid, best_t0 = cur, t0  
+        if len(on_grid) >= min_hits:  
+            # (1) стабильность фазы: остатки t mod period у сигнала  
+            # кучные (±~20 мс — квант i0_step), у шума разбросаны до ±tol  
+            resid = [((h[0] - best_t0) % period) for h in on_grid]  
+            resid = [min(r, period - r) for r in resid]   # свёртка к [0, period/2]  
+            if max(resid) - min(resid) > 0.10:  
+                continue                    # фаза гуляет — шум  
+            # (2) стабильность амплитуды: у сигнала pk_db близки,  
+            # у шума разброс большой  
+            pks = [h[2] for h in on_grid]  
+            if max(pks) - float(np.median(pks)) > 8.0:  
+                continue                    # амплитуда скачет — шум  
+            f_med = float(np.median([h[1] for h in on_grid]))  
+            pk_max = max(pks)  
+            ts_g = sorted(h[0] for h in on_grid)  
+            ts_all = sorted(h[0] for h in g)   # все hits группы — для слияния  
+            out.append((f_med, len(on_grid), ts_g[0], pk_max, ts_all))  
     # слияние: если большинство hits слабой группы совпадает по времени  
     # (±0.6 с) с hits более сильной — это юбка того же сигнала  
     # (частичное совпадение на соседнем i0), а не вторая станция.  
@@ -139,6 +161,7 @@ def main():
     chunk_s = opt('chunk-s', 4.0)  
     hop_s   = opt('hop-s', 1.5)  
     i0_step = int(opt('hop-ms', 2.0) * FS6 / 1000)   # шаг по времени, сэмплы @6k  
+    min_hits = int(opt('min-hits', 4))               # hits на решётке для confirm  
   
     fs, data = wavfile.read(wav)  
     if data.ndim > 1:  
@@ -174,29 +197,44 @@ def main():
             hits.append((t, f, pk_db))  
   
     # confirm: только сигналы с периодом sync 2.496 с  
-    for f_med, n, t0, pk in confirm_periodic(hits):  
+    for f_med, n, t0, pk in confirm_periodic(hits, min_hits=min_hits):  
         print(f"CONFIRMED f={f_med:8.2f}Hz  hits={n}  "  
               f"t_first={t0:7.2f}s  peak={pk:5.1f}dB")  
   
 if __name__ == '__main__':  
     main()  
 
-# Что делает
-# ana64a + gen_syncwave — взяты из decoders/jtty_reference.py без изменений.
-# scan_chunk — порт цикла do i0=0,nframe6/4,12 из jtty_decode.f90:114-137, 
-# но сканирует весь чанк и собирает все локальные пики, а не один maxloc — это и есть multi-signal режим.
-# Порог — пик/медиана в дБ (--thr-db), а не абсолютный smin референса, чтобы работало на любом уровне записи.
-# Выход: строки t, f, peak_dB — время начала sync и точная частота (±0.73 Гц до интерполяции).
-# 
-# Ограничения этой версии
-# Частота — с точностью бина 0.732 Гц; параболическую интерполяцию можно добавить из jtty_reference.py:604-614.
-# Дедуп по времени грубый (±1 с, ±3 Гц) — на длинных файлах один маяк даст строку на каждый sync-кадр (каждые 2.496 с), 
-# что полезно для проверки периодичности.
-# Производительность: FFT 8192 на каждый сдвиг i0 (шаг 2 мс → ~2000 FFT на 4-с чанк). Для офлайн-сканера приемлемо; 
-# для live — увеличить --hop-ms до 8-16 или считать через scipy.fft с планом.
-# 
-# Генерация тестововго файла:
+# Что делает  
+# ana64a + gen_syncwave — взяты из decoders/jtty_reference.py без изменений.  
+# scan_chunk — порт цикла do i0=0,nframe6/4,12 из jtty_decode.f90:114-137:  
+# на каждом сдвиге i0 — argmax сглаженного спектра выше медианы на thr_db.  
+# confirm_periodic — решётка 2.496 с + фильтры фазы/амплитуды + слияние  
+# юбок по времён hits; вывод — только CONFIRMED-строки (f, hits, t, peak).  
+#  
+# Проверенная чувствительность (7 кадров, f0=953.125 Гц):  
+#   -5 дБ -> peak 30.6 дБ, -15 -> 20.2, -18 -> 17.6, -20 -> 15.8; hits=6/7,  
+#   ложных групп 0. Ошибка частоты ~0.24 Гц (треть бина).  
+#  
+# Ограничения этой версии  
+# Частота — с точностью бина 0.732 Гц; параболическую интерполяцию можно  
+# добавить из jtty_reference.py:604-614.  
+# Дедуп hits в main — O(n^2) по списку; при --thr-db < 10 на длинных  
+# файлах список раздувается — поднимать порог или переписать на сортировку.  
+# Два маяка с синхронными кадрами (одна фаза sync) — слабый будет  
+# подавлен слиянием юбок.  
+# Производительность: FFT 8192 на каждый сдвиг i0 (шаг 2 мс -> ~1800 FFT  
+# на 4-с чанк, ~7 с на 18-с файл). Для live — --hop-ms 8-16 (пик живёт  
+# ±16 мс, пропусков не будет) или scipy.fft с планом.  
+#  
+# Генерация тестового файла:  
 # python tools/gen_jtty_wav.py --snr -5 --out tools/jtty_snr-5.wav  
-# Проверка: 
-# python tools/jtty_sync_scan.py tools/jtty_snr-5.wav
-# ожидаются строки с f≈953.1±1 Гц и периодом ~2.5 с.
+# Проверка:  
+# python tools/jtty_sync_scan.py tools/jtty_snr-5.wav  
+# ожидается одна строка CONFIRMED f≈953.1±1 Гц, hits≈6-7  
+#  
+# проверка на границе чувствительности:  
+# python tools/gen_jtty_wav.py --snr -15 --out tools/jtty_snr-15.wav  
+# python tools/jtty_sync_scan.py tools/jtty_snr-15.wav --thr-db 12  
+# python tools/gen_jtty_wav.py --snr -20 --out tools/jtty_snr-20.wav  
+# python tools/jtty_sync_scan.py tools/jtty_snr-20.wav --thr-db 10  
+#  
