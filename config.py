@@ -158,8 +158,26 @@ JTTY_PROBE_MAX_BW = 400.0      # гейт полосы для JTTY-пробни�
 JTTY_PROBE_MIN_SNR = 20.0      # fft: не назначать пробник на треки слабее, дБ;    
                                # шумовые треки snr 13-19 съедали все слоты    
                                # (в логе JTTY_PROBE_ASSIGN на snr 18-21)    
-MAX_JTTY_DECODERS = 3          # бюджет полных JTTY-декодеров (worker-потоки)  
-JTTY_DECODER_GRACE_S = 15.0    # декодер живёт после TRACK_LOST, ждёт пересоздания  
+MAX_JTTY_DECODERS = 3          # бюджет полных JTTY-декодеров (worker-потоки)    
+                               # общий для трековых и сканерных    
+JTTY_DECODER_GRACE_S = 15.0    # декодер живёт после TRACK_LOST, ждёт пересоздания    
+  
+# --- JTTY BAND SCANNER (фоновый поток, tools/jtty_sync_scan) ----------------    
+JTTY_BAND_SCAN   = True        # полосовой сканер sync-шаблоном: любой JTTY    
+                               # в полосе получает декодер без трека    
+SCAN_INTERVAL_S  = 5.0         # период сканирования буфера, с    
+SCAN_HISTORY_S   = 12.0        # глубина снимка ring buffer, с    
+                               # (>= 4-5 hits с периодом 2.496 с для confirm)    
+SCAN_FMIN        = 100.0       # полоса поиска, Гц    
+SCAN_FMAX        = 2900.0    
+SCAN_THR_DB      = 8.0         # пик над медианой шума, дБ    
+SCAN_MIN_HITS    = 4           # hits на решётке 2.496 с для CONFIRMED    
+SCAN_MAX_PEAKS   = 8           # cap кандидатов на чанк (как в offline)    
+SCAN_LOST_S      = 30.0        # декодер закрывается, если частота не видна    
+                               # в heartbeat-списке дольше этого    
+SCAN_RECREATE_S  = 60.0        # повторный CONFIRMED на той же f не создаёт    
+                               # декодер, если прошло меньше после close    
+SCAN_HITS_KEEP_S = 90.0        # история hits для confirm_periodic, с    
 TRACK_MAX_STEP_HZ    = 20      # макс. сдвиг центра трека за сканирование, Гц  
 
 

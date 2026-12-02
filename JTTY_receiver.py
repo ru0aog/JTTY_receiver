@@ -67,9 +67,19 @@ class DspWorker(threading.Thread):
                                  getattr(config, 'RING_BUFFER_S', 30)))  
         self._classified = set()  
         self._jtty_tracks = set()      # треки с назначенными пробниками  
-        self._jtty_decoders = {}       # track_id -> JttyDecoder (7D)  
-        self._jtty_orphans = {}        # track_id -> (dec, f0, text, lost_s)  
-        self._jtty_texts = {}          # track_id -> последний текст декодера  
+        self._jtty_decoders = {}       # track_id -> JttyDecoder (7D)    
+        self._jtty_orphans = {}        # track_id -> (dec, f0, text, lost_s)    
+        self._jtty_texts = {}          # track_id -> последний текст декодера    
+        # band-сканер: f0 -> [dec, text, last_seen_s, closed_at]    
+        self._scan_decoders = {}    
+        self._scan_visible = []        # heartbeat частот от сканера    
+        self._scan_q = queue.Queue()    
+        self._band_scanner = None    
+        if getattr(config, 'JTTY_BAND_SCAN', False) and \
+                not getattr(config, 'FIXED_MODE', False):    
+            from scanner.jtty_band_scanner import JttyBandScanner    
+            self._band_scanner = JttyBandScanner(self.ring, self._scan_q)    
+            self._band_scanner.start()    
         self.fixed_dec = None  
         self.fixed_text = ''  
         self._pending_src = None  
@@ -125,10 +135,14 @@ class DspWorker(threading.Thread):
         for dec in self._jtty_decoders.values():  
             dec.close()  
         self._jtty_decoders.clear()  
-        for dec, f0, txt, lost_s in self._jtty_orphans.values():  
-            dec.close()  
-        self._jtty_orphans.clear()  
-        self._jtty_texts.clear()  
+        for dec, f0, txt, lost_s in self._jtty_orphans.values():    
+            dec.close()    
+        self._jtty_orphans.clear()    
+        self._jtty_texts.clear()    
+        for rec in self._scan_decoders.values():    
+            rec[0].close()    
+        self._scan_decoders.clear()    
+        self._scan_visible = []    
   
     def run(self):  
         import traceback  
@@ -291,11 +305,64 @@ class DspWorker(threading.Thread):
                                                    'goertzel'))    
                     tr.decoder = dec        # общий цикл кормит process()  
                     tr.mode = 'JTTY'  
-                    self._jtty_decoders[tid] = dec  
-                self._emit("frame", spectrum=sp, tracks=[  
-                    (t.id, t.peak_hz, t.bandwidth_hz, t.snr_db,  
-                     t.mode or '?', t.state, t.text[-60:])  
-                    for t in tracks[:config.MAX_LANES]])  
+                    self._jtty_decoders[tid] = dec
+                # --- band-сканер: события confirmed/visible ---    
+                while True:    
+                    try:    
+                        ev = self._scan_q.get_nowait()    
+                    except queue.Empty:    
+                        break    
+                    if ev[0] == 'visible':    
+                        self._scan_visible = ev[1]    
+                        continue    
+                    _, f_med, n_hits, pk = ev    
+                    # дедуп: живой декодер на близкой f0 (сканерный или    
+                    # трековый) — не плодим второй    
+                    dup = any(abs(f_med - d.f0) < 40.0    
+                              for d, *_ in self._scan_decoders.values())    
+                    dup = dup or any(    
+                        abs(f_med - getattr(d, 'f0', 0.0)) < 40.0    
+                        for d in self._jtty_decoders.values())    
+                    if dup:    
+                        continue    
+                    # не пересоздавать сразу после close (SCAN_RECREATE_S)    
+                    total = (len(self._jtty_decoders) +    
+                             len(self._scan_decoders))    
+                    if total >= getattr(config, 'MAX_JTTY_DECODERS', 3):    
+                        logger.emit("JTTY_DECODE_SKIP", f=round(f_med, 1),    
+                                    reason='decoder_budget')    
+                        continue    
+                    dec = make_jtty_decoder(f_med)    
+                    self._scan_decoders[f_med] = [dec, '', now_s, 0.0]    
+                    logger.emit("JTTY_SCAN_DECODE_START",    
+                                f0=round(f_med, 2), hits=n_hits)    
+  
+                # кормление сканерных декодеров + heartbeat + close    
+                for f0, rec in list(self._scan_decoders.items()):    
+                    dec = rec[0]    
+                    try:    
+                        rec[1] = (rec[1] + dec.process(samples))[-4096:]    
+                    except Exception as e:    
+                        logger.emit("DECODER_ERROR", level="ERROR",    
+                                    mode='JTTY_SCAN', details=repr(e))    
+                    if any(abs(f0 - v) < 40.0 for v in self._scan_visible):    
+                        rec[2] = now_s          # частота видна — живём    
+                    elif now_s - rec[2] > getattr(config,    
+                                                  'SCAN_LOST_S', 30.0):    
+                        dec.close()    
+                        del self._scan_decoders[f0]    
+                        logger.emit("JTTY_SCAN_DECODE_CLOSE",    
+                                    f0=round(f0, 2), reason='lost')    
+                lanes = [(t.id, t.peak_hz, t.bandwidth_hz, t.snr_db,    
+                          t.mode or '?', t.state, t.text[-60:])    
+                         for t in tracks[:config.MAX_LANES]]    
+                # сканерные декодеры — псевдо-треки с отрицательным id    
+                for k, (f0, rec) in enumerate(    
+                        self._scan_decoders.items()):    
+                    lanes.append((-(k + 1), f0, 94.0, 0.0,    
+                                  'JTTY', 'scan', rec[1][-60:]))    
+                self._emit("frame", spectrum=sp,    
+                           tracks=lanes[:config.MAX_LANES])    
             except Exception:  
                 logger.emit("DSP_ERROR", level="ERROR",  
                             details=traceback.format_exc())  
@@ -509,10 +576,21 @@ def main():
     # делаем это до старта DSP-потока, иначе компиляция съест    
     # аудиоблоки и даст всплеск AUDIO_DROP    
     if getattr(config, 'JTTY_ENGINE', 'goertzel') == 'fft':    
-        _w = make_jtty_decoder(getattr(config, 'FIXED_JTTY_F0', 953.125))  
-        _w.process(np.zeros(config.FS * 5, dtype=np.float32))  # ~5 с нулей  
-        _w.flush()  
-        _w.close()  
+        _w = make_jtty_decoder(getattr(config, 'FIXED_JTTY_F0', 953.125))    
+        _w.process(np.zeros(config.FS * 5, dtype=np.float32))  # ~5 с нулей    
+        _w.flush()    
+        _w.close()    
+    # прогрев Numba-NMS сканера: первая компиляция ~1-2 с — до старта    
+    # потоков, иначе первый цикл сканирования съест интервал    
+    if getattr(config, 'JTTY_BAND_SCAN', False):    
+        try:    
+            from tools.jtty_sync_scan import _nms_rows_numba, _HAVE_NUMBA    
+            if _HAVE_NUMBA:    
+                _nms_rows_numba(np.zeros((2, 8)), np.array([0, 4, 4, 8]),    
+                                np.array([0, 1, 0, 1]),    
+                                np.array([1.0, 2.0, 3.0, 4.0]), 5)    
+        except Exception:    
+            pass    
     ui = WaterfallUI(ui_q)  
     ui.worker = worker  
     if args.device is not None:                     # предвыбор из --device  
@@ -537,9 +615,14 @@ def main():
             worker.probe_mgr.close()  
         for dec in worker._jtty_decoders.values():  
             dec.close()  
-        for dec, f0, txt, lost_s in worker._jtty_orphans.values():  
-            dec.close()  
-        logger.stop()  
+        for dec, f0, txt, lost_s in worker._jtty_orphans.values():    
+            dec.close()    
+        if worker._band_scanner is not None:    
+            worker._band_scanner.stop()    
+            worker._band_scanner.join(timeout=2.0)    
+        for rec in worker._scan_decoders.values():    
+            rec[0].close()    
+        logger.stop()    
   
 if __name__ == "__main__":  
     main()  
