@@ -395,15 +395,9 @@ class DspWorker(threading.Thread):
                                 in self._jtty_orphans.values())  
                             if dup:  
                                 continue  
-                            # не пересоздавать сразу после close  
-                            # (SCAN_RECREATE_S)  
-                            rec_s = getattr(config, 'SCAN_RECREATE_S', 60.0)  
-                            self._scan_closed = {  
-                                f: t for f, t in self._scan_closed.items()  
-                                if now_s - t < rec_s}  
-                            if any(abs(f_med - f) < 40.0  
-                                   for f in self._scan_closed):  
-                                continue  
+                            # пересоздание после close разрешено: CONFIRMED    
+                            # означает, что сигнал снова на решётке —    
+                            # декодер нужен немедленно, а не через 60 с    
                             total = (len(self._jtty_decoders) +  
                                      len(self._scan_decoders))  
                             if total >= getattr(config,  
@@ -432,13 +426,18 @@ class DspWorker(threading.Thread):
                                     mode='JTTY_SCAN', details=repr(e))    
                     # живём, пока сканер видит hits на этой частоте —    
                     # last_hit_abs свежий (в пределах SCAN_LOST_S)    
-                    hit_t = max((t for f, t in self._scan_last_hit.items()    
-                                 if abs(f0 - f) < 40.0), default=0.0)    
-                    lost_s = getattr(config, 'SCAN_LOST_S', 30.0)  
-                    if now_s - max(hit_t, rec[2]) > lost_s:  
-                        dec.close()
-                        self._scan_closed[f0] = now_s
-                        del self._scan_decoders[f0]    
+                    hit_t = max((t for f, t in self._scan_last_hit.items()      
+                                 if abs(f0 - f) < 40.0), default=0.0)      
+                    # пауза передачи != потеря сигнала: hits приходят    
+                    # только когда маяк передаёт. Закрываем только если    
+                    # сканер видел hits недавно, но на нашей частоте их    
+                    # нет — т.е. сигнал реально ушёл, а не просто молчит    
+                    lost_s = getattr(config, 'SCAN_LOST_S', 30.0)    
+                    any_hit = max(self._scan_last_hit.values(), default=0.0)    
+                    if (now_s - max(hit_t, rec[2]) > lost_s    
+                            and now_s - any_hit < lost_s):    
+                        dec.close()  
+                        del self._scan_decoders[f0]      
                         logger.emit("JTTY_SCAN_DECODE_CLOSE",    
                                     f0=round(f0, 2), reason='lost')    
                 lanes = [(t.id, t.peak_hz, t.bandwidth_hz, t.snr_db,    

@@ -187,10 +187,9 @@ SCAN_FMAX        = 2900.0
 SCAN_THR_DB      = 8.0         # пик над медианой шума, дБ    
 SCAN_MIN_HITS    = 3           # hits на решётке 2.496 с для CONFIRMED    
 SCAN_MAX_PEAKS   = 8           # cap кандидатов на чанк (как в offline)    
-SCAN_LOST_S      = 30.0        # декодер закрывается, если частота не видна    
-                               # в heartbeat-списке дольше этого    
-SCAN_RECREATE_S  = 60.0        # повторный CONFIRMED на той же f не создаёт    
-                               # декодер, если прошло меньше после close    
+SCAN_LOST_S       = 45.0       # пауза hits на частоте до закрытия декодера  
+                             # (только если другие частоты активны)  
+# SCAN_RECREATE_S удалён — пересоздание после close разрешено сразу  
 SCAN_HITS_KEEP_S = 90.0        # история hits для confirm_periodic, с      
                                # ИНВАРИАНТ: >= SCAN_LOST_S + SCAN_INTERVAL_S +    
                                # SCAN_HISTORY_S — иначе heartbeat-окно    
