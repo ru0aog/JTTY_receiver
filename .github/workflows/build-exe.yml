@@ -20,10 +20,10 @@ jobs:
       - name: Install dependencies  
         run: |  
           python -m pip install --upgrade pip  
-          pip install -r requirements.txt  
+          pip install -r requirements.txt pyinstaller  
   
       - name: Build exe  
-        run: pyinstaller --noconfirm --onefile --windowed --name JTTY_receiver --collect-all sounddevice --collect-all soundfile JTTY_receiver.py  
+        run: pyinstaller --noconfirm --onefile --windowed --name JTTY_receiver --collect-all sounddevice --collect-all soundfile --collect-all numba JTTY_receiver.py  
   
       - name: Upload artifact  
         uses: actions/upload-artifact@v4  
