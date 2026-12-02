@@ -57,7 +57,7 @@ def gen_syncwave(nss=NSS):
   
   
 def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0,  
-               max_peaks=8):  
+               max_peaks=8, diag_fs=()):  
     """Один чанк complex @6k -> список кандидатов (spk, i0, j, pk_db).  
     На каждом сдвиге i0 — ВСЕ локальные максимумы сглаженного спектра  
     (find_peaks, distance=5 бинов) выше медианы на thr_db, не более  
@@ -86,8 +86,16 @@ def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0,
                for o in out):  
             continue                # дубль того же пика  
         out.append((spk, i0, j, pk_db))  
-    if len(out) > max_peaks:        # cap режет кандидатов — видно в stderr  
-        print(f'# scan_chunk: {len(out)} cand > cap {max_peaks}',  
+    if diag_fs:  
+        # кандидаты у диагностических частот до cap / после cap —  
+        # видно, вытесняет ли cap реальные пики (X/0 = вытеснил)  
+        sel = out[:max_peaks]  
+        diag = ' '.join(  
+            f'{f0:.1f}Hz='  
+            f'{sum(1 for c in out if abs(c[2] * DF2 - f0) < 5.0)}/'  
+            f'{sum(1 for c in sel if abs(c[2] * DF2 - f0) < 5.0)}'  
+            for f0 in diag_fs)  
+        print(f'# cand={len(out)} {diag} cap={max_peaks}',  
               file=sys.stderr)  
     return out[:max_peaks]  
   
@@ -215,7 +223,8 @@ def main():
         n6 = win // 2  
         c0[n6:] = 0.0  
         for _spk, i0, j, pk_db in scan_chunk(c0, n6, csync, ja, jb,  
-                                             i0_step, thr_db):  
+                                             i0_step, thr_db,  
+                                             diag_fs=diag_f):  
             t = w0 / FS_REF + i0 / FS6  
             f = j * DF2  
             if any(abs(t - h[0]) < 1.0 and abs(f - h[1]) < 3.0  
