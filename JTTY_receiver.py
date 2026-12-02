@@ -508,38 +508,40 @@ class WaterfallUI:
             self.dev_box.current(0)  
         self.dev_box.bind('<<ComboboxSelected>>', self.on_device)  
   
-        # --- спектроскоп (линия текущего спектра) ---  
-        self.spec_h = 80  
-        self.spec_cv = tk.Canvas(self.root, width=config.WF_W,  
-                                 height=self.spec_h, bg='black')  
-        self.spec_cv.pack()  
+        # --- спектроскоп (линия текущего спектра) ---    
+        self.spec_h = getattr(config, 'SPEC_H', 120)    
+        self.spec_cv = tk.Canvas(self.root, width=config.WF_W,    
+                                 height=self.spec_h, bg='black')    
+        self.spec_cv.pack(fill='x')   # на всю ширину окна    
         for f in range(500, config.BAND_HI, 500):   # частотная сетка  
             x = (f - config.BAND_LO) / (config.BAND_HI - config.BAND_LO) * config.WF_W  
             self.spec_cv.create_line(x, 0, x, self.spec_h, fill='#333333')  
             self.spec_cv.create_text(x + 2, 6, text=str(f), anchor='nw',  
                                      fill='#666666', font=('Consolas', 7))  
   
-        # --- регулировки уровня отображения ---  
-        adj = tk.Frame(self.root)  
-        adj.pack(fill='x')  
-        self.floor_var = tk.DoubleVar(value=getattr(config, 'WF_FLOOR_DB', -80))  
-        self.range_var = tk.DoubleVar(value=getattr(config, 'WF_RANGE_DB', 85))  
-        tk.Label(adj, text="Floor").pack(side='left')  
-        tk.Scale(adj, from_=-120, to=-20, orient='horizontal',  
-                 variable=self.floor_var, length=200,  
-                 resolution=1).pack(side='left')  
-        tk.Label(adj, text="Range").pack(side='left')  
-        tk.Scale(adj, from_=20, to=140, orient='horizontal',  
-                 variable=self.range_var, length=200,  
-                 resolution=1).pack(side='left')  
-  
-        # --- водопад ---  
-        self.cv = tk.Canvas(self.root, width=config.WF_W, height=config.WF_H,  
-                            bg='black')  
-        self.cv.pack()  
-        self.lanes = tk.Text(self.root, width=110, height=config.MAX_LANES,  
-                             bg='black', fg='lightgreen', font=('Consolas', 9))  
-        self.lanes.pack()  
+        # --- водопад ---    
+        self.cv = tk.Canvas(self.root, width=config.WF_W, height=config.WF_H,    
+                            bg='black')    
+        self.cv.pack(fill='x')    
+    
+        # --- регулировки уровня отображения (под водопадом) ---    
+        adj = tk.Frame(self.root)    
+        adj.pack(fill='x')    
+        self.floor_var = tk.DoubleVar(value=getattr(config, 'WF_FLOOR_DB', -80))    
+        self.range_var = tk.DoubleVar(value=getattr(config, 'WF_RANGE_DB', 85))    
+        tk.Label(adj, text="Floor").pack(side='left')    
+        tk.Scale(adj, from_=-120, to=-20, orient='horizontal',    
+                 variable=self.floor_var, length=200,    
+                 resolution=1).pack(side='left')    
+        tk.Label(adj, text="Range").pack(side='left')    
+        tk.Scale(adj, from_=20, to=140, orient='horizontal',    
+                 variable=self.range_var, length=200,    
+                 resolution=1).pack(side='left')    
+    
+        # --- текстовые дорожки декодеров ---    
+        self.lanes = tk.Text(self.root, width=110, height=config.MAX_LANES,    
+                             bg='black', fg='lightgreen', font=('Consolas', 9))    
+        self.lanes.pack()    
         self.wf_img = tk.PhotoImage(width=config.WF_W, height=config.WF_H)  
         self._wf_item = self.cv.create_image(0, 0, anchor='nw',  
                                              image=self.wf_img)  
@@ -580,8 +582,9 @@ class WaterfallUI:
             getattr(config, 'WF_RENDER_EVERY', 2)  
         if self._wf_skip:  
             return  
-        img = np.concatenate((self.wf_data[self.wf_row:],  
-                              self.wf_data[:self.wf_row]))  
+        # новые строки -> верх кадра: разворачиваем обе части кольца    
+        img = np.concatenate((self.wf_data[:self.wf_row][::-1],    
+                              self.wf_data[self.wf_row:][::-1]))    
         # цветная палитра через LUT -> бинарный PPM одним tobytes()  
         rgb = self._wf_lut[img]  
         self.wf_img = tk.PhotoImage(data=self._wf_ppm_hdr + rgb.tobytes())  
@@ -639,15 +642,22 @@ class WaterfallUI:
         except Exception as e:  
             logger.emit("AUDIO_ERROR", error=str(e))  
 
-    def update_lanes(self, tracks):  
-        lines = ''.join(  
-            f"#{tid:<4} {f:7.1f} Hz  bw {bw:4.0f}  {snr:5.1f} dB  "  
-            f"{mode or '?':<5} {state:<9} | {text}\n"  
-            for tid, f, bw, snr, mode, state, text in tracks[:config.MAX_LANES])  
-        if lines != getattr(self, '_lanes_cache', None):  
-            self._lanes_cache = lines  
-            self.lanes.delete('1.0', 'end')  
-            self.lanes.insert('end', lines)  
+    def update_lanes(self, tracks):    
+        width = int(self.lanes['width'])      # фиксированная ширина виджета    
+        out = []    
+        for tid, f, bw, snr, mode, state, text in tracks[:config.MAX_LANES]:    
+            line = (f"#{tid:<4} {f:7.1f} Hz  bw {bw:4.0f}  {snr:5.1f} dB  "    
+                    f"{mode or '?':<5} {state:<9} | ")    
+            avail = width - len(line)    
+            if avail > 0:    
+                line += text[-avail:]         # хвост текста — свежие символы    
+            line = line[:width] + '\n'    
+            out.append(line)    
+        lines = ''.join(out)    
+        if lines != getattr(self, '_lanes_cache', None):    
+            self._lanes_cache = lines    
+            self.lanes.delete('1.0', 'end')    
+            self.lanes.insert('end', lines)    
   
     def poll(self):    
         try:    
