@@ -629,6 +629,9 @@ FIXED_MODE=True: probe_mgr=None, сканер только для отображ
 + JttyProbeManager) сохранена, но на слабом CPU с fft-движком  
 не вытягивает — возврат через FIXED_MODE=False.  
 
+
+
+
 ## JTTY: детектор по всей полосе — tools/jtty_sync_scan.py (53683d5)  
   
 Поиск JTTY-сигналов без априорного f0 — порт схемы acquisition из  
