@@ -158,7 +158,7 @@ JTTY_PROBE_MAX_BW = 400.0      # гейт полосы для JTTY-пробни�
 JTTY_PROBE_MIN_SNR = 20.0      # fft: не назначать пробник на треки слабее, дБ;    
                                # шумовые треки snr 13-19 съедали все слоты    
                                # (в логе JTTY_PROBE_ASSIGN на snr 18-21)    
-MAX_JTTY_DECODERS = 3          # бюджет полных JTTY-декодеров (worker-потоки)  
+MAX_JTTY_DECODERS = 6          # бюджет полных JTTY-декодеров (worker-потоки)  
 JTTY_ONLY = True               # только JTTY: CW/RTTY-декодеры не создаются;    
                                # classify работает (нужен для JTTY-пробников),    
                                # треки остаются для UI и probe-назначения    
