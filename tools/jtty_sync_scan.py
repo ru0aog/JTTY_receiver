@@ -175,7 +175,7 @@ def main():
     if wav is None:  
         sys.exit('usage: jtty_sync_scan.py file.wav '  
                  '[--fmin Hz] [--fmax Hz] [--thr-db N] [--hop-ms N] '  
-                 '[--chunk-s N] [--hop-s N] [--min-hits N]')  
+                 '[--chunk-s N] [--hop-s N] [--min-hits N] [--max-peaks N]')  
     def opt(name, default):  
         flag = f'--{name}'  
         for a in argv:  
@@ -193,6 +193,7 @@ def main():
     hop_s   = opt('hop-s', 1.5)  
     i0_step = max(1, int(opt('hop-ms', 2.0) * FS6 / 1000))  # сэмплы @6k  
     min_hits = int(opt('min-hits', 4))               # hits на решётке для confirm  
+    max_peaks = int(opt('max-peaks', 8))             # cap кандидатов на чанк  
     diag_f = [float(v) for a in argv if a.startswith('--diag-f=')  
               for v in a.split('=', 1)[1].split(',')]  # частоты для отладки  
   
@@ -224,6 +225,7 @@ def main():
         c0[n6:] = 0.0  
         for _spk, i0, j, pk_db in scan_chunk(c0, n6, csync, ja, jb,  
                                              i0_step, thr_db,  
+                                             max_peaks=max_peaks,  
                                              diag_fs=diag_f):  
             t = w0 / FS_REF + i0 / FS6  
             f = j * DF2  
