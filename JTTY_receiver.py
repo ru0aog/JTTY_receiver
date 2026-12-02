@@ -520,11 +520,9 @@ class WaterfallUI:
                                      fill='#666666', font=('Consolas', 7))  
   
         # --- регулировки уровня отображения ---  
-        self.cv = tk.Canvas(self.root, width=config.WF_W, height=config.WF_H,    
-                            bg='black', highlightthickness=0)    
-        self.cv.pack(fill='x')    
-        self.wf_img = tk.PhotoImage(width=config.WF_W, height=config.WF_H)    
-        self.cv.create_image(0, 0, anchor='nw', image=self.wf_img)    
+        self.cv = tk.Canvas(self.root, width=config.WF_W, height=config.WF_H,      
+                            bg='black', highlightthickness=0)      
+        self.cv.pack(fill='x')      
   
         # --- регулировки уровня отображения (под водопадом) ---    
         adj = tk.Frame(self.root)    
@@ -540,15 +538,15 @@ class WaterfallUI:
   
         self.lanes = tk.Text(self.root, width=110, height=config.MAX_LANES,    
                              bg='black', fg='lightgreen', font=('Consolas', 9))    
-        self.lanes.pack()    
-        # ширина окна = ширина текстового поля (110 chars Consolas 9)    
-        self.root.update_idletasks()    
-        w = self.lanes.winfo_reqwidth() + 4   # +бордюры    
-        self.root.geometry(f"{w}x{self.root.winfo_reqheight()}")    
-        self.lanes.pack()  
-        self.wf_img = tk.PhotoImage(width=config.WF_W, height=config.WF_H)  
-        self._wf_item = self.cv.create_image(0, 0, anchor='nw',  
-                                             image=self.wf_img)  
+        self.lanes.pack()      
+        # ширина окна = ширина текстового поля (110 chars Consolas 9)      
+        self.root.update_idletasks()      
+        w = self.lanes.winfo_reqwidth() + 4   # +бордюры      
+        self.root.geometry(f"{w}x{self.root.winfo_reqheight()}")      
+        # единственная картинка водопада — создаётся один раз, дальше itemconfig    
+        self.wf_img = tk.PhotoImage(width=config.WF_W, height=config.WF_H)    
+        self._wf_item = self.cv.create_image(0, 0, anchor='nw',    
+                                             image=self.wf_img)    
         # кольцевая матрица водопада: пишем по wf_row, без np.roll всей матрицы  
         self.wf_data = np.zeros((config.WF_H, config.WF_W), dtype=np.uint8)  
         self.wf_row = 0  
@@ -631,7 +629,29 @@ class WaterfallUI:
                                      text=f"{f_hz:.0f}", anchor='sw',  
                                      fill='orange', font=('Consolas', 8),  
                                      tags='trace')  
-  
+
+    def draw_bands(self, tracks):  
+        """Границы полосы каждого декодера на спектроскопе:  
+        f0±bw/2 — сплошные, f0 — пунктир. tracks: (tid,f,bw,snr,mode,state,text)."""  
+        self.spec_cv.delete('band')  
+        span = config.BAND_HI - config.BAND_LO  
+        for tid, f, bw, snr, mode, state, text in tracks:  
+            if not f or bw <= 0:  
+                continue  
+            if tid < 0:                          # сканерный псевдо-трек:  
+                f_lo, f_hi = f, f + bw           # f = нижний тон f0  
+            else:                                # трековый: f = peak_hz (центр)  
+                f_lo, f_hi = f - bw / 2, f + bw / 2  
+            x0 = (f_lo - config.BAND_LO) / span * config.WF_W  
+            x1 = (f_hi - config.BAND_LO) / span * config.WF_W  
+            xc = (x0 + x1) / 2  
+            self.spec_cv.create_line(x0, 0, x0, self.spec_h,  
+                                     fill='cyan', tags='band')  
+            self.spec_cv.create_line(x1, 0, x1, self.spec_h,  
+                                     fill='cyan', tags='band')  
+            self.spec_cv.create_line(xc, 0, xc, self.spec_h,  
+                                     fill='#008888', dash=(2, 2), tags='band')  
+
     def on_device(self, _ev):  
         """Переключение аудиовхода на лету."""  
         sel = self.dev_box.current()  
@@ -665,11 +685,12 @@ class WaterfallUI:
         try:    
             while True:    
                 ev = self.ui_q.get_nowait()    
-                if ev["event"] == "frame":    
-                    if ev["spectrum"] is not None:    
-                        self.push_spectrum(ev["spectrum"])    
-                        self.draw_scope(ev["spectrum"])    
-                    self.update_lanes(ev["tracks"])    
+                if ev["event"] == "frame":      
+                    if ev["spectrum"] is not None:      
+                        self.push_spectrum(ev["spectrum"])      
+                        self.draw_scope(ev["spectrum"])      
+                    self.update_lanes(ev["tracks"])      
+                    self.draw_bands(ev["tracks"])   # границы полос декодеров    
         except queue.Empty:    
             pass    
         except Exception:    
