@@ -82,15 +82,19 @@ class JttyStreamDecoder:
                     self._collect(tail)      
                 self._flushed.set()      
                 return      
-            blk, want_probe = item      
-            try:    
-                results = self._ref.feed(blk)      
-            except Exception as e:    
-                # feed() упал на блоке — логируем и продолжаем;    
-                # без try worker умирал молча: очередь росла до    
-                # maxsize, lossless-put блокировал DSP навсегда    
-                logger.emit("JTTY_WORKER_ERR", err=str(e))    
-                continue    
+            blk, want_probe = item        
+            try:      
+                import time as _t      
+                _t0 = _t.monotonic()      
+                results = self._ref.feed(blk)        
+                _ms = (_t.monotonic() - _t0) * 1000      
+                if _ms > 50:                     # feed дольше 50 мс — лог      
+                    logger.emit("JTTY_FEED_SLOW",      
+                                ms=round(_ms, 1), f0=round(self.f0, 1),      
+                                qsize=self._in_q.qsize())      
+            except Exception as e:      
+                logger.emit("JTTY_WORKER_ERR", err=str(e))      
+                continue      
             if want_probe:        
                 for r in results:        
                     key = r['sample_index']        

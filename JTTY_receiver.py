@@ -1,8 +1,9 @@
 #!/usr/bin/env python3  
 # JTTY_receiver.py — точка входа.  
 # Потоки: audio producer -> queue -> DSP Worker -> UI event queue -> Tkinter.  
-import queue, threading, argparse  
-import numpy as np  
+import queue, threading, argparse    
+import time    
+import numpy as np    
 import tkinter as tk  
 import traceback    
 
@@ -171,8 +172,9 @@ class DspWorker(threading.Thread):
                     break    
                 if blk is None:    
                     continue    
-                samples = blk.samples            # AudioBlock -> float32[BLOCK]  
-                self.ring.write_at(blk.sample_start, samples)  
+                t_blk0 = time.monotonic()        # диагностика: длит. блока    
+                samples = blk.samples            # AudioBlock -> float32[BLOCK]    
+                self.ring.write_at(blk.sample_start, samples)    
                 cands = self.scanner.feed(samples)  
                 sp = self.scanner.get_spectrum()  
   
@@ -204,10 +206,13 @@ class DspWorker(threading.Thread):
                         pkt = {'type': 'scan',  
                                't_abs': np.int64(start),   # сэмплы, не сек  
                                'iwave': (seg * 32767).astype(np.int16)}  
-                        try:  
-                            self._band_scanner.in_q.put_nowait(pkt)  
-                        except queue.Full:  
-                            pass               # сканер занят — дроп снимка  
+                        try:    
+                            self._band_scanner.in_q.put_nowait(pkt)    
+                        except queue.Full:    
+                            self._scan_drops = getattr(    
+                                self, '_scan_drops', 0) + 1    
+                            logger.emit("JTTY_SCAN_DROP",    
+                                        drops=self._scan_drops)    
                 tracks = []      
                 if getattr(config, 'JTTY_TRACKER', True):    
                     tracks = self.manager.update(cands)    
@@ -351,11 +356,22 @@ class DspWorker(threading.Thread):
                             msg = self._band_scanner.res_q.get_nowait()  
                         except queue.Empty:  
                             break  
-                        if msg[0] == 'error':  
-                            logger.emit("JTTY_SCAN_ERR", level="ERROR",  
-                                        err=msg[1])  
-                            continue  
-                        if msg[0] != 'scan_result' or len(msg) != 4:  
+                        if msg[0] == 'error':    
+                            logger.emit("JTTY_SCAN_ERR", level="ERROR",    
+                                        err=msg[1])    
+                            continue    
+                        if msg[0] == 'metric':      
+                            # ('metric', scan_ms, n_hits, n_confirmed) или    
+                            # ('metric', {'scan_ms':..., 'n_hits':...})    
+                            m = msg[1]    
+                            if isinstance(m, dict):    
+                                logger.emit("JTTY_SCAN_METRIC", **m)    
+                            else:    
+                                logger.emit("JTTY_SCAN_METRIC",    
+                                            scan_ms=round(m, 1),    
+                                            n_hits=msg[2], n_conf=msg[3])    
+                            continue      
+                        if msg[0] != 'scan_result' or len(msg) != 4:    
                             logger.emit("JTTY_SCAN_ERR", level="ERROR",  
                                         err=f'unknown msg {msg[0]!r}')  
                             continue  
@@ -398,8 +414,14 @@ class DspWorker(threading.Thread):
                                             f=round(f_med, 1),  
                                             reason='decoder_budget')  
                                 continue  
-                            dec = make_jtty_decoder(f_med)  
-                            self._scan_decoders[f_med] = [dec, '', now_s, 0.0]  
+                            dec = make_jtty_decoder(f_med)    
+                            # сканерный декодер: при перегрузе теряем аудио,    
+                            # а не копим бэклог (qsize -> 256 = GIL-давление)    
+                            if hasattr(dec, 'set_lossless'):    
+                                dec.set_lossless(False)    
+                            elif hasattr(dec, 'lossless'):    
+                                dec.lossless = False    
+                            self._scan_decoders[f_med] = [dec, '', now_s, 0.0]    
                             logger.emit("JTTY_SCAN_DECODE_START",  
                                         f0=round(f_med, 2), hits=n_hits)  
                             
@@ -430,9 +452,27 @@ class DspWorker(threading.Thread):
                         self._scan_decoders.items()):    
                     lanes.append((-(k + 1), f0, 94.0, 0.0,    
                                   'JTTY', 'scan', rec[1][-60:]))    
-                self._emit("frame", spectrum=sp,    
-                           tracks=lanes[:config.MAX_LANES])    
-            except Exception:  
+                self._emit("frame", spectrum=sp,      
+                           tracks=lanes[:config.MAX_LANES])      
+                # --- диагностика производительности ---    
+                blk_ms = (time.monotonic() - t_blk0) * 1000    
+                if blk_ms > 50:                  # блок 64 мс — >50 мс плохо    
+                    logger.emit("DSP_SLOW", level="WARNING",    
+                                ms=round(blk_ms, 1))    
+                self._qsize_t = getattr(self, '_qsize_t', 0.0)      
+                if now_s - self._qsize_t > 5.0:  # раз в 5 с      
+                    self._qsize_t = now_s      
+                    for f0, rec in self._scan_decoders.items():      
+                        q = getattr(rec[0], '_in_q', None)      
+                        if q is not None:      
+                            logger.emit("JTTY_DEC_QSIZE",      
+                                        f0=round(f0, 1), qsize=q.qsize())      
+                    for tid, d in self._jtty_decoders.items():    
+                        q = getattr(d, '_in_q', None)    
+                        if q is not None:    
+                            logger.emit("JTTY_DEC_QSIZE",    
+                                        track_id=tid, qsize=q.qsize())    
+            except Exception:    
                 logger.emit("DSP_ERROR", level="ERROR",  
                             details=traceback.format_exc())  
   

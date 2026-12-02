@@ -10,9 +10,10 @@
 #          ('error', repr_str)    
 # Временная шкала внутри — секунды: t_abs / FS + i0 / FS6.    
 # Один пакет scan_result на один скан — порядок событий детерминирован.  
-import numpy as np  
-from scipy.signal import resample_poly  
-from fractions import Fraction  
+import time    
+import numpy as np    
+from scipy.signal import resample_poly    
+from fractions import Fraction    
   
 from scanner.jtty_scan_lib import (FS_REF, FS6, DF2,  
                                   ana64a, gen_syncwave,  
@@ -70,11 +71,12 @@ def scan_proc_main(in_q, out_q, cfg):
         if not isinstance(item, dict) or item.get('type') != 'scan':    
             out_q.put(('error', f'bad packet: {type(item)}'))    
             continue    
-        iwave_in = item['iwave']               # int16 @fs    
-        t0_abs = item['t_abs'] / fs            # сэмплы -> секунды    
-        try:    
-            if len(iwave_in) < fs:               # <1 с аудио — скан бессмыслен    
-                continue    
+        iwave_in = item['iwave']               # int16 @fs      
+        t0_abs = item['t_abs'] / fs            # сэмплы -> секунды      
+        try:      
+            if len(iwave_in) < fs:               # <1 с аудио — скан бессмыслен      
+                continue      
+            t_scan0 = time.monotonic()           # метрика длительности скана      
             x = resample_poly(iwave_in.astype(np.float64),    
                               frac.numerator, frac.denominator)    
             iwave = np.clip(x, -32768, 32767).astype(np.int16)    
@@ -130,11 +132,20 @@ def scan_proc_main(in_q, out_q, cfg):
                     if h[0] > last_by_f.get(k, 0.0):    
                         last_by_f[k] = h[0]    
             # sorted по (f, t) — f первый элемент кортежа, порядок по частоте  
-            vis = sorted(last_by_f.items())        # [(f, last_hit_abs)]  
-            last_hit_abs = max(last_by_f.values(), default=0.0)    
-            out_q.put(('scan_result',    
-                       [(f, n, t0, pk) for f, n, t0, pk in confirmed],    
-                       vis, last_hit_abs))    
+            vis = sorted(last_by_f.items())        # [(f, last_hit_abs)]    
+            last_hit_abs = max(last_by_f.values(), default=0.0)      
+            out_q.put(('scan_result',      
+                       [(f, n, t0, pk) for f, n, t0, pk in confirmed],      
+                       vis, last_hit_abs))      
+            # метрика: длительность скана и размер истории hits.      
+            # Рост scan_ms с n_hits -> узкое место в confirm_periodic/      
+            # дедупе (лечится cap'ом hits или меньшим SCAN_HITS_KEEP_S).      
+            out_q.put(('metric',      
+                       {'scan_ms': round(      
+                            (time.monotonic() - t_scan0) * 1000),      
+                        'n_hits': len(hits),      
+                        'n_confirmed': len(confirmed),      
+                        'n_visible': len(vis)}))      
         except Exception as e:    
             import traceback    
             out_q.put(('error',    
