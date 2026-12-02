@@ -95,20 +95,22 @@ def gen_syncwave(nss=NSS):
   
   
 def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0,  
-               max_peaks=8, diag_fs=(), batch_size=128, prof=None):  
-    # prof — dict для накопления времени: prof['fft'], prof['peaks']  
+               max_peaks=8, diag_fs=(), batch_size=128, prof=None,  
+               i0_min=0):  
     """Один чанк complex @6k -> список кандидатов (spk, i0, j, pk_db).  
-    Батч-FFT по batch_size сдвигов — та же сетка i0, та же логика:  
-    на каждом сдвиге ВСЕ локальные максимумы (find_peaks, distance=5)  
-    выше медианы на thr_db, не более max_peaks по мощности (multi-signal).  
-    Дедуп: пик живёт на соседних i0 — берём max."""  
+    Батч-FFT по batch_size сдвигов — та же сетка i0, та же логика.  
+    i0_min — пропуск сдвигов, уже обработанных предыдущим чанком  
+    (дедуп перекрытия): FFT для них не считается."""  
     i0_max = n_valid - N13  
     if i0_max < 0:  
         return []  
     raw = []  
     csync_conj = np.conj(csync)  
     offsets = np.arange(N13)  
-    i0_values = np.arange(0, i0_max + 1, i0_step, dtype=np.int64)  
+    # первый i0 >= i0_min на сетке i0_step  
+    i0_first = ((i0_min + i0_step - 1) // i0_step) * i0_step  
+    i0_values = np.arange(i0_first, i0_max + 1, i0_step,  
+                          dtype=np.int64)  
     for start in range(0, len(i0_values), batch_size):  
         i0s = i0_values[start:start + batch_size]  
         n = len(i0s)  
@@ -129,7 +131,13 @@ def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0,
   
         # --- поиск пиков: точная семантика find_peaks(distance=5) + порог ---  
         # порог по медиане строки — та же формула pk_db, что раньше  
-        meds = np.median(sm_all, axis=1)  
+        # медиана через partition — тот же результат, быстрее np.median  
+        m_cols = sm_all.shape[1]  
+        part = np.partition(sm_all, m_cols // 2, axis=1)  
+        if m_cols % 2:  
+            meds = part[:, m_cols // 2]  
+        else:  
+            meds = (part[:, m_cols // 2 - 1] + part[:, m_cols // 2]) / 2  
         ok_med = meds > 0  
         with np.errstate(divide='ignore', invalid='ignore'):  
             pk_db_all = 10 * np.log10(sm_all / np.where(ok_med, meds, 1.0)[:, None])  
@@ -174,6 +182,7 @@ def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0,
             bounds = np.zeros(n_rows + 1, dtype=np.int64)  
             bounds[1:] = np.cumsum(np.bincount(  
                 rows, minlength=n_rows))  
+            t_nms = time.perf_counter()  
             if _HAVE_NUMBA:  
                 keep = _nms_rows(rows, cols, h_all, bounds)  
             else:  
@@ -202,6 +211,8 @@ def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0,
                                 break  
                             alive[p] = False  
                     keep[s0:e0] = alive  
+            if prof is not None:  
+                prof['row_nms'] += time.perf_counter() - t_nms  
             # порог ПОСЛЕ NMS: подпороговый пик тоже подавляет соседей  
             for gi in np.nonzero(keep)[0]:  
                 k, j = rows[gi], cols[gi]  
@@ -211,6 +222,7 @@ def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0,
         if prof is not None:  
             prof['nms'] += time.perf_counter() - t0  
 
+    t_b = time.perf_counter()  
     raw.sort(key=lambda r: -r[0])  
     # NMS по корзинам (i0-шаг, частота): кандидат подавляется, если  
     # рядом (±4 шага i0, ±3 бина) уже есть более сильный — то же  
@@ -239,6 +251,8 @@ def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0,
             continue  
         out.append(r)  
         buckets.setdefault((q, fq), []).append((i0, j))  
+    if prof is not None:  
+        prof['bucket'] += time.perf_counter() - t_b  
     if diag_fs:  
         sel = out[:max_peaks]  
         diag = ' '.join(  
@@ -369,17 +383,31 @@ def main():
   
     win = int(chunk_s * FS_REF)  
     hop = int(hop_s * FS_REF)  
-    prof = {'fft': 0.0, 'median': 0.0, 'local_max': 0.0, 'nms': 0.0}  
+    prof = {'fft': 0.0, 'median': 0.0, 'local_max': 0.0,  
+            'nms': 0.0, 'row_nms': 0.0, 'bucket': 0.0}  
     hits = []                       # все кандидаты (t, f, pk_db)  
+    hop6 = hop // 2                 # шаг чанка в сэмплах @6k  
+    n6 = win // 2  
+    # ana64a один раз на весь файл: каждая абсолютная позиция i0  
+    # получает одно согласованное значение c0 — дедуп перекрытий  
+    # становится точным (раньше per-chunk FFT давал разные c0 для  
+    # одной и той же позиции в соседних чанках -> расходились hits).  
+    c0_full = ana64a(iwave)  
     for w0 in range(0, len(iwave) - win + 1, hop):  
-        c0 = ana64a(iwave[w0:w0 + win])  
-        n6 = win // 2  
-        c0[n6:] = 0.0  
-        for _spk, i0, j, pk_db in scan_chunk(c0, n6, csync, ja, jb,  
+        w6 = w0 // 2  
+        n_valid = min(n6, len(c0_full) - w6)  
+        if n_valid <= 0:  
+            break  
+        c0 = c0_full[w6:w6 + n_valid]      # view, без копии  
+        # сдвиги, уже покрытые предыдущим чанком: abs_i0 <= i0_max.  
+        # Новые: i0 > i0_max - hop6 -> i0_min на сетке i0_step.  
+        i0_min = max(0, n6 - N13 - hop6 + 1) if w0 else 0  
+        for _spk, i0, j, pk_db in scan_chunk(c0, n_valid, csync, ja, jb,  
                                              i0_step, thr_db,  
                                              max_peaks=max_peaks,  
                                              diag_fs=diag_f,  
-                                             prof=prof):  
+                                             prof=prof,  
+                                             i0_min=i0_min):  
             t = w0 / FS_REF + i0 / FS6  
             f = j * DF2  
             if any(abs(t - h[0]) < 1.0 and abs(f - h[1]) < 3.0  
@@ -394,8 +422,9 @@ def main():
                   file=sys.stderr)  
   
     print(f"# prof: fft={prof['fft']:.1f}s median={prof['median']:.1f}s "  
-          f"local_max={prof['local_max']:.1f}s nms={prof['nms']:.1f}s",  
-          file=sys.stderr)  
+          f"local_max={prof['local_max']:.1f}s nms={prof['nms']:.1f}s "  
+          f"(row_nms={prof['row_nms']:.1f}s bucket={prof['bucket']:.1f}s) "  
+          f"numba={_HAVE_NUMBA}", file=sys.stderr)  
   
     # confirm: только сигналы с периодом sync 2.496 с  
     for f_med, n, t0, pk in confirm_periodic(hits, min_hits=min_hits):  
