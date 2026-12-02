@@ -1,0 +1,202 @@
+# tools/jtty_sync_scan.py — поиск JTTY-сигналов свёрткой с sync-шаблоном.  
+# Принцип (refs/jtty/jtty_decode.f90:114-137):  
+#   y = conjg(csync) * c0[i0:i0+13*nss]  ->  FFT 8192  ->  сглаженный спектр  
+# Пик в спектре = сигнал: позиция пика -> f_true, сдвиг i0 -> t_sync.  
+# Использование:  
+#   python tools/jtty_sync_scan.py tools/jtty_snr-5.wav [--fmin 100] [--fmax 2900]  
+#        [--thr-db 8] [--hop-ms 2] [--chunk-s 4.0] [--hop-s 1.5]  
+  
+import sys  
+import numpy as np  
+from scipy.io import wavfile  
+from scipy.signal import resample_poly  
+from fractions import Fraction  
+  
+# --- константы из decoders/jtty_reference.py ---  
+FS_REF = 12000          # референс ждёт 12 кГц  
+FS6    = 6000           # после ana64a  
+NSS    = 192            # сэмплов/символ @6k  
+NFFT   = 8192           # df2 = 0.732 Гц  
+NH2    = NFFT // 2  
+IS13   = [0,2,2,3,0,0,3,2,1,3,1,2,0]  
+N13    = 13 * NSS       # sync-интервал = 2496 сэмплов = 416 мс  
+DF2    = FS6 / NFFT     # 0.732 Гц/бин  
+SYNC_PERIOD = 2.496     # период sync-кадра, с  
+  
+  
+def ana64a(iwave):  
+    """int16 @12k -> complex @6k (порт ana64a.f90 / jtty_reference.py:46-60)."""  
+    npts = len(iwave)  
+    nfft1 = 2 ** int(np.floor(np.log2(npts) + 1.0))  
+    nfft2 = nfft1 // 2  
+    fac = 2.0 / (32767.0 * nfft1)  
+    c0 = np.zeros(nfft1, dtype=np.complex128)  
+    c0[:npts] = fac * iwave.astype(np.float64)  
+    C = np.fft.fft(c0)  
+    C[nfft2 // 2 + 1:nfft2] = 0.0  
+    C[0] *= 0.5  
+    return np.fft.ifft(C[:nfft2]) * nfft2  
+  
+  
+def gen_syncwave(nss=NSS):  
+    """CPFSK-эталон 13 sync-символов (gen_syncwave.f90 / jtty_reference.py:64-77)."""  
+    twopi = 2.0 * np.pi  
+    baud = FS6 / nss  
+    dt = 1.0 / FS6  
+    csync = np.zeros(13 * nss, dtype=np.complex128)  
+    phi, k = 0.0, 0  
+    for i in range(13):  
+        dphi = twopi * IS13[i] * baud * dt  
+        for _ in range(nss):  
+            csync[k] = complex(np.cos(phi), np.sin(phi))  
+            phi += dphi  
+            k += 1  
+    return csync  
+  
+  
+def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0):  
+    """Один чанк complex @6k -> список кандидатов (spk, i0, j, pk_db).  
+    На каждом сдвиге i0 — argmax сглаженного спектра, если он выше  
+    медианы шума на thr_db. Дедуп: пик живёт на соседних i0 — берём max."""  
+    i0_max = n_valid - N13  
+    raw = []  
+    for i0 in range(0, i0_max + 1, i0_step):  
+        c = np.zeros(NFFT, dtype=np.complex128)  
+        c[:N13] = np.conj(csync) * c0[i0:i0 + N13]  
+        s = np.abs(np.fft.fft(c)[:NH2 + 1]) ** 2  
+        # треугольное сглаживание 5 бинов (jtty_decode.f90:124)  
+        sm = (s[ja-2:jb+1] + 2*s[ja-1:jb+2] + 3*s[ja:jb+3]  
+              + 2*s[ja+1:jb+4] + s[ja+2:jb+5])  
+        noise = np.median(sm) or 1e-30  
+        k = int(np.argmax(sm))  
+        pk_db = 10 * np.log10(sm[k] / noise)  
+        if pk_db >= thr_db:  
+            raw.append((sm[k], i0, ja + k, pk_db))  
+    # дедуп по (i0, j)-окрестности: один пик виден на нескольких сдвигах  
+    raw.sort(key=lambda c: -c[0])  
+    out = []  
+    for spk, i0, j, pk_db in raw:  
+        if any(abs(i0 - o[1]) <= 4 * i0_step and abs(j - o[2]) <= 3  
+               for o in out):  
+            continue                # дубль того же пика  
+        out.append((spk, i0, j, pk_db))  
+    return out  
+  
+def confirm_periodic(hits, period=SYNC_PERIOD, tol=0.15, min_hits=3,  
+                     f_tol=3.0):  
+    """Группировка hits по частоте (±f_tol Гц) и проверка, что времена  
+    повторяются с периодом `period` ±tol. Возвращает список  
+    (f_med, n_hits, t_first, pk_max) подтверждённых сигналов."""  
+    hits = sorted(hits, key=lambda h: h[1])          # по частоте  
+    groups = []  
+    for t, f, pk in hits:  
+        if groups and abs(f - groups[-1][0][1]) <= f_tol:  
+            groups[-1].append((t, f, pk))  
+        else:  
+            groups.append([(t, f, pk)])  
+    out = []  
+    for g in groups:  
+        ts = sorted(h[0] for h in g)  
+        # сколько hits ложатся на решётку t0 + k*period  
+        best = 0  
+        for t0 in ts:  
+            n = sum(1 for t in ts  
+                    if abs((t - t0) / period - round((t - t0) / period))  
+                    * period <= tol)  
+            best = max(best, n)  
+        if best >= min_hits:  
+            f_med = float(np.median([h[1] for h in g]))  
+            pk_max = max(h[2] for h in g)  
+            out.append((f_med, best, ts[0], pk_max, ts))  
+    # слияние: если большинство hits слабой группы совпадает по времени  
+    # (±0.6 с) с hits более сильной — это юбка того же сигнала  
+    # (частичное совпадение на соседнем i0), а не вторая станция.  
+    out.sort(key=lambda o: -o[3])  
+    merged = []  
+    for o in out:  
+        dup = False  
+        for m in merged:  
+            common = sum(1 for t in o[4]  
+                         if any(abs(t - tm) <= 0.6 for tm in m[4]))  
+            if common >= max(2, len(o[4]) // 2):  
+                dup = True  
+                break  
+        if not dup:  
+            merged.append(o)  
+    return [(f, n, t0, pk) for f, n, t0, pk, _ in merged]  
+
+def main():  
+    argv = sys.argv[1:]  
+    wav = next(a for a in argv if not a.startswith('--'))  
+    def opt(name, default):  
+        for a in argv:  
+            if a.startswith(f'--{name}='):  
+                return float(a.split('=', 1)[1])  
+        return default  
+    fmin   = opt('fmin', 100.0)  
+    fmax   = opt('fmax', 2900.0)  
+    thr_db = opt('thr-db', 8.0)     # пик над медианой шума, дБ  
+    chunk_s = opt('chunk-s', 4.0)  
+    hop_s   = opt('hop-s', 1.5)  
+    i0_step = int(opt('hop-ms', 2.0) * FS6 / 1000)   # шаг по времени, сэмплы @6k  
+  
+    fs, data = wavfile.read(wav)  
+    if data.ndim > 1:  
+        data = data[:, 0]  
+    x = data.astype(np.float32)  
+    if data.dtype == np.int16:  
+        x /= 32767.0  
+  
+    # -> int16 @12k  
+    frac = Fraction(FS_REF / fs).limit_denominator(1000)  
+    xr = resample_poly(x * 32767.0, frac.numerator, frac.denominator) \
+        if fs != FS_REF else x * 32767.0  
+    iwave = np.clip(xr, -32768, 32767).astype(np.int16)  
+  
+    csync = gen_syncwave()  
+    ja = max(3, int(fmin / DF2))  
+    jb = min(NH2 - 2, int(fmax / DF2))  
+  
+    win = int(chunk_s * FS_REF)  
+    hop = int(hop_s * FS_REF)  
+    hits = []                       # все кандидаты (t, f, pk_db)  
+    for w0 in range(0, len(iwave) - win + 1, hop):  
+        c0 = ana64a(iwave[w0:w0 + win])  
+        n6 = win // 2  
+        c0[n6:] = 0.0  
+        for spk, i0, j, pk_db in scan_chunk(c0, n6, csync, ja, jb,  
+                                            i0_step, thr_db):  
+            t = w0 / FS_REF + i0 / FS6  
+            f = j * DF2  
+            if any(abs(t - h[0]) < 1.0 and abs(f - h[1]) < 3.0  
+                   for h in hits):  
+                continue  
+            hits.append((t, f, pk_db))  
+  
+    # confirm: только сигналы с периодом sync 2.496 с  
+    for f_med, n, t0, pk in confirm_periodic(hits):  
+        print(f"CONFIRMED f={f_med:8.2f}Hz  hits={n}  "  
+              f"t_first={t0:7.2f}s  peak={pk:5.1f}dB")  
+  
+if __name__ == '__main__':  
+    main()  
+
+# Что делает
+# ana64a + gen_syncwave — взяты из decoders/jtty_reference.py без изменений.
+# scan_chunk — порт цикла do i0=0,nframe6/4,12 из jtty_decode.f90:114-137, 
+# но сканирует весь чанк и собирает все локальные пики, а не один maxloc — это и есть multi-signal режим.
+# Порог — пик/медиана в дБ (--thr-db), а не абсолютный smin референса, чтобы работало на любом уровне записи.
+# Выход: строки t, f, peak_dB — время начала sync и точная частота (±0.73 Гц до интерполяции).
+# 
+# Ограничения этой версии
+# Частота — с точностью бина 0.732 Гц; параболическую интерполяцию можно добавить из jtty_reference.py:604-614.
+# Дедуп по времени грубый (±1 с, ±3 Гц) — на длинных файлах один маяк даст строку на каждый sync-кадр (каждые 2.496 с), 
+# что полезно для проверки периодичности.
+# Производительность: FFT 8192 на каждый сдвиг i0 (шаг 2 мс → ~2000 FFT на 4-с чанк). Для офлайн-сканера приемлемо; 
+# для live — увеличить --hop-ms до 8-16 или считать через scipy.fft с планом.
+# 
+# Генерация тестововго файла:
+# python tools/gen_jtty_wav.py --snr -5 --out tools/jtty_snr-5.wav  
+# Проверка: 
+# python tools/jtty_sync_scan.py tools/jtty_snr-5.wav
+# ожидаются строки с f≈953.1±1 Гц и периодом ~2.5 с.
