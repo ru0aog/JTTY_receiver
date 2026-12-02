@@ -9,6 +9,7 @@
 # (решётка 2.496 с + стабильность фазы/амплитуды + слияние юбок) -> CONFIRMED.  
   
 import sys  
+import time  
 import numpy as np  
 from scipy.io import wavfile  
 from scipy.signal import resample_poly, find_peaks  
@@ -57,7 +58,8 @@ def gen_syncwave(nss=NSS):
   
   
 def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0,  
-               max_peaks=8, diag_fs=(), batch_size=128):  
+               max_peaks=8, diag_fs=(), batch_size=128, prof=None):  
+    # prof — dict для накопления времени: prof['fft'], prof['peaks']  
     """Один чанк complex @6k -> список кандидатов (spk, i0, j, pk_db).  
     Батч-FFT по batch_size сдвигов — та же сетка i0, та же логика:  
     на каждом сдвиге ВСЕ локальные максимумы (find_peaks, distance=5)  
@@ -77,21 +79,80 @@ def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0,
         seg = c0[i0s[:, None] + offsets[None, :]]  
         block = np.zeros((n, NFFT), dtype=np.complex128)  
         block[:, :N13] = seg * csync_conj[None, :]  
+        t0 = time.perf_counter()  
         spec = np.fft.fft(block, axis=1)[:, :NH2 + 1]  
         s = np.abs(spec) ** 2  
         # сглаживание — та же формула, векторно по всем сдвигам  
         sm_all = (s[:, ja-2:jb+1] + 2*s[:, ja-1:jb+2] + 3*s[:, ja:jb+3]  
                   + 2*s[:, ja+1:jb+4] + s[:, ja+2:jb+5])  
-        for k in range(n):  
-            sm = sm_all[k]  
-            med = np.median(sm)  
-            if med <= 0:  
-                continue  
-            for j in find_peaks(sm, distance=5)[0]:  
-                pk_db = 10 * np.log10(sm[j] / med)  
-                if pk_db >= thr_db:  
-                    # j — индекс в sm_all (бин ja+j), не абсолютный  
-                    raw.append((sm[j], int(i0s[k]), ja + j, pk_db))  
+        if prof is not None:  
+            prof['fft'] += time.perf_counter() - t0  
+            t0 = time.perf_counter()  
+
+        # --- поиск пиков: точная семантика find_peaks(distance=5) + порог ---  
+        # порог по медиане строки — та же формула pk_db, что раньше  
+        meds = np.median(sm_all, axis=1)  
+        ok_med = meds > 0  
+        with np.errstate(divide='ignore', invalid='ignore'):  
+            pk_db_all = 10 * np.log10(sm_all / np.where(ok_med, meds, 1.0)[:, None])  
+        above = (pk_db_all >= thr_db) & ok_med[:, None]  
+        m = sm_all.shape[1]  
+  
+        # strict-пики (плато длины 1): sm[j] > обоих соседей  
+        cand_mask = np.zeros(sm_all.shape, dtype=bool)  
+        cand_mask[:, 1:-1] = ((sm_all[:, 1:-1] > sm_all[:, :-2]) &  
+                              (sm_all[:, 1:-1] > sm_all[:, 2:]))  
+  
+        # плато длины >= 2: обходим только позиции с равными соседями  
+        # выше порога (в шуме — единицы). SciPy: подъём слева, спуск  
+        # справа, края массива не пики, индекс (l + r) // 2.  
+        eq = (sm_all[:, 1:] == sm_all[:, :-1])  
+        for k, i in zip(*np.nonzero(eq)):  
+            if i > 0 and eq[k, i - 1]:  
+                continue                       # не начало серии  
+            v = sm_all[k, i]  
+            r = i + 1  
+            while r + 1 < m and sm_all[k, r + 1] == v:  
+                r += 1  
+            if (i > 0 and v > sm_all[k, i - 1]  
+                    and r < m - 1 and v > sm_all[k, r + 1]):  
+                cand_mask[k, (i + r) // 2] = True  
+  
+        # точный NMS distance=5 по строке — алгоритм  
+        # scipy _select_by_peak_distance: argsort по высоте, обход  
+        # с конца, подавление соседей ближе distance  
+        rows, cols = np.nonzero(cand_mask)     # cols отсортированы в строке  
+        if len(rows):  
+            bounds = np.flatnonzero(np.diff(rows)) + 1  
+            starts = np.concatenate(([0], bounds))  
+            for s0, js in zip(starts, np.split(cols, bounds)):  
+                k = rows[s0]  
+                if len(js) == 1:  
+                    keep = np.ones(1, dtype=bool)  
+                else:  
+                    h = sm_all[k, js]  
+                    keep = np.ones(len(js), dtype=bool)  
+                    order = np.argsort(h)       # как в SciPy  
+                    for idx in order[::-1]:  
+                        if not keep[idx]:  
+                            continue  
+                        p = idx - 1  
+                        while p >= 0 and js[idx] - js[p] < 5:  
+                            keep[p] = False  
+                            p -= 1  
+                        p = idx + 1  
+                        while p < len(js) and js[p] - js[idx] < 5:  
+                            keep[p] = False  
+                            p += 1  
+                # порог ПОСЛЕ NMS: подпороговый пик тоже подавляет  
+                # соседей — семантика find_peaks + фильтрация по pk_db  
+                for j in js[keep]:  
+                    if above[k, j]:  
+                        raw.append((sm_all[k, j], int(i0s[k]),  
+                                    ja + int(j), pk_db_all[k, j]))  
+        if prof is not None:  
+            prof['peaks'] += time.perf_counter() - t0  
+
     raw.sort(key=lambda r: -r[0])  
     # NMS по корзинам (i0-шаг, частота): кандидат подавляется, если  
     # рядом (±4 шага i0, ±3 бина) уже есть более сильный — то же  
@@ -247,6 +308,7 @@ def main():
   
     win = int(chunk_s * FS_REF)  
     hop = int(hop_s * FS_REF)  
+    prof = {'fft': 0.0, 'peaks': 0.0}   # профиль scan_chunk  
     hits = []                       # все кандидаты (t, f, pk_db)  
     for w0 in range(0, len(iwave) - win + 1, hop):  
         c0 = ana64a(iwave[w0:w0 + win])  
@@ -255,7 +317,8 @@ def main():
         for _spk, i0, j, pk_db in scan_chunk(c0, n6, csync, ja, jb,  
                                              i0_step, thr_db,  
                                              max_peaks=max_peaks,  
-                                             diag_fs=diag_f):  
+                                             diag_fs=diag_f,  
+                                             prof=prof):  
             t = w0 / FS_REF + i0 / FS6  
             f = j * DF2  
             if any(abs(t - h[0]) < 1.0 and abs(f - h[1]) < 3.0  
@@ -268,6 +331,9 @@ def main():
         if any(abs(f - df) < 5 for df in diag_f):  
             print(f'# hit t={t:7.2f}s f={f:8.2f}Hz pk={p:5.1f}dB',  
                   file=sys.stderr)  
+  
+    print(f"# prof: fft={prof['fft']:.1f}s peaks={prof['peaks']:.1f}s",  
+          file=sys.stderr)  
   
     # confirm: только сигналы с периодом sync 2.496 с  
     for f_med, n, t0, pk in confirm_periodic(hits, min_hits=min_hits):  
