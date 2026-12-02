@@ -177,7 +177,7 @@ JTTY_DECODER_GRACE_S = 15.0    # декодер живёт после TRACK_LOST
 # DSP шлёт снимки RingBuffer через in_q, получает события через out_q.      
 JTTY_BAND_SCAN   = True        # полосовой сканер sync-шаблоном: любой JTTY      
                                # в полосе получает декодер без трека      
-SCAN_INTERVAL_S  = 5.0         # период сканирования буфера, с      
+SCAN_INTERVAL_S  = 3         # период сканирования буфера, с      
 SCAN_IN_Q_SIZE   = 2           # глубина очереди снимков -> scanner process;      
                                # при переполнении снимок дропается (сканер      
                                # занят — следующий цикл пришлёт новый)      
@@ -186,7 +186,7 @@ SCAN_HISTORY_S   = 12.0        # глубина снимка ring buffer, с
 SCAN_FMIN        = 100.0       # полоса поиска, Гц    
 SCAN_FMAX        = 2900.0    
 SCAN_THR_DB      = 8.0         # пик над медианой шума, дБ    
-SCAN_MIN_HITS    = 4           # hits на решётке 2.496 с для CONFIRMED    
+SCAN_MIN_HITS    = 3           # hits на решётке 2.496 с для CONFIRMED    
 SCAN_MAX_PEAKS   = 8           # cap кандидатов на чанк (как в offline)    
 SCAN_LOST_S      = 30.0        # декодер закрывается, если частота не видна    
                                # в heartbeat-списке дольше этого    
