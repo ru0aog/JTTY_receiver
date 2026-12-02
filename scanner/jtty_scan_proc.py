@@ -1,10 +1,13 @@
 # scanner/jtty_scan_proc.py — worker-процесс полосового JTTY-сканера.  
 # Запускается через multiprocessing (spawn на Windows): вся NumPy/Numba-  
 # нагрузка в отдельном адресном пространстве, GIL с DSP/UI не делится.  
-# IPC-контракт:    
-#   in_q  <- {'type':'scan', 't_abs':int64, 'iwave':int16}    
-#            t_abs — монотонный счётчик сэмплов @cfg['FS'] начала снимка    
-#            None                     poison pill — завершение    
+# IPC-контракт:      
+#   in_q  <- {'type':'block', 't_abs':int64, 'iwave':int16}      
+#            t_abs — монотонный счётчик сэмплов @cfg['FS'] начала блока      
+#            None                     poison pill — завершение      
+#   Процесс сам накапливает кольцо SCAN_HISTORY_S @FS_REF и запускает      
+#   скан каждые SCAN_INTERVAL_S новых данных (и сразу, как только      
+#   набралось минимальное окно SCAN_MIN_WIN_S).      
 #   out_q -> ('scan_result', confirmed, visible, last_hit_abs)    
 #            visible = [(f, last_hit_abs)] — per-frequency heartbeat    
 #          ('error', repr_str)    
@@ -59,36 +62,56 @@ def scan_proc_main(in_q, out_q, cfg):
     
     _warmup(out_q)    
   
-    hits = []                                 # (t_abs, f, pk_db)    
-    # дедуп-индекс: ключ (f_округл, t_округл) -> True. Допуски дедупа    
-    # (±3 Гц, ±1 с) покрываются проверкой 3×3 соседних ячеек сетки    
-    # 6 Гц × 2 с — грубая сетка + точная проверка внутри неё.    
-    dedup = {}                                # (int, int) -> [(t, f)]    
-    while True:    
-        item = in_q.get()                     # блокирующе — CPU не жрём    
-        if item is None:                      # poison pill    
-            return    
-        if not isinstance(item, dict) or item.get('type') != 'scan':    
-            out_q.put(('error', f'bad packet: {type(item)}'))    
-            continue    
-        iwave_in = item['iwave']               # int16 @fs      
-        t0_abs = item['t_abs'] / fs            # сэмплы -> секунды      
-        try:      
-            if len(iwave_in) < fs:               # <1 с аудио — скан бессмыслен      
+    hits = []                                 # (t_abs, f, pk_db)      
+    dedup = {}                                # (int, int) -> [(t, f)]      
+    hist_n = int(cfg['SCAN_HISTORY_S'] * FS_REF)      # кольцо @12k    
+    hop_n  = int(cfg.get('SCAN_INTERVAL_S', 3.0) * FS_REF)    
+    min_n  = int(cfg.get('SCAN_MIN_WIN_S', 4.0) * FS_REF)    
+    ring = np.zeros(0, dtype=np.int16)        # история @FS_REF    
+    ring_end_t = 0.0                          # abs-время конца ring, сек    
+    since_scan = 0                            # новых сэмплов @12k с прошлого скана    
+    while True:      
+        item = in_q.get()                     # блокирующе — CPU не жрём      
+        if item is None:                      # poison pill      
+            return      
+        if not isinstance(item, dict) or item.get('type') != 'block':      
+            out_q.put(('error', f'bad packet: {type(item)}'))      
+            continue      
+        iwave_in = item['iwave']               # int16 @fs          
+        blk_t0 = item['t_abs'] / fs            # сэмплы -> секунды          
+        try:          
+            # детект разрыва: блок пришёл не вплотную к концу кольца      
+            # (drop в DSP или старт потока) — кольцо не непрерывно,      
+            # t0_abs соврёт. Сбрасываем историю и начинаем с этого блока.      
+            if ring.size and blk_t0 - ring_end_t > 0.05:      
+                ring = np.zeros(0, dtype=np.int16)      
+                since_scan = 0      
+            # ресемплинг блока -> кольцо @FS_REF      
+            x = resample_poly(iwave_in.astype(np.float64),        
+                              frac.numerator, frac.denominator)        
+            seg = np.clip(x, -32768, 32767).astype(np.int16)        
+            ring = np.concatenate((ring, seg))        
+            ring_end_t = blk_t0 + len(iwave_in) / fs        
+            since_scan += len(seg)        
+            if len(ring) > hist_n:      
+                ring = ring[-hist_n:]      
+            # триггер: hop новых данных И минимальное окно набрано    
+            if since_scan < hop_n or len(ring) < min_n:      
                 continue      
-            t_scan0 = time.monotonic()           # метрика длительности скана      
-            x = resample_poly(iwave_in.astype(np.float64),    
-                              frac.numerator, frac.denominator)    
-            iwave = np.clip(x, -32768, 32767).astype(np.int16)    
-            c0 = ana64a(iwave)    
-            n6 = len(iwave) // 2    
-            c0[n6:] = 0.0    
-            seg_end = t0_abs + len(iwave) / FS_REF    
-    
-            for _spk, i0, j, pk_db in scan_chunk(    
-                    c0, n6, csync, ja, jb, i0_step, thr_db,    
-                    max_peaks=max_peaks):    
-                t = t0_abs + i0 / FS6         # абс. шкала — монотонная    
+            since_scan = 0      
+            t_scan0 = time.monotonic()           # метрика длительности скана        
+            iwave = ring      
+            t0_abs = ring_end_t - len(ring) / FS_REF      
+            c0 = ana64a(iwave)      
+            n6 = len(iwave) // 2      
+            c0[n6:] = 0.0      
+            seg_end = t0_abs + len(iwave) / FS_REF      
+            # дальше без изменений: scan_chunk -> дедуп -> hits ->      
+            # confirm_periodic -> heartbeat -> out_q (scan_result + metric)      
+            for _spk, i0, j, pk_db in scan_chunk(      
+                    c0, n6, csync, ja, jb, i0_step, thr_db,      
+                    max_peaks=max_peaks):      
+                t = t0_abs + i0 / FS6         # абс. шкала — монотонная      
                 f = j * DF2    
                 # дедуп перекрывающихся окон: (f, t_abs) с допусками    
                 # из cfg. Сетка ячеек = 2×допуск — проверка 3×3 соседних    

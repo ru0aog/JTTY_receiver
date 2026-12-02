@@ -193,26 +193,22 @@ class DspWorker(threading.Thread):
                         self.fixed_text[-60:])])  
                     continue  
   
-                now_s = blk.sample_start / config.FS   # единая шкала  
-                # --- band-сканер: снимок хвоста кольца раз в SCAN_INTERVAL_S  
-                if (self._band_scanner is not None  
-                        and now_s >= self._next_scan_s):  
-                    self._next_scan_s = now_s + config.SCAN_INTERVAL_S  
-                    hist_n = int(config.SCAN_HISTORY_S * config.FS)  
-                    end = self.ring.write_pos          # монотонный счётчик  
-                    start = max(0, end - hist_n)  
-                    seg = self.ring.read(start, end - start)  
-                    if seg is not None and len(seg) > 0:  
-                        pkt = {'type': 'scan',  
-                               't_abs': np.int64(start),   # сэмплы, не сек  
-                               'iwave': (seg * 32767).astype(np.int16)}  
-                        try:    
-                            self._band_scanner.in_q.put_nowait(pkt)    
-                        except queue.Full:    
-                            self._scan_drops = getattr(    
-                                self, '_scan_drops', 0) + 1    
-                            logger.emit("JTTY_SCAN_DROP",    
-                                        drops=self._scan_drops)    
+                now_s = blk.sample_start / config.FS   # единая шкала    
+                # --- band-сканер: потоковая подача блоков. Окно истории    
+                # и триггер скана — внутри scan-процесса (вариант 2):    
+                # скан стартует сразу, как только набралось минимальное    
+                # окно, без привязки к таймеру DSP.    
+                if self._band_scanner is not None:    
+                    pkt = {'type': 'block',    
+                           't_abs': np.int64(blk.sample_start),  # сэмплы @FS    
+                           'iwave': (samples * 32767).astype(np.int16)}    
+                    try:      
+                        self._band_scanner.in_q.put_nowait(pkt)      
+                    except queue.Full:      
+                        self._scan_drops = getattr(      
+                            self, '_scan_drops', 0) + 1      
+                        logger.emit("JTTY_SCAN_DROP",      
+                                    drops=self._scan_drops)      
                 tracks = []      
                 if getattr(config, 'JTTY_TRACKER', True):    
                     tracks = self.manager.update(cands)    
