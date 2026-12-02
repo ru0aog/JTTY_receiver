@@ -15,9 +15,8 @@ from scanner.scanner import Scanner
 from tracking.signal_manager import SignalManager  
 from decoders.cw_decoder import CwDecoder  
 from decoders.rtty_decoder import RttyDecoder  
-from decoders.jtty_decoder import JttyDecoder          # только FIXED_MODE/трекер    
-from decoders.jtty_scan_decoder import JttyScanDecoder  # сканерный путь    
-from decoders.jtty_probe_manager import JttyProbeManager      
+from decoders.jtty_decoder import JttyDecoder    
+from decoders.jtty_probe_manager import JttyProbeManager    
   
 def make_jtty_decoder(f0):      
     """Фабрика JTTY-декодера по config.JTTY_ENGINE."""      
@@ -416,11 +415,15 @@ class DspWorker(threading.Thread):
                                             f=round(f_med, 1),  
                                             reason='decoder_budget')  
                                 continue  
-                            # сканер даёт f_med (~0.4 Гц) и t0 — декодер    
-                            # ищет sync в узком окне f0±ftol, t0±tol;    
-                            # AFC подстраивает f0 между кадрами    
-                            dec = JttyScanDecoder(f_med)    
-                            self._scan_decoders[f_med] = [dec, '', now_s, 0.0]      
+                            # сканер даёт f_med с точностью ~0.4 Гц —      
+                            # ограничение гёрцеля (±15 Гц) не играет;      
+                            # JttyDecoder лёгкий, JttyReference не нужен      
+                            dec = JttyDecoder(f_med)      
+                            if hasattr(dec, 'set_lossless'):      
+                                dec.set_lossless(False)      
+                            elif hasattr(dec, 'lossless'):      
+                                dec.lossless = False      
+                            self._scan_decoders[f_med] = [dec, '', now_s, 0.0]    
                             logger.emit("JTTY_SCAN_DECODE_START",  
                                         f0=round(f_med, 2), hits=n_hits)  
                             
@@ -505,40 +508,38 @@ class WaterfallUI:
             self.dev_box.current(0)  
         self.dev_box.bind('<<ComboboxSelected>>', self.on_device)  
   
-        # --- спектроскоп (линия текущего спектра) ---    
-        self.spec_h = getattr(config, 'SPEC_H', 120)    
-        self.spec_cv = tk.Canvas(self.root, width=config.WF_W,    
-                                 height=self.spec_h, bg='black')    
-        self.spec_cv.pack(fill='x')   # на всю ширину окна    
+        # --- спектроскоп (линия текущего спектра) ---  
+        self.spec_h = 80  
+        self.spec_cv = tk.Canvas(self.root, width=config.WF_W,  
+                                 height=self.spec_h, bg='black')  
+        self.spec_cv.pack()  
         for f in range(500, config.BAND_HI, 500):   # частотная сетка  
             x = (f - config.BAND_LO) / (config.BAND_HI - config.BAND_LO) * config.WF_W  
             self.spec_cv.create_line(x, 0, x, self.spec_h, fill='#333333')  
             self.spec_cv.create_text(x + 2, 6, text=str(f), anchor='nw',  
                                      fill='#666666', font=('Consolas', 7))  
   
-        # --- водопад ---    
-        self.cv = tk.Canvas(self.root, width=config.WF_W, height=config.WF_H,    
-                            bg='black')    
-        self.cv.pack(fill='x')    
-    
-        # --- регулировки уровня отображения (под водопадом) ---    
-        adj = tk.Frame(self.root)    
-        adj.pack(fill='x')    
-        self.floor_var = tk.DoubleVar(value=getattr(config, 'WF_FLOOR_DB', -80))    
-        self.range_var = tk.DoubleVar(value=getattr(config, 'WF_RANGE_DB', 85))    
-        tk.Label(adj, text="Floor").pack(side='left')    
-        tk.Scale(adj, from_=-120, to=-20, orient='horizontal',    
-                 variable=self.floor_var, length=200,    
-                 resolution=1).pack(side='left')    
-        tk.Label(adj, text="Range").pack(side='left')    
-        tk.Scale(adj, from_=20, to=140, orient='horizontal',    
-                 variable=self.range_var, length=200,    
-                 resolution=1).pack(side='left')    
-    
-        # --- текстовые дорожки декодеров ---    
-        self.lanes = tk.Text(self.root, width=110, height=config.MAX_LANES,    
-                             bg='black', fg='lightgreen', font=('Consolas', 9))    
-        self.lanes.pack()    
+        # --- регулировки уровня отображения ---  
+        adj = tk.Frame(self.root)  
+        adj.pack(fill='x')  
+        self.floor_var = tk.DoubleVar(value=getattr(config, 'WF_FLOOR_DB', -80))  
+        self.range_var = tk.DoubleVar(value=getattr(config, 'WF_RANGE_DB', 85))  
+        tk.Label(adj, text="Floor").pack(side='left')  
+        tk.Scale(adj, from_=-120, to=-20, orient='horizontal',  
+                 variable=self.floor_var, length=200,  
+                 resolution=1).pack(side='left')  
+        tk.Label(adj, text="Range").pack(side='left')  
+        tk.Scale(adj, from_=20, to=140, orient='horizontal',  
+                 variable=self.range_var, length=200,  
+                 resolution=1).pack(side='left')  
+  
+        # --- водопад ---  
+        self.cv = tk.Canvas(self.root, width=config.WF_W, height=config.WF_H,  
+                            bg='black')  
+        self.cv.pack()  
+        self.lanes = tk.Text(self.root, width=110, height=config.MAX_LANES,  
+                             bg='black', fg='lightgreen', font=('Consolas', 9))  
+        self.lanes.pack()  
         self.wf_img = tk.PhotoImage(width=config.WF_W, height=config.WF_H)  
         self._wf_item = self.cv.create_image(0, 0, anchor='nw',  
                                              image=self.wf_img)  
@@ -579,9 +580,8 @@ class WaterfallUI:
             getattr(config, 'WF_RENDER_EVERY', 2)  
         if self._wf_skip:  
             return  
-        # новые строки -> верх кадра: разворачиваем обе части кольца    
-        img = np.concatenate((self.wf_data[:self.wf_row][::-1],    
-                              self.wf_data[self.wf_row:][::-1]))    
+        img = np.concatenate((self.wf_data[self.wf_row:],  
+                              self.wf_data[:self.wf_row]))  
         # цветная палитра через LUT -> бинарный PPM одним tobytes()  
         rgb = self._wf_lut[img]  
         self.wf_img = tk.PhotoImage(data=self._wf_ppm_hdr + rgb.tobytes())  
@@ -639,22 +639,15 @@ class WaterfallUI:
         except Exception as e:  
             logger.emit("AUDIO_ERROR", error=str(e))  
 
-    def update_lanes(self, tracks):    
-        width = int(self.lanes['width'])      # фиксированная ширина виджета    
-        out = []    
-        for tid, f, bw, snr, mode, state, text in tracks[:config.MAX_LANES]:    
-            line = (f"#{tid:<4} {f:7.1f} Hz  bw {bw:4.0f}  {snr:5.1f} dB  "    
-                    f"{mode or '?':<5} {state:<9} | ")    
-            avail = width - len(line)    
-            if avail > 0:    
-                line += text[-avail:]         # хвост текста — свежие символы    
-            line = line[:width] + '\n'    
-            out.append(line)    
-        lines = ''.join(out)    
-        if lines != getattr(self, '_lanes_cache', None):    
-            self._lanes_cache = lines    
-            self.lanes.delete('1.0', 'end')    
-            self.lanes.insert('end', lines)    
+    def update_lanes(self, tracks):  
+        lines = ''.join(  
+            f"#{tid:<4} {f:7.1f} Hz  bw {bw:4.0f}  {snr:5.1f} dB  "  
+            f"{mode or '?':<5} {state:<9} | {text}\n"  
+            for tid, f, bw, snr, mode, state, text in tracks[:config.MAX_LANES])  
+        if lines != getattr(self, '_lanes_cache', None):  
+            self._lanes_cache = lines  
+            self.lanes.delete('1.0', 'end')  
+            self.lanes.insert('end', lines)  
   
     def poll(self):    
         try:    
@@ -690,12 +683,17 @@ def main():
     src = AudioSource(wav=args.wav, device=args.device)    
     worker = DspWorker(src, ui_q)    
     
-    # прогрев сканерного декодера: worker-поток, аллокации,    
-    # Numba-ядра decode_frame (если портированы с @njit) —    
-    # до старта DSP-потока, иначе компиляция съест аудиоблоки    
-    _w = JttyScanDecoder(getattr(config, 'FIXED_JTTY_F0', 953.125))    
+    # прогрев numba-JIT: первый feed() компилирует @njit-функции —    
+    # делаем это до старта DSP-потока, иначе компиляция съест    
+    # аудиоблоки и даст всплеск AUDIO_DROP    
+    # прогрев декодера, который реально работает в сканерном пути    
+    _w = JttyDecoder(getattr(config, 'FIXED_JTTY_F0', 953.125))    
     _w.process(np.zeros(config.FS * 2, dtype=np.float32))    
+    if hasattr(_w, 'flush'):    
+        _w.flush()    
     _w.close()    
+    # прогрев Numba-NMS сканера: первая компиляция ~1-2 с — до старта    
+    # потоков, иначе первый цикл сканирования съест интервал    
     ui = WaterfallUI(ui_q)  
     ui.worker = worker  
     if args.device is not None:                     # предвыбор из --device  
