@@ -388,9 +388,10 @@ class DspWorker(threading.Thread):
                             # трековый или orphan) — не плодим второй  
                             dup = any(abs(f_med - f0s) < 40.0  
                                       for f0s in self._scan_decoders)  
-                            dup = dup or any(  
-                                abs(f_med - getattr(d, 'f0', 0.0)) < 40.0  
-                                for d in self._jtty_decoders.values())  
+                            dup = dup or any(    
+                                abs(f_med - getattr(d, 'f0',    
+                                        getattr(d, 'f0_hz', 0.0))) < 40.0    
+                                for d in self._jtty_decoders.values())    
                             dup = dup or any(  
                                 abs(f_med - of0) < 40.0  
                                 for _, of0, _, _  
@@ -414,13 +415,14 @@ class DspWorker(threading.Thread):
                                             f=round(f_med, 1),  
                                             reason='decoder_budget')  
                                 continue  
-                            dec = make_jtty_decoder(f_med)    
-                            # сканерный декодер: при перегрузе теряем аудио,    
-                            # а не копим бэклог (qsize -> 256 = GIL-давление)    
-                            if hasattr(dec, 'set_lossless'):    
-                                dec.set_lossless(False)    
-                            elif hasattr(dec, 'lossless'):    
-                                dec.lossless = False    
+                            # сканер даёт f_med с точностью ~0.4 Гц —      
+                            # ограничение гёрцеля (±15 Гц) не играет;      
+                            # JttyDecoder лёгкий, JttyReference не нужен      
+                            dec = JttyDecoder(f_med)      
+                            if hasattr(dec, 'set_lossless'):      
+                                dec.set_lossless(False)      
+                            elif hasattr(dec, 'lossless'):      
+                                dec.lossless = False      
                             self._scan_decoders[f_med] = [dec, '', now_s, 0.0]    
                             logger.emit("JTTY_SCAN_DECODE_START",  
                                         f0=round(f_med, 2), hits=n_hits)  
@@ -684,11 +686,12 @@ def main():
     # прогрев numba-JIT: первый feed() компилирует @njit-функции —    
     # делаем это до старта DSP-потока, иначе компиляция съест    
     # аудиоблоки и даст всплеск AUDIO_DROP    
-    if getattr(config, 'JTTY_ENGINE', 'goertzel') == 'fft':    
-        _w = make_jtty_decoder(getattr(config, 'FIXED_JTTY_F0', 953.125))    
-        _w.process(np.zeros(config.FS * 5, dtype=np.float32))  # ~5 с нулей    
+    # прогрев декодера, который реально работает в сканерном пути    
+    _w = JttyDecoder(getattr(config, 'FIXED_JTTY_F0', 953.125))    
+    _w.process(np.zeros(config.FS * 2, dtype=np.float32))    
+    if hasattr(_w, 'flush'):    
         _w.flush()    
-        _w.close()    
+    _w.close()    
     # прогрев Numba-NMS сканера: первая компиляция ~1-2 с — до старта    
     # потоков, иначе первый цикл сканирования съест интервал    
     ui = WaterfallUI(ui_q)  
