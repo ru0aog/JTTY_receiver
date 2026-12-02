@@ -27,15 +27,17 @@ def _warmup(out_q):
     bounds) — scan_chunk на нулях может не дойти до ядра."""    
     if not _HAVE_NUMBA:    
         return    
-    try:    
-        from scanner.jtty_scan_lib import _nms_rows    
-        rows = np.array([[0, 1], [0, 1]], dtype=np.int64)    
-        cols = np.array([[0, 1], [0, 1]], dtype=np.int64)    
-        h = np.array([1.0, 2.0])    
-        bounds = np.array([0, 1, 2], dtype=np.int64)    
-        _nms_rows(rows, cols, h, bounds)    
-    except Exception as e:    
-        out_q.put(('error', f'warmup: {e!r}'))    
+    try:      
+        from scanner.jtty_scan_lib import _nms_rows      
+        # сигнатура ядра: rows/cols — 1D индексы кандидатов (по элементу      
+        # на кандидата), h — высоты, bounds — границы строк (len = n_rows+1)      
+        rows = np.array([0, 0, 1, 1], dtype=np.int64)   # 4 кандидата, 2 строки      
+        cols = np.array([0, 1, 0, 1], dtype=np.int64)      
+        h = np.array([1.0, 2.0, 3.0, 4.0])      
+        bounds = np.array([0, 2, 4], dtype=np.int64)    # строка0:[0,2) строка1:[2,4)      
+        _nms_rows(rows, cols, h, bounds)      
+    except Exception as e:      
+        out_q.put(('error', f'warmup: {e!r}'))      
   
   
 def scan_proc_main(in_q, out_q, cfg):  
