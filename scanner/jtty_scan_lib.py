@@ -36,7 +36,7 @@ if _HAVE_NUMBA:
             # соседи в той же строке: ищем по позиции внутри bounds  
             s0 = bounds[k]  
             e0 = bounds[k + 1]  
-            for p in range(gi - 1, s0 - 1, -1):  
+            for p in range(int(gi) - 1, int(s0) - 1, -1):  
                 if j - cols[p] >= 5:  
                     break  
                 keep[p] = False  
