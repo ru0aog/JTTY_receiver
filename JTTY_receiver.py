@@ -520,25 +520,26 @@ class WaterfallUI:
                                      fill='#666666', font=('Consolas', 7))  
   
         # --- регулировки уровня отображения ---  
-        adj = tk.Frame(self.root)  
-        adj.pack(fill='x')  
-        self.floor_var = tk.DoubleVar(value=getattr(config, 'WF_FLOOR_DB', -80))  
-        self.range_var = tk.DoubleVar(value=getattr(config, 'WF_RANGE_DB', 85))  
-        tk.Label(adj, text="Floor").pack(side='left')  
-        tk.Scale(adj, from_=-120, to=-20, orient='horizontal',  
-                 variable=self.floor_var, length=200,  
-                 resolution=1).pack(side='left')  
-        tk.Label(adj, text="Range").pack(side='left')  
-        tk.Scale(adj, from_=20, to=140, orient='horizontal',  
-                 variable=self.range_var, length=200,  
-                 resolution=1).pack(side='left')  
+        self.cv = tk.Canvas(self.root, width=config.WF_W, height=config.WF_H,    
+                            bg='black', highlightthickness=0)    
+        self.cv.pack(fill='x')    
+        self.wf_img = tk.PhotoImage(width=config.WF_W, height=config.WF_H)    
+        self.cv.create_image(0, 0, anchor='nw', image=self.wf_img)    
   
-        # --- водопад ---  
-        self.cv = tk.Canvas(self.root, width=config.WF_W, height=config.WF_H,  
-                            bg='black')  
-        self.cv.pack()  
-        self.lanes = tk.Text(self.root, width=110, height=config.MAX_LANES,  
-                             bg='black', fg='lightgreen', font=('Consolas', 9))  
+        # --- регулировки уровня отображения (под водопадом) ---    
+        adj = tk.Frame(self.root)    
+        adj.pack(fill='x')    
+        self.floor_var = tk.DoubleVar(value=getattr(config, 'WF_FLOOR_DB', -80))    
+        self.range_var = tk.DoubleVar(value=getattr(config, 'WF_RANGE_DB', 60))    
+        tk.Label(adj, text='Floor').pack(side='left')    
+        tk.Scale(adj, variable=self.floor_var, from_=-120, to=0,    
+                 orient='horizontal', length=200, resolution=1).pack(side='left')    
+        tk.Label(adj, text='Range').pack(side='left')    
+        tk.Scale(adj, variable=self.range_var, from_=20, to=120,    
+                 orient='horizontal', length=200, resolution=1).pack(side='left')    
+  
+        self.lanes = tk.Text(self.root, width=110, height=config.MAX_LANES,    
+                             bg='black', fg='lightgreen', font=('Consolas', 9))    
         self.lanes.pack()  
         self.wf_img = tk.PhotoImage(width=config.WF_W, height=config.WF_H)  
         self._wf_item = self.cv.create_image(0, 0, anchor='nw',  
@@ -580,8 +581,8 @@ class WaterfallUI:
             getattr(config, 'WF_RENDER_EVERY', 2)  
         if self._wf_skip:  
             return  
-        img = np.concatenate((self.wf_data[self.wf_row:],  
-                              self.wf_data[:self.wf_row]))  
+        img = np.concatenate((self.wf_data[:self.wf_row][::-1],    
+                              self.wf_data[self.wf_row:][::-1]))    
         # цветная палитра через LUT -> бинарный PPM одним tobytes()  
         rgb = self._wf_lut[img]  
         self.wf_img = tk.PhotoImage(data=self._wf_ppm_hdr + rgb.tobytes())  
@@ -639,15 +640,21 @@ class WaterfallUI:
         except Exception as e:  
             logger.emit("AUDIO_ERROR", error=str(e))  
 
-    def update_lanes(self, tracks):  
-        lines = ''.join(  
-            f"#{tid:<4} {f:7.1f} Hz  bw {bw:4.0f}  {snr:5.1f} dB  "  
-            f"{mode or '?':<5} {state:<9} | {text}\n"  
-            for tid, f, bw, snr, mode, state, text in tracks[:config.MAX_LANES])  
-        if lines != getattr(self, '_lanes_cache', None):  
-            self._lanes_cache = lines  
-            self.lanes.delete('1.0', 'end')  
-            self.lanes.insert('end', lines)  
+    def update_lanes(self, tracks):    
+        width = int(self.lanes['width'])    
+        out = []    
+        for tid, f, bw, snr, mode, state, text in tracks[:config.MAX_LANES]:    
+            line = (f"#{tid:<4} {f:7.1f} Hz  bw {bw:4.0f}  {snr:5.1f} dB  "    
+                    f"{mode or '?':<5} {state:<9} | ")    
+            avail = width - len(line)    
+            if avail > 0:    
+                line += (text or '')[-avail:]   # хвост текста — свежие символы справа    
+            out.append(line[:width] + '\n')    
+        lines = ''.join(out)    
+        if lines != getattr(self, '_lanes_cache', None):    
+            self._lanes_cache = lines    
+            self.lanes.delete('1.0', 'end')    
+            self.lanes.insert('end', lines)    
   
     def poll(self):    
         try:    
