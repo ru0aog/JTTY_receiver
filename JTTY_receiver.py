@@ -4,8 +4,9 @@
 import queue, threading, argparse    
 import time    
 import numpy as np    
-import tkinter as tk  
-import traceback    
+import tkinter as tk    
+from tkinter import filedialog    
+import traceback      
 
 import config  
 from diagnostics import logger  
@@ -51,7 +52,18 @@ def make_decoder(track):
         return make_jtty_decoder(getattr(track, 'center_hz', track.peak_hz)    
                                  - 1.5 * config.JTTY_TONE_STEP)    
     return None  
-  
+
+class _EofSource:    
+    """Источник-заглушка после EOF файла: read() всегда None.    
+    Живёт до set_source() из UI (кнопка ОТКРЫТЬ / выбор устройства)."""    
+    def start(self):    
+        pass    
+    def stop(self):    
+        pass    
+    def read(self, timeout=0.2):    
+        time.sleep(timeout)   # не крутим цикл вхолостую    
+        return None    
+
 # ---------------------------------------------------------------------------  
 # DSP Worker — единственный поток обработки (GIL-friendly, план V2 этап 11)  
 # ---------------------------------------------------------------------------  
@@ -167,10 +179,15 @@ class DspWorker(threading.Thread):
         while not self._stop_event.is_set():  
             try:  
                 self._apply_pending_src()       # подмена источника из UI  
-                blk = self.src.read()    
-                if blk is AUDIO_EOF:    
-                    logger.emit("DSP_WAV_EOF")    
-                    break    
+                blk = self.src.read()      
+                if blk is AUDIO_EOF:      
+                    logger.emit("DSP_WAV_EOF")      
+                    try:    
+                        self.src.stop()    
+                    except Exception:    
+                        pass    
+                    self.src = _EofSource()   # idle: read()->None до подмены    
+                    continue      
                 if blk is None:    
                     continue    
                 t_blk0 = time.monotonic()        # диагностика: длит. блока    
@@ -497,10 +514,12 @@ class WaterfallUI:
         self.dev_var = tk.StringVar(value=names[0] if names else "")  
         self.dev_box = ttk.Combobox(top, textvariable=self.dev_var,  
                                     values=names, state='readonly', width=50)  
-        self.dev_box.pack(side='left', fill='x', expand=True)  
-        if names:  
-            self.dev_box.current(0)  
-        self.dev_box.bind('<<ComboboxSelected>>', self.on_device)  
+        self.dev_box.pack(side='left', fill='x', expand=True)    
+        if names:    
+            self.dev_box.current(0)    
+        self.dev_box.bind('<<ComboboxSelected>>', self.on_device)    
+        tk.Button(top, text='ОТКРЫТЬ',    
+                  command=self.on_open_wav).pack(side='left', padx=4)    
   
         # --- спектроскоп (линия текущего спектра) ---  
         self.spec_h = 80  
@@ -658,6 +677,21 @@ class WaterfallUI:
                         name=self.devices[sel][1])  
         except Exception as e:  
             logger.emit("AUDIO_ERROR", error=str(e))  
+
+    def on_open_wav(self):    
+        """Загрузить WAV-файл на проигрывание и декод."""    
+        if self.worker is None:    
+            return    
+        path = filedialog.askopenfilename(    
+            title='Открыть WAV',    
+            filetypes=[('WAV files', '*.wav'), ('All files', '*.*')])    
+        if not path:    
+            return    
+        try:    
+            self.worker.set_source(AudioSource(wav=path))    
+            logger.emit("AUDIO_SOURCE", wav=path)    
+        except Exception as e:    
+            logger.emit("AUDIO_ERROR", error=str(e))    
 
     def update_lanes(self, tracks):    
         width = int(self.lanes['width'])    

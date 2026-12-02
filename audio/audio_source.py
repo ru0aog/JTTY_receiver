@@ -65,12 +65,20 @@ class AudioSource:
         except Exception as e:  
             logger.emit("AUDIO_ERROR", level="ERROR", details=str(e))  
             return  
-        if fs != config.FS:  
-            logger.emit("AUDIO_ERROR", level="ERROR",  
-                        details=f"wav {fs} Гц: требуется {config.FS} Гц, "  
-                                f"ресемплинг — офлайн-утилитой")  
-            return  
-        mono = data.mean(axis=1).astype(np.float32)   # stereo -> mono    
+        mono = data.mean(axis=1).astype(np.float32)   # stereo -> mono      
+        if fs != config.FS:      
+            # входной ресемплер: любой WAV -> config.FS.      
+            # resample_poly: up/down по НОД — точная дробная частота,      
+            # встроенный anti-alias FIR. Для 48к->16к: up=1, down=3.      
+            from scipy.signal import resample_poly      
+            from math import gcd      
+            g = gcd(int(round(fs)), config.FS)      
+            up, down = config.FS // g, int(round(fs)) // g      
+            mono = resample_poly(mono, up, down).astype(np.float32)      
+            logger.emit("AUDIO_RESAMPLE", level="INFO",      
+                        fs_in=fs, fs_out=config.FS,      
+                        up=up, down=down,      
+                        dur_s=round(len(mono) / config.FS, 1))       
         # pacing по абсолютному расписанию, без накопления дрейфа    
         t0 = time.monotonic()    
         blk_dur = config.BLOCK / config.FS    
