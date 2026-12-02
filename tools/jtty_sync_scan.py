@@ -86,6 +86,9 @@ def scan_chunk(c0, n_valid, csync, ja, jb, i0_step=12, thr_db=8.0,
                for o in out):  
             continue                # дубль того же пика  
         out.append((spk, i0, j, pk_db))  
+    if len(out) > max_peaks:        # cap режет кандидатов — видно в stderr  
+        print(f'# scan_chunk: {len(out)} cand > cap {max_peaks}',  
+              file=sys.stderr)  
     return out[:max_peaks]  
   
 def confirm_periodic(hits, period=SYNC_PERIOD, tol=0.15, min_hits=4,  
@@ -109,26 +112,33 @@ def confirm_periodic(hits, period=SYNC_PERIOD, tol=0.15, min_hits=4,
     out = []  
     for g in groups:  
         ts = sorted(h[0] for h in g)  
-        # hits, лежащие на лучшей решётке t0 + k*period  
+        # оценка периода из самих hits: медиана интервалов между  
+        # соседними hits, близких к номиналу (±0.1 с). У сигнала  
+        # diffs кучные около истинного периода кадров (может отличаться  
+        # от 2.496 на единицы мс — генератор/дрейф); у шума разбросаны.  
+        diffs = [b - a for a, b in zip(ts, ts[1:])  
+                 if abs(b - a - period) <= 0.1]  
+        per = float(np.median(diffs)) if len(diffs) >= 2 else period  
+        # hits, лежащие на лучшей решётке t0 + k*per  
         best_t0, on_grid = ts[0], []  
         for t0 in ts:  
             cur = [h for h in g  
-                   if abs((h[0] - t0) / period  
-                          - round((h[0] - t0) / period)) * period <= tol]  
+                   if abs((h[0] - t0) / per  
+                          - round((h[0] - t0) / per)) * per <= tol]  
             if len(cur) > len(on_grid):  
                 on_grid, best_t0 = cur, t0  
         if len(on_grid) >= min_hits:  
-            # этап 3 — стабильность фазы: остатки t mod period у сигнала  
+            # этап 3 — стабильность фазы: остатки t mod per у сигнала  
             # кучные (±~20 мс — квант i0_step), у шума разбросаны до ±tol  
-            resid = [((h[0] - best_t0) % period) for h in on_grid]  
-            resid = [min(r, period - r) for r in resid]   # свёртка к [0, period/2]  
+            resid = [((h[0] - best_t0) % per) for h in on_grid]  
+            resid = [min(r, per - r) for r in resid]   # свёртка к [0, per/2]  
             if max(resid) - min(resid) > 0.10:  
                 continue                    # фаза гуляет — шум  
-            # этап 4 — стабильность амплитуды: у сигнала pk_db близки,  
-            # у шума разброс большой  
+            # этап 4 — стабильность амплитуды: у сигнала разброс pk  
+            # 1-3 дБ, у шума — от порога до случайных значений  
             pks = [h[2] for h in on_grid]  
             if max(pks) - float(np.median(pks)) > 8.0:  
-                continue                    # амплитуда скачет — шум  
+                continue                    # амплитуда гуляет — шум  
             f_med = float(np.median([h[1] for h in on_grid]))  
             pk_max = max(pks)  
             ts_g = sorted(h[0] for h in on_grid)  
@@ -231,7 +241,8 @@ if __name__ == '__main__':
 # ana64a + gen_syncwave — взяты из decoders/jtty_reference.py без изменений.  
 # scan_chunk — порт цикла do i0=0,nframe6/4,12 из jtty_decode.f90:114-137,  
 # но сканирует весь чанк (i0 = 0..n_valid-N13), а не четверть кадра:  
-# на каждом сдвиге — argmax сглаженного спектра выше медианы на thr_db.  
+# на каждом сдвиге — ВСЕ локальные максимумы (find_peaks, distance=5)  
+# выше медианы на thr_db, не более max_peaks по мощности (multi-signal).  
 # confirm_periodic — решётка 2.496 с + фильтры фазы/амплитуды + слияние  
 # юбок по времён hits; вывод — только CONFIRMED-строки (f, hits, t, peak).  
 #  
