@@ -25,12 +25,13 @@ class CwDecoder:
     def __init__(self, f0, input_rate=config.FS):  
         self.fs = input_rate  
         self.f0 = f0  
-        self.freq_offset = 0.0  
+        self._stuck = 0        # подряд срабатываний TONE_GUARD    
   
-        # комплексный гетеродин: тон -> DC  
-        n = np.arange(config.BLOCK)  
-        self._mix = np.exp(-2j * np.pi * f0 / self.fs * n)  
-        self._phase = 0.0  
+        # комплексный гетеродин: тон -> DC; фаза в радианах,    
+        # непрерывна между блоками (mod fs в сэмплах давал скачок    
+        # 2π·frac(f0) на каждом блоке при дробной f0)    
+        self._phase = 0.0    
+        self._dphase = 2 * np.pi * f0 / self.fs    
   
         # однополюсный LPF на комплексной базовой полосе (I/Q):    
         # фильтрация ДО детектора -> когерентное накопление тона,    
@@ -47,7 +48,6 @@ class CwDecoder:
         # AGC (нормализация уровня, как agc_peak/noise_floor в cw_rx)  
         self.agc_peak = 1e-6  
         self.noise_floor = 1e-6  
-        self.sig_avg = 0.0  
   
         # сквелч  
         self.squelch_open = False  
@@ -80,7 +80,9 @@ class CwDecoder:
                 self.two_dots = int(0.7 * self.two_dots + 0.3 * est)  
                 self.two_dots = max(4, min(self.two_dots, 200))  
             self._prev_was_dit = False  
-        # длиннее — не трогаем (залипание/мусор)  
+        else:    
+            # длиннее тире — залипание/мусор: пара dot->dash разорвана    
+            self._prev_was_dit = False    
   
     def _end_element(self):  
         """Тон закончился: классифицировать элемент и добавить в _elem."""  
@@ -110,11 +112,10 @@ class CwDecoder:
         """block: float32 моно FS Гц -> декодированный текст (может быть '')."""  
         x = np.asarray(block, dtype=np.float32)  
         n = len(x)  
-        # гетеродин с продолжением фазы между блоками  
-        idx = self._phase + np.arange(n)  
-        mix = np.exp(-2j * np.pi * self.f0 / self.fs * idx)  
-        self._phase = (self._phase + n) % self.fs  
-        bb = x * mix  
+        # гетеродин с продолжением фазы между блоками    
+        mix = np.exp(-1j * (self._phase + self._dphase * np.arange(n)))    
+        self._phase = (self._phase + self._dphase * n) % (2 * np.pi)    
+        bb = x * mix    
   
         out = []    
         for v in bb:    
@@ -133,14 +134,18 @@ class CwDecoder:
                 self.agc_peak += 0.1 * (env - self.agc_peak)  
             else:  
                 self.agc_peak += 0.002 * (env - self.agc_peak)  
-            if env < self.noise_floor:  
-                self.noise_floor += 0.1 * (env - self.noise_floor)  
-            else:  
-                self.noise_floor += 0.002 * (env - self.noise_floor)  
+            # фон обновляем только в паузах: иначе длинный тон    
+            # подтягивает noise_floor вверх и diff_db проседает    
+            if not self.key_down:    
+                if env < self.noise_floor:    
+                    self.noise_floor += 0.1 * (env - self.noise_floor)    
+                else:    
+                    self.noise_floor += 0.002 * (env - self.noise_floor)    
             self.agc_peak = max(self.agc_peak, 1e-6)  
             self.noise_floor = max(self.noise_floor, 1e-6)  
   
-            diff_db = 10 * np.log10(self.agc_peak / self.noise_floor)  
+            # agc_peak/noise_floor — амплитуды -> 20*log10    
+            diff_db = 20 * np.log10(self.agc_peak / self.noise_floor)    
   
             # --- сквелч с гистерезисом ---  
             if self.squelch_open:  
@@ -148,13 +153,14 @@ class CwDecoder:
                     self.squelch_open = False  
             elif diff_db > SQUELCH_OPEN:  
                 self.squelch_open = True  
-            if not self.squelch_open:  
-                # тишина: сбросить накопленное, чтобы шум не копил элементы  
-                if self.key_down:  
-                    self.key_down = False  
-                    self.tone_win = 0  
-                self.space_win = 0  
-                continue  
+            if not self.squelch_open:    
+                # сквелч закрылся посреди тона — завершаем элемент,    
+                # а не выбрасываем: иначе теряется последний dit/dah    
+                if self.key_down:    
+                    self.key_down = False    
+                    self._end_element()    
+                self.space_win = 0    
+                continue    
   
             # --- нормализованная огибающая и гистерезис ключа ---  
             sig = (env - self.noise_floor) / (self.agc_peak - self.noise_floor)  
@@ -181,13 +187,31 @@ class CwDecoder:
                 self.key_down = False  
                 self._end_element()  
   
-            if self.key_down:  
-                self.tone_win += 1  
-                if self.tone_win * WIN_MS > TONE_GUARD_S * 1000:  
-                    # залипшая несущая — сброс  
-                    self.key_down = False  
-                    self._end_element()  
-            else:  
-                self.space_win += 1  
+            if self.key_down:    
+                self.tone_win += 1    
+                if self.tone_win * WIN_MS > TONE_GUARD_S * 1000:    
+                    # залипшая несущая — сброс; при повторах    
+                    # поднимаем фон к пику -> сквелч закрывается    
+                    self.key_down = False    
+                    self._end_element()    
+                    self._stuck += 1    
+                    if self._stuck >= 3:    
+                        self.noise_floor = self.agc_peak    
+                        self.squelch_open = False    
+                        self._stuck = 0    
+            else:    
+                self.space_win += 1    
+                self._stuck = 0    
   
-        return ''.join(out)  
+        return ''.join(out)
+
+    def flush(self):    
+        """Дочитать накопленное на EOF/close: закрыть тон и символ."""    
+        out = ''    
+        if self.key_down:    
+            self.key_down = False    
+            self._end_element()    
+        ch = self._end_char()    
+        if ch:    
+            out += ch    
+        return out    

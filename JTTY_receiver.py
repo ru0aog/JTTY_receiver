@@ -253,14 +253,21 @@ class DspWorker(threading.Thread):
                 self._apply_pending_src()       # подмена источника из UI    
                 self._apply_pending_dec()       # ручной декодер из UI    
                 blk = self.src.read()        
-                if blk is AUDIO_EOF:      
-                    logger.emit("DSP_WAV_EOF")      
-                    try:    
-                        self.src.stop()    
-                    except Exception:    
-                        pass    
-                    self.src = _EofSource()   # idle: read()->None до подмены    
-                    continue      
+                if blk is AUDIO_EOF:        
+                    logger.emit("DSP_WAV_EOF")        
+                    # дочитать накопленное во всех живых CW-декодерах —        
+                    # иначе последний символ файла теряется        
+                    for rec in self._cw_decoders.values():        
+                        try:        
+                            rec[1] = (rec[1] + rec[0].flush())[-4096:]        
+                        except Exception:        
+                            pass        
+                    try:      
+                        self.src.stop()      
+                    except Exception:      
+                        pass      
+                    self.src = _EofSource()   # idle: read()->None до подмены      
+                    continue        
                 if blk is None:    
                     continue    
                 t_blk0 = time.monotonic()        # диагностика: длит. блока    
@@ -628,16 +635,22 @@ class DspWorker(threading.Thread):
                     # hits недавно, но на нашей частоте их нет —    
                     # пауза передачи != потеря сигнала    
                     any_hit = max(self._cw_last_hit.values(), default=0.0)    
-                    if (now_s - rec[2] > cw_lost_s      
-                            and now_s - any_hit < cw_lost_s):      
-                        del self._cw_decoders[f0]          
-                        logger.emit("CW_DECODE_CLOSE",          
-                                    f0=round(f0, 2), reason='lost')          
-                        # ghost-lane: полоса остаётся в UI ещё        
-                        # CW_GHOST_S с замороженным текстом        
-                        self._cw_ghosts[f0] = [        
-                            rec[1],        
-                            now_s + getattr(config, 'CW_GHOST_S', 60.0)]        
+                    if (now_s - rec[2] > cw_lost_s        
+                            and now_s - any_hit < cw_lost_s):        
+                        # дочитать накопленное: закрыть тон и последний        
+                        # символ — иначе хвост текста теряется при close        
+                        try:        
+                            rec[1] = (rec[1] + rec[0].flush())[-4096:]        
+                        except Exception:        
+                            pass        
+                        del self._cw_decoders[f0]            
+                        logger.emit("CW_DECODE_CLOSE",            
+                                    f0=round(f0, 2), reason='lost')            
+                        # ghost-lane: полоса остаётся в UI ещё          
+                        # CW_GHOST_S с замороженным текстом          
+                        self._cw_ghosts[f0] = [          
+                            rec[1],          
+                            now_s + getattr(config, 'CW_GHOST_S', 60.0)]           
                         # грейс-период: частота остаётся подавленной      
                         # ещё ~30 с — JTTY-сканер не подтверждает      
                         # «хвост» умершего CW-сигнала      
