@@ -36,8 +36,17 @@ class JttyBandScanner:
     def start(self):  
         self._proc.start()  
   
-    def is_alive(self):  
-        return self._proc.is_alive()  
+    def is_alive(self):    
+        return self._proc.is_alive()    
+  
+    def set_suppressed(self, freqs):    
+        """Передать worker список занятых CW-частот (Гц).    
+        Hits в ±100 Гц от них не трекаются и не подтверждаются."""    
+        try:    
+            self.in_q.put_nowait({'type': 'suppress',    
+                                  'freqs': [float(f) for f in freqs]})    
+        except Exception:    
+            pass    
   
     def stop(self):    
         """Полный shutdown: poison pill -> join -> terminate -> закрытие    

@@ -180,13 +180,17 @@ class DspWorker(threading.Thread):
         self._scan_closed = {}  
         self._next_scan_s = 0.0  
         # перезапуск сканер-процесса: старый буфер/история hits не валидны  
-        if self._band_scanner is not None:    
-            self._band_scanner.stop()    
-            from scanner.jtty_band_scanner import JttyBandScanner    
-            self._band_scanner = JttyBandScanner()    
-            self._band_scanner.start()    
-        self._cw_decoders.clear()       # CwDecoder без close() — просто дроп  
-        self._cw_last_hit.clear()    
+        if self._band_scanner is not None:      
+            self._band_scanner.stop()      
+            from scanner.jtty_band_scanner import JttyBandScanner      
+            self._band_scanner = JttyBandScanner()      
+            self._band_scanner.start()      
+            # новый процесс — пустой suppressed; CW-декодеры ниже    
+            # очищаются, так что список пуст, но отправляем для    
+            # консистентности контракта    
+            self._band_scanner.set_suppressed([])    
+        self._cw_decoders.clear()       # CwDecoder без close() — просто дроп    
+        self._cw_last_hit.clear()      
         if self._cw_scanner is not None:    
             self._cw_scanner.stop()    
             from scanner.cw_band_scanner import CwBandScanner    
@@ -550,10 +554,15 @@ class DspWorker(threading.Thread):
                                             f=round(f_c, 1),  
                                             reason='decoder_budget')  
                                 continue  
-                            dec = CwDecoder(f_c)  
-                            self._cw_decoders[f_c] = [dec, '', now_s]  
-                            logger.emit("CW_DECODE_START",  
-                                        f=round(f_c, 2), q=round(q, 3))  
+                            dec = CwDecoder(f_c)    
+                            self._cw_decoders[f_c] = [dec, '', now_s]    
+                            logger.emit("CW_DECODE_START",    
+                                        f=round(f_c, 2), q=round(q, 3))    
+                            # suppression: JTTY-сканер не трекает hits    
+                            # в полосе ±100 Гц вокруг CW-несущей    
+                            if self._band_scanner is not None:    
+                                self._band_scanner.set_suppressed(    
+                                    self._cw_decoders.keys())    
   
                 # кормление сканерных декодеров + heartbeat + close      
                 for f0, rec in list(self._scan_decoders.items()):      
@@ -596,11 +605,16 @@ class DspWorker(threading.Thread):
                     # hits недавно, но на нашей частоте их нет —    
                     # пауза передачи != потеря сигнала    
                     any_hit = max(self._cw_last_hit.values(), default=0.0)    
-                    if (now_s - rec[2] > cw_lost_s    
-                            and now_s - any_hit < cw_lost_s):    
-                        del self._cw_decoders[f0]    
-                        logger.emit("CW_DECODE_CLOSE",    
-                                    f0=round(f0, 2), reason='lost')    
+                    if (now_s - rec[2] > cw_lost_s      
+                            and now_s - any_hit < cw_lost_s):      
+                        del self._cw_decoders[f0]      
+                        logger.emit("CW_DECODE_CLOSE",      
+                                    f0=round(f0, 2), reason='lost')      
+                        # частота освободилась — JTTY-сканер снова      
+                        # может подтверждать сигналы в этой полосе      
+                        if self._band_scanner is not None:    
+                            self._band_scanner.set_suppressed(    
+                                self._cw_decoders.keys())    
   
                 lanes = [(t.id, t.peak_hz, t.bandwidth_hz, t.snr_db,      
                           t.mode or '?', t.state, t.text[-60:])    

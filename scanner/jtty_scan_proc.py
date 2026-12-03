@@ -62,8 +62,9 @@ def scan_proc_main(in_q, out_q, cfg):
     
     _warmup(out_q)    
   
-    hits = []                                 # (t_abs, f, pk_db)      
-    dedup = {}                                # (int, int) -> [(t, f)]      
+    hits = []                                 # (t_abs, f, pk_db)        
+    dedup = {}                                # (int, int) -> [(t, f)]        
+    suppressed = []                           # занятые CW-частоты, Гц    
     hist_n = int(cfg['SCAN_HISTORY_S'] * FS_REF)      # кольцо @12k    
     hop_n  = int(cfg.get('SCAN_INTERVAL_S', 3.0) * FS_REF)    
     min_n  = int(cfg.get('SCAN_MIN_WIN_S', 4.0) * FS_REF)    
@@ -74,9 +75,16 @@ def scan_proc_main(in_q, out_q, cfg):
         item = in_q.get()                     # блокирующе — CPU не жрём      
         if item is None:                      # poison pill      
             return      
-        if not isinstance(item, dict) or item.get('type') != 'block':      
-            out_q.put(('error', f'bad packet: {type(item)}'))      
-            continue      
+        if not isinstance(item, dict):        
+            out_q.put(('error', f'bad packet: {type(item)}'))        
+            continue        
+        if item.get('type') == 'suppress':    
+            # список занятых CW-частот — hits рядом с ними не трекаем    
+            suppressed = [float(f) for f in item.get('freqs', ())]    
+            continue    
+        if item.get('type') != 'block':        
+            out_q.put(('error', f'bad packet: {type(item)}'))        
+            continue        
         iwave_in = item['iwave']               # int16 @fs          
         blk_t0 = item['t_abs'] / fs            # сэмплы -> секунды          
         try:          
@@ -111,8 +119,11 @@ def scan_proc_main(in_q, out_q, cfg):
             for _spk, i0, j, pk_db in scan_chunk(      
                     c0, n6, csync, ja, jb, i0_step, thr_db,      
                     max_peaks=max_peaks):      
-                t = t0_abs + i0 / FS6         # абс. шкала — монотонная      
-                f = j * DF2    
+                t = t0_abs + i0 / FS6         # абс. шкала — монотонная        
+                f = j * DF2      
+                # suppression: CW-сканер занял частоту — не трекаем    
+                if any(abs(f - sf) < 100.0 for sf in suppressed):    
+                    continue    
                 # дедуп перекрывающихся окон: (f, t_abs) с допусками    
                 # из cfg. Сетка ячеек = 2×допуск — проверка 3×3 соседних    
                 # покрывает все пары в пределах допуска.    
@@ -133,8 +144,14 @@ def scan_proc_main(in_q, out_q, cfg):
                 hits.append((t, f, pk_db))    
                 dedup.setdefault((kt, kf), []).append((t, f))    
     
-            cut = seg_end - keep_s    
-            hits = [h for h in hits if h[0] > cut]    
+            cut = seg_end - keep_s      
+            hits = [h for h in hits if h[0] > cut]      
+            # выкидываем уже натреканные hits на подавленных частотах —    
+            # иначе они продолжат heartbeat/confirm после suppress    
+            if suppressed:    
+                hits = [h for h in hits    
+                        if not any(abs(h[1] - sf) < 100.0    
+                                   for sf in suppressed)]    
             # пересборка dedup-индекса по живым hits — дешевле, чем    
             # точечное удаление; раз в скан, O(len(hits))    
             dedup = {}      
