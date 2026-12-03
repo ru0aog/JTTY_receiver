@@ -89,13 +89,22 @@ class DspWorker(threading.Thread):
         self._scan_visible = []        # heartbeat частот от сканера      
         self._scan_last_hit = {}       # f -> t_abs последнего hit (heartbeat)
         self._scan_closed = {}         # f0 -> now_s закрытия (SCAN_RECREATE_S)  
-        self._band_scanner = None  
-        self._next_scan_s = 0.0        # время следующего снимка для сканера  
+        self._band_scanner = None    
+        self._next_scan_s = 0.0        # время следующего снимка для сканера    
         if getattr(config, 'JTTY_BAND_SCAN', False) and \
-                not getattr(config, 'FIXED_MODE', False):  
-            from scanner.jtty_band_scanner import JttyBandScanner  
-            self._band_scanner = JttyBandScanner()   # in_q/res_q внутри  
-            self._band_scanner.start()  
+                not getattr(config, 'FIXED_MODE', False):    
+            from scanner.jtty_band_scanner import JttyBandScanner    
+            self._band_scanner = JttyBandScanner()   # in_q/res_q внутри    
+            self._band_scanner.start()    
+        # CW band-сканер: f0 -> [dec, text, last_seen_s]    
+        self._cw_scanner = None    
+        self._cw_decoders = {}    
+        self._cw_last_hit = {}         # f -> last_activity (abs samples)    
+        if getattr(config, 'CW_BAND_SCAN', False) and \
+                not getattr(config, 'FIXED_MODE', False):    
+            from scanner.cw_band_scanner import CwBandScanner    
+            self._cw_scanner = CwBandScanner()    
+            self._cw_scanner.start()    
         self.fixed_dec = None    
         self.fixed_text = ''    
         self._pending_src = None      
@@ -171,11 +180,20 @@ class DspWorker(threading.Thread):
         self._scan_closed = {}  
         self._next_scan_s = 0.0  
         # перезапуск сканер-процесса: старый буфер/история hits не валидны  
-        if self._band_scanner is not None:  
-            self._band_scanner.stop()  
-            from scanner.jtty_band_scanner import JttyBandScanner  
-            self._band_scanner = JttyBandScanner()  
-            self._band_scanner.start()  
+        if self._band_scanner is not None:    
+            self._band_scanner.stop()    
+            from scanner.jtty_band_scanner import JttyBandScanner    
+            self._band_scanner = JttyBandScanner()    
+            self._band_scanner.start()    
+        for dec, _, _ in self._cw_decoders.values():    
+            pass                        # CwDecoder без close() — просто дроп    
+        self._cw_decoders.clear()    
+        self._cw_last_hit.clear()    
+        if self._cw_scanner is not None:    
+            self._cw_scanner.stop()    
+            from scanner.cw_band_scanner import CwBandScanner    
+            self._cw_scanner = CwBandScanner()    
+            self._cw_scanner.start()    
 
     def _apply_pending_dec(self):    
         """Создать декодер по клику UI. Дедуп по SCAN_F_TOL — повторный    
@@ -252,17 +270,27 @@ class DspWorker(threading.Thread):
                 # и триггер скана — внутри scan-процесса (вариант 2):    
                 # скан стартует сразу, как только набралось минимальное    
                 # окно, без привязки к таймеру DSP.    
-                if self._band_scanner is not None:    
-                    pkt = {'type': 'block',    
-                           't_abs': np.int64(blk.sample_start),  # сэмплы @FS    
-                           'iwave': (samples * 32767).astype(np.int16)}    
-                    try:      
-                        self._band_scanner.in_q.put_nowait(pkt)      
-                    except queue.Full:      
-                        self._scan_drops = getattr(      
-                            self, '_scan_drops', 0) + 1      
-                        logger.emit("JTTY_SCAN_DROP",      
-                                    drops=self._scan_drops)      
+                if self._band_scanner is not None or \
+                        self._cw_scanner is not None:  
+                    pkt = {'type': 'block',  
+                           't_abs': np.int64(blk.sample_start),  
+                           'iwave': (samples * 32767).astype(np.int16)}  
+                    if self._band_scanner is not None:  
+                        try:  
+                            self._band_scanner.in_q.put_nowait(pkt)  
+                        except queue.Full:  
+                            self._scan_drops = getattr(  
+                                self, '_scan_drops', 0) + 1  
+                            logger.emit("JTTY_SCAN_DROP",  
+                                        drops=self._scan_drops)  
+                    if self._cw_scanner is not None:  
+                        try:  
+                            self._cw_scanner.in_q.put_nowait(pkt)  
+                        except queue.Full:  
+                            self._cw_drops = getattr(  
+                                self, '_cw_drops', 0) + 1  
+                            logger.emit("CW_SCAN_DROP",  
+                                        drops=self._cw_drops)  
                 tracks = []      
                 if getattr(config, 'JTTY_TRACKER', True):    
                     tracks = self.manager.update(cands)    
@@ -469,8 +497,56 @@ class DspWorker(threading.Thread):
                             logger.emit("JTTY_SCAN_DECODE_START",  
                                         f0=round(f_med, 2), hits=n_hits)  
                             
-                # кормление сканерных декодеров + heartbeat + close    
-                for f0, rec in list(self._scan_decoders.items()):    
+                # --- CW band-сканер: живость процесса + события ---  
+                if (self._cw_scanner is not None  
+                        and not self._cw_scanner.is_alive()):  
+                    logger.emit("CW_SCAN_ERR", level="ERROR",  
+                                err='scanner process died')  
+                    self._cw_scanner.stop()  
+                    self._cw_scanner = None  
+  
+                if self._cw_scanner is not None:  
+                    while True:  
+                        try:  
+                            msg = self._cw_scanner.res_q.get_nowait()  
+                        except queue.Empty:  
+                            break  
+                        if msg[0] == 'error':  
+                            logger.emit("CW_SCAN_ERR", level="ERROR",  
+                                        err=msg[1])  
+                            continue  
+                        if msg[0] == 'metric':  
+                            logger.emit("CW_SCAN_METRIC", **msg[1])  
+                            continue  
+                        if msg[0] != 'scan_result' or len(msg) != 4:  
+                            logger.emit("CW_SCAN_ERR", level="ERROR",  
+                                        err=f'unknown msg {msg[0]!r}')  
+                            continue  
+                        _, confirmed, vis, _last_hit = msg  
+                        # vis: dict {freq: last_activity_abs_samples}  
+                        self._cw_last_hit = {  
+                            f: t / config.FS for f, t in vis.items()}  
+                        for item in confirmed:  
+                            f_c, q = item[0], item[2]  
+                            logger.emit("CW_SCAN_CONFIRMED",  
+                                        f=round(f_c, 2), q=round(q, 3))  
+                            dup = any(abs(f_c - f0s) < 20.0  
+                                      for f0s in self._cw_decoders)  
+                            if dup:  
+                                continue  
+                            if len(self._cw_decoders) >= getattr(  
+                                    config, 'MAX_CW_DECODERS', 3):  
+                                logger.emit("CW_DECODE_SKIP",  
+                                            f=round(f_c, 1),  
+                                            reason='decoder_budget')  
+                                continue  
+                            dec = CwDecoder(f_c)  
+                            self._cw_decoders[f_c] = [dec, '', now_s]  
+                            logger.emit("CW_DECODE_START",  
+                                        f=round(f_c, 2), q=round(q, 3))  
+  
+                # кормление сканерных декодеров + heartbeat + close      
+                for f0, rec in list(self._scan_decoders.items()):      
                     dec = rec[0]    
                     try:    
                         rec[1] = (rec[1] + dec.process(samples))[-4096:]    
@@ -489,11 +565,29 @@ class DspWorker(threading.Thread):
                     any_hit = max(self._scan_last_hit.values(), default=0.0)    
                     if (now_s - max(hit_t, rec[2]) > lost_s    
                             and now_s - any_hit < lost_s):    
-                        dec.close()  
-                        del self._scan_decoders[f0]      
-                        logger.emit("JTTY_SCAN_DECODE_CLOSE",    
-                                    f0=round(f0, 2), reason='lost')    
-                lanes = [(t.id, t.peak_hz, t.bandwidth_hz, t.snr_db,    
+                        dec.close()    
+                        del self._scan_decoders[f0]        
+                        logger.emit("JTTY_SCAN_DECODE_CLOSE",      
+                                    f0=round(f0, 2), reason='lost')      
+  
+                # кормление CW-декодеров + heartbeat + close  
+                cw_lost_s = getattr(config, 'CW_SCAN_LOST_S', 30.0)  
+                for f0, rec in list(self._cw_decoders.items()):  
+                    try:  
+                        rec[1] = (rec[1] +  
+                                  rec[0].process(samples))[-4096:]  
+                    except Exception as e:  
+                        logger.emit("DECODER_ERROR", level="ERROR",  
+                                    mode='CW_SCAN', details=repr(e))  
+                    hit_t = max((t for f, t in self._cw_last_hit.items()  
+                                 if abs(f0 - f) < 20.0), default=0.0)  
+                    rec[2] = max(rec[2], hit_t)  
+                    if now_s - rec[2] > cw_lost_s:  
+                        del self._cw_decoders[f0]  
+                        logger.emit("CW_DECODE_CLOSE",  
+                                    f0=round(f0, 2), reason='lost')  
+  
+                lanes = [(t.id, t.peak_hz, t.bandwidth_hz, t.snr_db,      
                           t.mode or '?', t.state, t.text[-60:])    
                          for t in tracks[:config.MAX_LANES]]    
                 # сканерные декодеры — псевдо-треки с отрицательным id    
@@ -501,6 +595,10 @@ class DspWorker(threading.Thread):
                         self._scan_decoders.items()):    
                     lanes.append((-(k + 1), f0, 94.0, 0.0,    
                                   'JTTY', 'scan', rec[1][-60:]))    
+                for k, (f0, rec) in enumerate(    
+                        self._cw_decoders.items()):    
+                    lanes.append((-(100 + k), f0, 30.0, 0.0,    
+                                  'CW', 'scan', rec[1][-60:]))    
                 self._emit("frame", spectrum=sp,      
                            tracks=lanes[:config.MAX_LANES])      
                 # --- диагностика производительности ---    
@@ -829,11 +927,14 @@ def main():
             dec.close()  
         for dec, f0, txt, lost_s in worker._jtty_orphans.values():    
             dec.close()    
-        if worker._band_scanner is not None:  
-            worker._band_scanner.stop()   # poison pill + terminate + join  
-        for rec in worker._scan_decoders.values():  
-            rec[0].close()  
-        logger.stop()  
+        if worker._band_scanner is not None:    
+            worker._band_scanner.stop()   # poison pill + terminate + join    
+        if worker._cw_scanner is not None:  
+            worker._cw_scanner.stop()  
+        for rec in worker._scan_decoders.values():    
+            rec[0].close()    
+        worker._cw_decoders.clear()   # CwDecoder без close()  
+        logger.stop()    
   
 if __name__ == "__main__":  
     import multiprocessing as mp  

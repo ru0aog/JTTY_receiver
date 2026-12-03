@@ -211,9 +211,18 @@ CW_SCAN_HIT_GAP_S   = 8.0     # мин. интервал независимог�
 CW_SCAN_LOST_S      = 4.0     # heartbeat-окно  
 CW_SCAN_HITS_KEEP_S = 20.0    # жизнь hits  
 CW_SCAN_DEDUP_DF    = 5.0     # Гц, кластеризация частот  
-CW_SCAN_NFFT        = 4096  
-CW_SCAN_IN_Q_SIZE   = 4  
-CW_SCAN_DIAG_FSK    = False   # True — FSK-диагностика до keying-гейтов  
+CW_SCAN_NFFT        = 4096    
+CW_SCAN_IN_Q_SIZE   = 4    
+CW_SCAN_DIAG_FSK    = False   # True — FSK-диагностика до keying-гейтов    
+CW_SCAN_RING_S      = 12.0    # кольцо worker (>= WIN_S + INTERVAL_S)    
+CW_SCAN_GAP_S       = 0.5     # разрыв потока больше — сброс состояния    
+CW_SCAN_MAX_CANDIDATES = 8    # пиков за скан    
+CW_SCAN_MAX_STATES  = 64      # лимит состояний кандидатов    
+CW_SCAN_DEDUP_DT    = 0.02    # допуск дедупа импульсов, с    
+CW_SCAN_RES_Q_SIZE  = 8    
+CW_BAND_SCAN        = True    # мастер-выключатель CW-сканера    
+MAX_CW_DECODERS     = 3       # бюджет сканерных CW-декодеров    
+CW_SCAN_DECODE_TOL  = 15.0    # Гц, дедуп декодеров по частоте    
 
 
 # --- UI --------------------------------------------------------------------    
