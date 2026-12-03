@@ -916,6 +916,20 @@ class WaterfallUI:
                                      fill='cyan', tags='band')  
             self.spec_cv.create_line(xc, 0, xc, self.spec_h,  
                                      fill='#008888', dash=(2, 2), tags='band')  
+            # подпись полосы: f0 + state (вверху, чтобы не пересекаться    
+            # с оранжевыми метками пиков сканера внизу); чёрная подложка —    
+            # cyan-граница и водопад не сливаются с текстом    
+            lbl = f"{f_lo:.0f} {state}" if tid < 0 and mode != 'CW' \
+                  else f"{f:.0f} {state}"    
+            tid_txt = self.spec_cv.create_text(    
+                x0 + 3, 2, text=lbl, anchor='nw', fill='cyan',    
+                font=('Consolas', 8), tags='band')    
+            bb = self.spec_cv.bbox(tid_txt)    
+            if bb:    
+                rect = self.spec_cv.create_rectangle(    
+                    bb[0] - 1, bb[1] - 1, bb[2] + 1, bb[3] + 1,    
+                    fill='black', outline='', tags='band')    
+                self.spec_cv.tag_lower(rect, tid_txt)    
 
     def on_device(self, _ev):  
         """Переключение аудиовхода на лету."""  
