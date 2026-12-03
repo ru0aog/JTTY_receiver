@@ -25,8 +25,8 @@ _SCAN_CFG_KEYS = ('FS', 'CW_SCAN_HISTORY_S', 'CW_SCAN_INTERVAL_S',
                   'CW_SCAN_MIN_ON_OFF_DB', 'CW_SCAN_DIAG_FSK',    
                   'CW_SCAN_LOST_S', 'CW_SCAN_HITS_KEEP_S',    
                   'CW_SCAN_RING_S', 'CW_SCAN_GAP_S',    
-                  'CW_SCAN_LIB_CFG', 'CW_SCAN_STFT_NFFT',    
-                  'CW_SCAN_STFT_HOP')    
+                  'CW_SCAN_LIB_CFG', 'CW_SCAN_STFT_NFFT',      
+                  'CW_SCAN_STFT_HOP', 'CW_SCAN_MAX_STATES')      
   
   
 class CwBandScanner:  
@@ -39,10 +39,11 @@ class CwBandScanner:
         self._started = False  
         self._stopped = False  
   
-    def start(self):  
-        """Запуск процесса. Однократно; повтор -> RuntimeError."""  
-        if self._started:  
-            raise RuntimeError('CwBandScanner already started')  
+    def start(self):    
+        """Запуск процесса. Однократно; повтор -> RuntimeError.    
+        Вызов после stop() запрещён — объект не переиспользуется."""    
+        if self._started or self._stopped:    
+            raise RuntimeError('CwBandScanner already started/stopped')    
         cfg = {k: getattr(config, k) for k in _SCAN_CFG_KEYS  
                if hasattr(config, k)}  
         self._proc = mp.Process(target=cw_scan_proc_main,    

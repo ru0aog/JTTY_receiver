@@ -1041,13 +1041,7 @@ def confirm_cw(iwave, fs, cand, cfg=DEF, stft=None):
     if kr['duty_complete'] > cfg['duty_max']:    
         rep.reject_reason = 'NO_KEYING'    
         return rep    
-    # старты импульсов, прошедших гейты длительности — heartbeat    
-    # и MIN_HITS считаются только по ним    
-    rep.valid_keying_starts = [    
-        int(round(s * _dec))    
-        for s, d in zip(kr['on_starts'], kr['on_ms'])    
-        if cfg['tone_min_ms'] <= d <= cfg['tone_max_ms']]    
-    # морзе    
+    # морзе      
     # dit/morse — только по интервалам, прошедшим гейты длительности:    
     # выбросы не должны искажать оценку темпа    
     valid_gaps = [d for d in kr['off_ms'] if d <= cfg['gap_max_ms']]    
@@ -1075,12 +1069,19 @@ def confirm_cw(iwave, fs, cand, cfg=DEF, stft=None):
                              if not fr['valid']      
                              else 'AMBIGUOUS_DIT')      
         return rep      
-    # слабая согласованность с морзе -> отказ: реальный CW имеет    
-    # структуру 1:3; RTTY/шумовой keying — нет    
-    if rep.morse_score < cfg['morse_min_score']:      
-        rep.reject_reason = 'POOR_MORSE_TIMING'      
-        return rep      
-    # взвешенная оценка (компоненты 0..1)  
+    # слабая согласованность с морзе -> отказ: реальный CW имеет      
+    # структуру 1:3; RTTY/шумовой keying — нет      
+    if rep.morse_score < cfg['morse_min_score']:        
+        rep.reject_reason = 'POOR_MORSE_TIMING'        
+        return rep        
+    # старты импульсов, прошедших ВСЕ гейты (keying + FSK + dit +    
+    # morse) — heartbeat и MIN_HITS в cw_scan_proc считаются только    
+    # по ним; у отклонённых кандидатов список пуст    
+    rep.valid_keying_starts = [      
+        int(round(s * _dec))      
+        for s, d in zip(kr['on_starts'], kr['on_ms'])      
+        if cfg['tone_min_ms'] <= d <= cfg['tone_max_ms']]      
+    # взвешенная оценка (компоненты 0..1)    
     q_stab = (0.5 if stab_hz is None  
               else 1.0 / (1.0 + stab_hz / 5.0))  
     q_conv = 1.0 if converged else 0.7  

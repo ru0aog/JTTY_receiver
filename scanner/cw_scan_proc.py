@@ -12,8 +12,11 @@
 #   - res_q ограничена, worker никогда не блокируется на отправке.  
 #  
 # Контракт out_q:  
-#   ('scan_result', confirmed, visible, last_hit_abs)  
-#       confirmed: [(freq_hz, t_first_s, q)]  
+#   ('scan_result', confirmed, visible, last_hit_abs)    
+#       confirmed: [(freq_hz, t_first_s, q)] — кандидаты,    
+#           подтверждённые когда-либо и ещё живые; фасад    
+#           дедуплицирует по частоте, повторы не создают    
+#           новых декодеров    
 #       visible:   {freq_hz: last_activity_abs}  
 #       last_hit_abs: int — абс. индекс последнего нового импульса  
 #   ('metric', {...})  
@@ -56,15 +59,16 @@ def cw_scan_proc_main(in_q, out_q, cfg):
     dedup_dt = int(cfg.get('CW_SCAN_DEDUP_DT', 0.020) * fs)  # 20 мс    
     min_hits = cfg['CW_SCAN_MIN_HITS']  
     lost_n = int(cfg['CW_SCAN_LOST_S'] * fs)  
-    keep_n = int(cfg['CW_SCAN_HITS_KEEP_S'] * fs)  
-    nfft = cfg.get('CW_SCAN_NFFT', 4096)  
+    keep_n = int(cfg['CW_SCAN_HITS_KEEP_S'] * fs)    
+    max_states = int(cfg.get('CW_SCAN_MAX_STATES', 64))    
+    nfft = cfg.get('CW_SCAN_NFFT', 4096)    
     lib_cfg = dict(cw.DEF)    
     lib_cfg.update(cfg.get('CW_LIB_CFG', {}))    
     # адаптер: CW_SCAN_* -> ключи ядра (если в DEF их нет)    
     _alias = {    
         'CW_SCAN_THR_DB': 'thr_db',    
         'CW_SCAN_MAX_BW_HZ': 'max_bw_hz',    
-        'CW_SCAN_MAX_CANDS': 'max_candidates',    
+        'CW_SCAN_MAX_CANDIDATES': 'max_candidates',      
         'CW_SCAN_MIN_PULSES': 'min_pulses',    
         'CW_SCAN_MIN_GAPS': 'min_gaps',    
         'CW_SCAN_DIAG_FSK': 'diag_fsk',    
@@ -97,12 +101,21 @@ def cw_scan_proc_main(in_q, out_q, cfg):
             best = min(cands, key=lambda c: abs(f - c['freq']))  
             if abs(f - best['freq']) <= dedup_df * 2.0:  
                 return best  
-        c = {'freq': f, 'first_seen': 0, 'last_seen': 0,  
-             'last_activity': 0, 'seen_pulses': set(),  
-             'hits': [], 'confirmed': False, 'q': 0.0,  
-             't_first': None}  
-        cands.append(c)  
-        return c  
+        if len(cands) >= max_states:    
+            # вытесняем самого старого неподтверждённого;    
+            # confirmed не трогаем    
+            stale = [c for c in cands if not c['confirmed']]    
+            if stale:    
+                cands.remove(min(stale,    
+                                 key=lambda c: c['last_seen']))    
+            else:    
+                return None    
+        c = {'freq': f, 'first_seen': 0, 'last_seen': 0,    
+             'last_activity': 0, 'seen_pulses': set(),    
+             'hits': [], 'confirmed': False, 'q': 0.0,    
+             't_first': None}    
+        cands.append(c)    
+        return c    
   
     while True:  
         try:  
@@ -179,11 +192,15 @@ def cw_scan_proc_main(in_q, out_q, cfg):
                 if pk.suppressed_reason:    
                     continue    
                 f = pk.freq_hz + i0 * hzb    
-                c = _cand_for(f)    
-                c['last_seen'] = seg_end_abs    
+                c = _cand_for(f)      
+                if c is None:      
+                    continue      
+                c['last_seen'] = seg_end_abs      
+                if not c['first_seen']:      
+                    c['first_seen'] = seg_end_abs      
                 # confirm_cw ждёт абсолютную частоту — копия кандидата    
-                cand = cw.Candidate(freq_hz=f, snr_db=pk.snr_db,    
-                                    bw_hz=pk.bw_hz)    
+                cand = cw.CwCandidate(freq_hz=f, snr_db=pk.snr_db,      
+                                      bw_hz=pk.bw_hz)      
                 rep = cw.confirm_cw(seg, fs, cand, lib_cfg, stft=stft)    
                 # heartbeat — только импульсы, прошедшие keying-гейты    
                 # (valid_keying_starts), дедуп с допуском dedup_dt    
@@ -198,10 +215,11 @@ def cw_scan_proc_main(in_q, out_q, cfg):
                     c['hits'].append(ps_abs)    
                     newest = max(newest, ps_abs)    
                     new_pulses += 1    
-                if new_pulses:    
-                    # heartbeat привязан к времени импульса, не окна    
-                    c['last_activity'] = newest    
-                    last_hit_abs = max(last_hit_abs, newest)    
+                if new_pulses:      
+                    # heartbeat привязан к времени импульса, не окна;    
+                    # монотонен — перекрывающиеся окна не откатывают    
+                    c['last_activity'] = max(c['last_activity'], newest)      
+                    last_hit_abs = max(last_hit_abs, newest)      
                 if rep.confirmed:    
                     c['q'] = max(c['q'], rep.quality_score)    
                     if not c['confirmed'] and \
