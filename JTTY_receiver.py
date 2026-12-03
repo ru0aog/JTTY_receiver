@@ -959,13 +959,13 @@ class WaterfallUI:
     def update_lanes(self, tracks):    
         width = int(self.lanes['width'])    
         out = []    
-        for tid, f, bw, snr, mode, state, text in tracks[:config.MAX_LANES]:      
-            if tid < 0 and mode == 'CW':      
-                lvl = f"q {snr:4.2f}    "      # качество confirm, не дБ      
-            else:      
-                lvl = f"{snr:5.1f} dB"      
-            line = (f"#{tid:<4} {f:7.1f} Hz  bw {bw:4.0f}  {lvl}  "      
-                    f"{mode or '?':<5} {state:<9} | ")      
+        for tid, f, bw, snr, mode, state, text in tracks[:config.MAX_LANES]:        
+            if tid < 0 and mode == 'CW':        
+                qual = f"q{snr:5.2f}"          # качество confirm, не дБ        
+            else:        
+                qual = f"{snr:5.1f}dB"        
+            line = (f"#{tid:<4} {f:7.1f} Hz  bw {bw:4.0f}  {qual:<7} "        
+                    f"{mode or '?':<5} {state:<9} | ")        
             avail = width - len(line)    
             if avail > 0:    
                 line += (text or '')[-avail:]   # хвост текста — свежие символы справа    
