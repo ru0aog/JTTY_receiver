@@ -55,6 +55,11 @@ def emit(event, level="INFO", track_id=None, frequency=None,
     except queue.Full:  
         pass  # лог не должен блокировать DSP  
   
+def log(event, details=None, level="INFO"):    
+    """Алиас emit(): logger.log('EVENT', {'k': v}) —    
+    используется в jtty_scan_decoder/jtty_async и сканерах."""    
+    emit(event, level=level, **(details or {}))    
+  
 def stop():  
     if _listener:  
         _listener.stop()  
