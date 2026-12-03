@@ -1,33 +1,43 @@
 # JTTY_receiver  
   
 Многоканальный аудиоприёмник/декодер любительских цифровых видов связи  
-(CW, RTTY, JTTY) с графическим интерфейсом на Tkinter.
-
-![JTTY_receiver](docs/JTTY_receiver_01.png)
+(CW, RTTY, JTTY) с графическим интерфейсом на Tkinter.  
+  
+![JTTY_receiver](docs/JTTY_receiver_01.png)  
   
 ## Возможности  
   
-- Мониторинг аудиополосы 300–3000 Гц (вход 16 кГц, моно)  
+- Мониторинг аудиополосы 300–3000 Гц (вход 16 кГц, моно; WAV других  
+  частот дискретизации ресемплируется автоматически)  
 - Спектральный сканер: FFT 4096 (~3.9 Гц/бин), следящая оценка шума,  
   детект пиков по SNR  
 - Трекинг сигналов: рождение/слияние/смерть треков по частоте и SNR  
 - Классификация: CW / RTTY / JTTY по ширине полосы трека  
-- Декодеры: `CwDecoder`, `RttyDecoder`, `JttyDecoder` (по одному экземпляру  
-  на трек)  
-- UI: водопад + текстовые дорожки декодированного текста на каждый трек  
+- **JTTY band-сканер** в отдельном процессе (`scanner/jtty_scan_proc.py`):  
+  потоковая подача блоков, `scan_chunk` по кольцу 12 с @12 кГц,  
+  `confirm_periodic` (периодичность hits + pk_span) → автозапуск декодера  
+- Декодеры: `CwDecoder`, `RttyDecoder`, `JttyDecoder` /  
+  `JttyAsyncDecoder` (декод в worker-потоке, DSP не блокируется)  
+- **Ручной запуск JTTY-декодера кликом** по спектроскопу или водопаду —  
+  декодер создаётся на частоте клика (нижний тон = клик − 1.5·31.25 Гц)  
+- Кнопка **ОТКРЫТЬ** — загрузка WAV-файла на проигрывание и декод  
+  без перезапуска приложения  
+- UI: водопад + спектроскоп + текстовые дорожки декодированного текста  
+  на каждый трек; фиксированный размер окна  
 - Режим фиксированного канала (`FIXED_MODE`) для отладки декодеров  
 - Структурированный лог событий (`jtty_rx.log`, JSON-строки)  
   
 ## Зависимости  
   
-- Python 3  
-- `numpy`  
+- Python 3.10+  
+- `numpy`, `scipy`  
+- `numba` — JIT для NMS в JTTY-сканере (ускорение; без неё — fallback)  
 - `sounddevice` — захват со звуковой карты  
-- `soundfile` — воспроизведение WAV-файлов (режим `--wav`)  
+- `soundfile` — чтение WAV-файлов  
 - `tkinter` — интерфейс (обычно входит в состав Python)  
   
 ```bash  
-pip install numpy sounddevice soundfile  
+pip install -r requirements.txt  
 ```  
   
 ## Запуск  
@@ -39,64 +49,75 @@ python JTTY_receiver.py
 python JTTY_receiver.py --device 2   # выбор аудиоустройства  
 ```  
   
-Из WAV-файла (16 кГц, моно, int16) — для отладки:  
+Из WAV-файла — для отладки (любая частота дискретизации, ресемплинг
+в 16 кГц автоматический):
   
 ```bash  
 python JTTY_receiver.py --wav test.wav  
-```  
+```
+В работающем приложении WAV можно открыть кнопкой ОТКРЫТЬ (рядом
+со списком устройств) — по окончании файла приёмник ждёт следующего
+файла или выбора устройства.
   
-Сборка standalone-бинарника (PyInstaller):  
+Сборка Windows exe
+Локально:
   
 ```bash  
-pyinstaller --onefile JTTY_receiver.py   # exe в dist/, лог рядом с ним  
+pyinstaller --noconfirm --onefile --windowed --name JTTY_receiver ^  
+  --collect-all sounddevice --collect-all soundfile ^  
+  --collect-all numba --exclude-module numba.tests JTTY_receiver.py  
 ```  
-  
+CI: GitHub Actions (.github/workflows/build-exe.yml) собирает exe
+по тегу v* или вручную (workflow_dispatch) и прикрепляет его
+к релизу.
+
 ## Архитектура  
   
 ```  
-AudioSource (sounddevice / wav)  
-    -> Scanner: FFT -> пики в 300..3000 Гц -> Track (частота, SNR)  
-    -> classify(): CW / RTTY / JTTY  
-    -> make_decoder(): декодер на каждый трек  
-    -> WaterfallUI (tkinter): водопад + дорожки текста  
+AudioSource (sounddevice / wav, ресемплинг -> 16 кГц)  
+    -> очередь блоков -> DSP Worker:  
+         -> Scanner: FFT -> пики -> Track -> classify() -> декодер на трек  
+         -> JttyScanProc (отдельный процесс): scan_chunk -> confirm_periodic  
+            -> JttyAsyncDecoder на подтверждённую частоту  
+         -> клик по спектроскопу/водопаду -> JttyAsyncDecoder (manual)  
+    -> UI event queue -> Tkinter (водопад, спектроскоп, lanes)  
 ```  
   
-Потоки: audio producer -> queue -> DSP Worker -> UI event queue -> Tkinter.  
-Основные параметры — в `config.py` (`FS`, `BLOCK`, `FFT_N`, `BAND_LO/HI`,  
-`FIXED_MODE`, `FIXED_FREQ`, `FIXED_DECODE`, пороги классификации).  
+Потоки: audio producer -> queue -> DSP Worker -> UI event queue ->
+Tkinter; JTTY-сканер — отдельный процесс (multiprocessing, spawn).
+Основные параметры — в config.py (FS, BLOCK, FFT_N,
+BAND_LO/HI, SCAN_INTERVAL_S, SCAN_LOST_S, FIXED_MODE и др.).
   
 ## Декодеры  
   
 - **CW** — тон-огибающая, автоматический темп (dit/dah), WPM-трекинг.  
 - **RTTY** — порт FLDigi : 45.45 Бод, сдвиг 170 Гц, ITA-2 + МТК-2, бит-автомат  
   с кольцевым окном `bit_len`, сквелч по отношению, AFC.  
-- **JTTY** — порт WSJT-X: 4-FSK, шаг тонов 31.25 Гц, символ  
-  32 мс, кадр 59 символов (13 sync `is13` + 46 data), tail-biting  
-  свёрточный код K=10 (WAVA с проверкой замыкания), CRC-12, атомы TEXT5.
-  FEC: лестница list-WAVA L=1/2/4 + half-symbol fallback  
-  (как в референсе WSJT-X), два circular-прохода.  
-  Компенсация частотной расстройки ±15–20 Гц: оценка offset по  
-  sync-шаблону + пересчёт метрик на сдвинутой сетке тонов.  
-  Режим пробы probe_only=True: sync-детекция + оценка offset  
-  без WAVA/CRC — для сканера частот автодетектора.  
-  
+- **JTTY** — порт WSJT-X: 4-FSK, шаг тонов 31.25 Гц, символ 32 мс,
+кадр 59 символов (13 sync is13 + 46 data), tail-biting свёрточный
+код K=10 (WAVA с проверкой замыкания), CRC-12, атомы TEXT5.
+FEC: лестница list-WAVA L=1/2/4 + half-symbol fallback,
+два circular-прохода. Компенсация частотной расстройки ±15–20 Гц:
+оценка offset по sync-шаблону + пересчёт метрик на сдвинутой сетке
+тонов. JttyAsyncDecoder — асинхронная обёртка: process() только
+ставит блок в очередь, декод идёт в worker-потоке.
+
+## Офлайн-инструменты (tools/)
+
+- `gen_jtty_wav.py` — генератор тестовых JTTY WAV: --text, --f0,
+--snr, --repeat, --seed, offset/drift.
+- `mix_wav.py` — сложение двух WAV с задержкой и усилением.
+- `jtty_sync_scan.py` — офлайн-прогон FFT-сканера по WAV
+(CONFIRMED-отчёт по частотам).
+- `scan_jtty_grid.py` — сканер сетки f0: sync-confirm + protocol-confirm
+(полный декод + CRC-12), JSON-отчёт.
+- `test_decode_api.py` — изолированный тест API декодера.
+
 ## Документация  
   
 - `BUGS.MD` — журнал выявленных и исправленных багов  
 - `DEV.MD` — заметки для разработчиков (архитектура, отладка, сборка)  
 - `TODO.MD` — планы развития  
-
-## Офлайн-инструменты
-  tools/scan_jtty_grid.py WAV --f0 F — сканер сетки f0:  
-  проба на каждой точке PROBE_JTTY_F0_STEPS, группировка,  
-  sync-confirm (периодичность + offset-детренд), protocol-  
-  confirm (полный декод + CRC-12 на f0_initial). JSON:  
-  sync_confirmed, protocol_confirmed, crc_ok, text, f0_*  
-  оценки. --diag добавляет hits_detail в grid.  
-  
-  tools/test_decode_api.py WAV --f0 F — изолированный тест  
-  API полного декодера: обёртка _pop_out, per-frame CRC,  
-  сверка с log-счётчиками run_offline.  
 
 ## Использованные порты и лицензии  
   
