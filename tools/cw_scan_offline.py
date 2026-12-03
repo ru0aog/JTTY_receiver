@@ -195,8 +195,8 @@ def scan_window(x, fs, cfg, fmin, fmax):
             rep = cw.CwReport(freq_hz=c.freq_hz,    
                               reject_reason=c.suppressed_reason)    
             # поля snr/bw копируем только если они есть в CwReport    
-            for attr, val in (('snr_db', c.snr_db),    
-                              ('bw_hz', c.bw_hz)):    
+            for attr, val in (('candidate_snr_db', c.snr_db),      
+                              ('candidate_bw_hz', c.bw_hz)):      
                 if hasattr(rep, attr):    
                     setattr(rep, attr, val)    
             reports.append(rep)      
@@ -212,22 +212,21 @@ def print_report(rep, t0, verbose):
         return    
     # getattr с дефолтами: имена полей CwReport могут отличаться    
     # между версиями cw_scan_lib — стенд не должен падать    
-    g = lambda name, d=0.0: getattr(rep, name, d)    
-    print(f'  CW_CANDIDATE t={t0:6.1f} f={f:8.2f} snr={g("snr_db"):5.1f} '    
-          f'bw={g("bw_hz"):5.1f}'    
-          + (f' [{g("warning", "")}]' if g("warning", "") else ''))    
-    if g('n_pulses') or g('on_ms', []):    
-        print(f'  CW_KEYING    f={f:8.2f} pulses={g("n_pulses")} '    
-              f'gaps={g("n_gaps")}/{g("n_valid_gaps")} '    
-              f'on={[round(v) for v in g("on_ms", [])[:12]]} '    
-              f'off={[round(v) for v in g("off_ms", [])[:12]]} '    
-              f'duty={g("duty"):.2f}/{g("duty_complete"):.2f} '    
-              f'on_off={g("on_off_db"):.1f}')    
-    off_v = g('freq_offset_hz', None)    
-    stab_v = g('freq_stability_hz', None)    
-    off_s = f'{off_v:+.1f}' if off_v is not None else 'n/a'    
-    stab_s = f'{stab_v:.1f}' if stab_v is not None else 'n/a'    
-    print(f'  CW_QUALITY   f={f:8.2f} snr={g("snr_db"):5.1f} '      
+    g = lambda name, d=0.0: getattr(rep, name, d)      
+    print(f'  CW_CANDIDATE t={t0:6.1f} f={f:8.2f} '    
+          f'snr={g("candidate_snr_db"):5.1f} '      
+          f'bw={g("candidate_bw_hz"):5.1f}')      
+    if g('n_pulses'):      
+        print(f'  CW_KEYING    f={f:8.2f} pulses={g("n_pulses")} '      
+              f'gaps={g("n_gaps")}/{g("n_valid_gaps")} '      
+              f'duty={g("duty"):.2f}/{g("duty_complete"):.2f} '      
+              f'on_off={g("on_off_db"):.1f} '    
+              f'agc={g("agc_range_db"):.1f}')      
+    off_s = f'{g("freq_offset_hz"):+.1f}'    
+    # freq_stability_hz = -1.0 означает «не измерено»    
+    stab_v = g('freq_stability_hz', -1.0)      
+    stab_s = f'{stab_v:.1f}' if stab_v >= 0 else 'n/a'      
+    print(f'  CW_QUALITY   f={f:8.2f} snr={g("candidate_snr_db"):5.1f} '        
           f'on_off={g("on_off_db"):5.1f} dit={g("dit_ms"):6.1f} '      
           f'dit_conf={g("dit_confidence"):.2f} '    
           f'morse={g("morse_score"):.2f} '      
