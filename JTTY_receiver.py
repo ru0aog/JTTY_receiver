@@ -459,11 +459,23 @@ class DspWorker(threading.Thread):
                             logger.emit("JTTY_SCAN_CONFIRMED",  
                                         f=round(f_med, 2), hits=n_hits,  
                                         pk=round(pk, 1))  
-                        for f_med, n_hits, _t0, pk in confirmed:  
-                            # дедуп: живой декодер на близкой f0 (сканерный,  
-                            # трековый или orphan) — не плодим второй  
-                            dup = any(abs(f_med - f0s) < 40.0  
-                                      for f0s in self._scan_decoders)  
+                        for f_med, n_hits, _t0, pk in confirmed:    
+                            # вето CW-сканера: CW-несущая внутри полосы    
+                            # JTTY (f_med..f_med+94 Гц) — это CW-сигнал,    
+                            # а не 4-FSK. Порог 100 Гц: f_med — нижний    
+                            # тон, несущая CW может быть до ~94 Гц выше    
+                            cw_veto = any(    
+                                abs(f_med - f_cw) < 100.0    
+                                for f_cw in self._cw_decoders)    
+                            if cw_veto:    
+                                logger.emit("JTTY_SCAN_VETO",    
+                                            f=round(f_med, 1),    
+                                            reason='cw_confirmed')    
+                                continue    
+                            # дедуп: живой декодер на близкой f0 (сканерный,    
+                            # трековый или orphan) — не плодим второй    
+                            dup = any(abs(f_med - f0s) < 40.0    
+                                      for f0s in self._scan_decoders)    
                             dup = dup or any(    
                                 abs(f_med - getattr(d, 'f0',    
                                         getattr(d, 'f0_hz', 0.0))) < 40.0    
@@ -524,14 +536,14 @@ class DspWorker(threading.Thread):
                         # vis: dict {freq: last_activity_abs_samples}  
                         self._cw_last_hit = {  
                             f: t / config.FS for f, t in vis.items()}  
-                        for item in confirmed:  
-                            f_c, q = item[0], item[2]  
-                            logger.emit("CW_SCAN_CONFIRMED",  
-                                        f=round(f_c, 2), q=round(q, 3))  
-                            dup = any(abs(f_c - f0s) < 20.0  
-                                      for f0s in self._cw_decoders)  
-                            if dup:  
-                                continue  
+                        for item in confirmed:    
+                            f_c, q = item[0], item[2]    
+                            dup = any(abs(f_c - f0s) < 20.0    
+                                      for f0s in self._cw_decoders)    
+                            if dup:    
+                                continue    
+                            logger.emit("CW_SCAN_CONFIRMED",    
+                                        f=round(f_c, 2), q=round(q, 3))    
                             if len(self._cw_decoders) >= getattr(  
                                     config, 'MAX_CW_DECODERS', 3):  
                                 logger.emit("CW_DECODE_SKIP",  
