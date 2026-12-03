@@ -22,9 +22,24 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  
   
 from scanner.cw_scan_proc import cw_scan_proc_main  
-from tools.gen_cw_wav import synth as gen_cw  
-from tools.gen_rtty_wav import synth as gen_rtty  
-from tools.gen_jtty_wav import synth as gen_jtty  
+from tools.gen_cw_wav import synth as _cw_synth, add_noise as _cw_noise    
+  
+def gen_cw(text, freq, wpm, snr, seed):    
+    return _cw_noise(_cw_synth(text, freq, wpm), snr, seed)    
+from tools.gen_rtty_wav import (synth as _rtty_synth, encode as _rtty_enc,    
+                                add_noise as _rtty_noise)    
+  
+def gen_rtty(text, mark, shift, baud, snr, seed, repeat=3):    
+    codes = _rtty_enc(text) * repeat    
+    return _rtty_noise(_rtty_synth(codes, mark, mark - shift, baud),    
+                       snr, seed)    
+from tools.gen_jtty_wav import (synth as _jtty_synth,    
+                                message_frames as _jtty_frames,    
+                                add_noise as _jtty_noise)    
+  
+def gen_jtty(text, freq, snr, seed, repeat=3):    
+    frames = _jtty_frames(text) * repeat    
+    return _jtty_noise(_jtty_synth(frames, freq), snr, seed)    
   
 FS = 16000  
 BLOCK = 1024  
@@ -60,86 +75,116 @@ def gen_carrier(freq=800.0, dur=12.0, snr=20.0, seed=1):
     x += noise * np.std(x) / (10 ** (snr / 20))  
     return (x * 0.5 * 32767).astype(np.int16)  
   
-  
+
+def _put_checked(q, item, th, timeout=30.0):  
+    """Блокирующая подача с контролем живости worker.  
+    Потеря блоков недопустима: пропуск создаёт ложный gap."""  
+    deadline = time.monotonic() + timeout  
+    while True:  
+        if not th.is_alive():  
+            raise RuntimeError('CW worker terminated unexpectedly')  
+        try:  
+            q.put(item, timeout=0.2)  
+            return  
+        except queue.Full:  
+            if time.monotonic() > deadline:  
+                raise TimeoutError('CW worker input queue blocked')  
+
 def run_worker(x, gap_at=None, gap_n=0, verbose=False, timeout=60.0):  
     """Подаёт x блоками по BLOCK отсчётов; gap_at — индекс блока,  
     после которого t_abs сдвигается на gap_n отсчётов (разрыв потока).  
     Возвращает (confirmed_all, visible_all, errors, metrics)."""  
     in_q = queue.Queue(maxsize=64)  
-    out_q = queue.Queue(maxsize=16)  
+    out_q = queue.Queue()          # полная история для assertions  
     th = threading.Thread(target=cw_scan_proc_main,  
                           args=(in_q, out_q, dict(CFG)), daemon=True)  
     th.start()  
   
-    t_abs = 0  
-    n_blocks = len(x) // BLOCK  
-    for i in range(n_blocks):  
-        if gap_at is not None and i == gap_at:  
-            t_abs += gap_n                    # искусственный разрыв  
-        blk = x[i * BLOCK:(i + 1) * BLOCK]    
-        if blk.dtype != np.int16:    
-            blk = np.clip(blk, -32768, 32767).astype(np.int16)    
-        in_q.put({'type': 'block', 't_abs': t_abs, 'iwave': blk})    
+    t_abs = 0    
+    n_blocks = len(x) // BLOCK    
+    feed_deadline = time.monotonic() + timeout    
+    for i in range(n_blocks):    
+        if gap_at is not None and i == gap_at:    
+            t_abs += gap_n                    # искусственный разрыв    
+        blk = x[i * BLOCK:(i + 1) * BLOCK]      
+        if blk.dtype != np.int16:      
+            blk = np.clip(blk, -32768, 32767).astype(np.int16)      
+        _put_checked(in_q, {'type': 'block', 't_abs': t_abs,  
+                            'iwave': blk}, th)  
         t_abs += BLOCK  
-    in_q.put(None)                            # poison pill  
-  
-    confirmed_all, visible_all, errors, metrics = [], {}, [], []  
-    deadline = time.monotonic() + timeout  
-    while time.monotonic() < deadline:  
-        try:  
-            msg = out_q.get(timeout=0.5)  
-        except queue.Empty:  
-            if not th.is_alive():  
-                break  
-            continue  
-        kind = msg[0]  
-        if kind == 'scan_result':  
-            _, confirmed, visible, last_hit = msg  
-            confirmed_all.extend(confirmed)  
-            visible_all.update(visible)  
-            if verbose:  
-                print(f'  scan_result confirmed={confirmed} '  
-                      f'visible={list(visible)} last_hit={last_hit}')  
+    _put_checked(in_q, None, th)   # poison pill  
+
+    
+    confirmed_all, visible_all, errors, metrics = [], {}, [], []    
+    events = []                               # (t_s, kind, payload)    
+    t0 = time.monotonic()    
+    deadline = t0 + timeout    
+    while time.monotonic() < deadline:    
+        try:    
+            msg = out_q.get(timeout=0.5)    
+        except queue.Empty:    
+            if not th.is_alive():    
+                break    
+            continue    
+        kind = msg[0]    
+        if kind == 'scan_result':    
+            _, confirmed, visible, last_hit = msg    
+            confirmed_all.extend(confirmed)    
+            visible_all.update(visible)    
+            events.append((time.monotonic() - t0, 'scan',    
+                           (confirmed, visible)))    
+            if verbose:    
+                print(f'  scan_result confirmed={confirmed} '    
+                      f'visible={list(visible)} last_hit={last_hit}')    
         elif kind == 'metric':  
             metrics.append(msg[1])  
+            events.append((time.monotonic() - t0, 'metric', msg[1]))  
             if verbose:  
-                print(f'  metric {msg[1]}')  
-        elif kind == 'error':  
-            errors.append(msg[1])  
-            print(f'  ERROR {msg[1]}')  
-    th.join(timeout=5.0)  
-    return confirmed_all, visible_all, errors, metrics  
+                print(f'  metric {msg[1]}')   
+        elif kind == 'error':    
+            errors.append(msg[1])    
+            print(f'  ERROR {msg[1]}')    
+    th.join(timeout=5.0)    
+    if th.is_alive():    
+        errors.append('worker did not exit after poison pill')    
+    return confirmed_all, visible_all, errors, metrics, events    
   
   
 # ---------------- сценарии ----------------  
   
-def test_cw20(verbose):  
-    x = gen_cw('CQ CQ DE RU0AOG RU0AOG K', freq=800.0, wpm=20,  
-               snr=20.0, seed=1)  
-    conf, vis, err, _ = run_worker(x, verbose=verbose)  
-    ok = (not err and len(conf) >= 1    
-          and abs(conf[0][0] - 800.0) < 10.0    
-          and conf[0][1] >= 8.0)   # MIN_HITS=2: не раньше 2-го окна    
-    return ok, f'confirmed={conf}'    
+def test_cw20(verbose):    
+    x = gen_cw('CQ CQ DE RU0AOG RU0AOG K', freq=800.0, wpm=20,    
+               snr=20.0, seed=1)    
+    conf, vis, err, _, events = run_worker(x, verbose=verbose)  
+    # первое подтверждение 800 Гц: hit_count >= MIN_HITS и  
+    # старты импульсов различны (дедуп по абс. индексам)  
+    first = next(  
+        (c for t, k, (cc, v) in events if k == 'scan'  
+         for c in cc if abs(c[0] - 800.0) < 10.0), None)  
+    ok = (not err and first is not None  
+          and first[3] >= CFG['CW_SCAN_MIN_HITS']  
+          and len(set(first[4])) >= CFG['CW_SCAN_MIN_HITS'])  
+    return ok, (f'confirmed={conf} '  
+                f'first_hit_count={first[3] if first else None}')  
   
   
 def test_rtty(verbose):  
     x = gen_rtty('RYRY RYRY RYRY RYRY RYRY RYRY', mark=1090.0,  
                  shift=170.0, baud=45.45, snr=20.0, seed=1)  
-    conf, vis, err, _ = run_worker(x, verbose=verbose)  
+    conf, vis, err, _, _ = run_worker(x, verbose=verbose)    
     ok = not err and not conf and not vis  
     return ok, f'confirmed={conf} visible={list(vis)}'  
   
   
 def test_carrier(verbose):  
     x = gen_carrier(freq=800.0, dur=12.0, snr=20.0)  
-    conf, vis, err, _ = run_worker(x, verbose=verbose)  
+    conf, vis, err, _, _ = run_worker(x, verbose=verbose)    
     ok = not err and not conf and not vis  
     return ok, f'confirmed={conf} visible={list(vis)}'  
 
 def test_jtty(verbose):    
     x = gen_jtty('RU0AOG RU0AOG', freq=953.0, snr=20.0, seed=1)    
-    conf, vis, err, _ = run_worker(x, verbose=verbose)    
+    conf, vis, err, _, _ = run_worker(x, verbose=verbose)    
     ok = not err and not conf and not vis    
     return ok, f'confirmed={conf} visible={list(vis)}'    
   
@@ -152,12 +197,25 @@ def test_cw_gap(verbose):
     n_blocks = len(x) // BLOCK    
     gap_block = n_blocks // 2    
     gap_t = gap_block * BLOCK / FS          # момент разрыва, с    
-    conf, vis, err, _ = run_worker(    
+    conf, vis, err, _, events = run_worker(    
         x, gap_at=gap_block, gap_n=2 * FS, verbose=verbose)    
-    ok = (not err and len(conf) >= 1    
-          and abs(conf[0][0] - 800.0) < 10.0    
-          and conf[0][1] >= gap_t)          # t_first после разрыва    
-    return ok, f'confirmed={conf} gap_t={gap_t:.1f}'    
+    # worker должен сообщить о сбросе  
+    gap_seen = any(k == 'metric' and p.get('event') == 'gap_reset'  
+                   for t, k, p in events)  
+    # до разрыва кандидат виден (keying-активность)  
+    seen_before = any(  
+        k == 'scan' and any(abs(f - 800.0) < 10.0 for f in v)  
+        for t, k, (c, v) in events)  
+    # первое подтверждение ПОСЛЕ разрыва: t_first на новой шкале  
+    # и все hit_starts >= абс. индекса разрыва  
+    gap_abs = gap_block * BLOCK + 2 * FS   # первый t_abs после gap  
+    post = [c for t, k, (cc, v) in events if k == 'scan'  
+            for c in cc  
+            if abs(c[0] - 800.0) < 10.0 and c[1] >= gap_t + 2.0  
+            and all(s >= gap_abs - BLOCK for s in c[4])]  
+    ok = not err and gap_seen and seen_before and bool(post)  
+    return ok, (f'post_gap_conf={post} gap_t={gap_t:.1f} '  
+                f'gap_reset={gap_seen} seen_before={seen_before}')  
   
   
 def test_two_cw(verbose):  
@@ -167,7 +225,7 @@ def test_two_cw(verbose):
                snr=20.0, seed=2).astype(np.float64)  
     n = min(len(a), len(b))  
     x = ((a[:n] + b[:n]) * 0.5).astype(np.int16)  
-    conf, vis, err, _ = run_worker(x, verbose=verbose)  
+    conf, vis, err, _, _ = run_worker(x, verbose=verbose)    
     freqs = [c[0] for c in conf]  
     ok = (not err  
           and any(abs(f - 800.0) < 10.0 for f in freqs)  

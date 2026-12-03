@@ -12,11 +12,12 @@
 #   - res_q ограничена, worker никогда не блокируется на отправке.  
 #  
 # Контракт out_q:  
-#   ('scan_result', confirmed, visible, last_hit_abs)    
-#       confirmed: [(freq_hz, t_first_s, q)] — кандидаты,    
-#           подтверждённые когда-либо и ещё живые; фасад    
-#           дедуплицирует по частоте, повторы не создают    
-#           новых декодеров    
+#   ('scan_result', confirmed, visible, last_hit_abs)      
+#       confirmed: [(freq_hz, t_first_s, q, hit_count, hit_starts)]    
+#           — кандидаты, подтверждённые когда-либо и ещё живые;    
+#           фасад дедуплицирует по частоте, повторы не создают    
+#           новых декодеров; hit_count/hit_starts — диагностика    
+#           для тестового стенда (абс. индексы начал импульсов)    
 #       visible:   {freq_hz: last_activity_abs}  
 #       last_hit_abs: int — абс. индекс последнего нового импульса  
 #   ('metric', {...})  
@@ -152,12 +153,16 @@ def cw_scan_proc_main(in_q, out_q, cfg):
             blk_start = int(t_abs)  
   
             # --- gap-detect по абсолютным индексам ---  
-            if ring_end_abs is not None:  
-                gap = blk_start - ring_end_abs  
-                if gap != 0:  
-                    # любой ненулевой разрыв (пропуск, перекрытие,  
-                    # переупорядочивание) — полный сброс истории  
-                    _reset()  
+            if ring_end_abs is not None:    
+                gap = blk_start - ring_end_abs    
+                if gap != 0:    
+                    # любой ненулевой разрыв (пропуск, перекрытие,    
+                    # переупорядочивание) — полный сброс истории    
+                    _reset()    
+                    _try_put(out_q, ('metric', {    
+                        'event': 'gap_reset',    
+                        'gap_n': int(gap),    
+                        'new_t_abs': blk_start}))    
             # --- кольцо ---  
             ring = np.concatenate([ring, blk])  
             if ring_start_abs is None:  
@@ -254,8 +259,9 @@ def cw_scan_proc_main(in_q, out_q, cfg):
                     # keying — живёт коротко, heartbeat не продлевает  
             cands = alive  
   
-            confirmed = [(c['freq'], c['t_first'], c['q'])  
-                         for c in cands if c['confirmed']]  
+            confirmed = [(c['freq'], c['t_first'], c['q'],    
+                          len(c['hits']), list(c['hits']))    
+                         for c in cands if c['confirmed']]    
             visible = {round(c['freq'], 1): c['last_activity']  
                        for c in cands if c['last_activity']}  
             _try_put(out_q,  
