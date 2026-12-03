@@ -1,8 +1,8 @@
 #!/usr/bin/env python3  
 # JTTY_receiver.py — точка входа.  
 # Потоки: audio producer -> queue -> DSP Worker -> UI event queue -> Tkinter.  
-import queue, threading, argparse    
-import time    
+import queue, threading, argparse      
+import sys, time      
 import numpy as np    
 import tkinter as tk    
 from tkinter import filedialog    
@@ -185,9 +185,7 @@ class DspWorker(threading.Thread):
             from scanner.jtty_band_scanner import JttyBandScanner    
             self._band_scanner = JttyBandScanner()    
             self._band_scanner.start()    
-        for dec, _, _ in self._cw_decoders.values():    
-            pass                        # CwDecoder без close() — просто дроп    
-        self._cw_decoders.clear()    
+        self._cw_decoders.clear()       # CwDecoder без close() — просто дроп  
         self._cw_last_hit.clear()    
         if self._cw_scanner is not None:    
             self._cw_scanner.stop()    
@@ -581,11 +579,16 @@ class DspWorker(threading.Thread):
                                     mode='CW_SCAN', details=repr(e))  
                     hit_t = max((t for f, t in self._cw_last_hit.items()  
                                  if abs(f0 - f) < 20.0), default=0.0)  
-                    rec[2] = max(rec[2], hit_t)  
-                    if now_s - rec[2] > cw_lost_s:  
-                        del self._cw_decoders[f0]  
-                        logger.emit("CW_DECODE_CLOSE",  
-                                    f0=round(f0, 2), reason='lost')  
+                    rec[2] = max(rec[2], hit_t)    
+                    # как у JTTY: закрываем только если сканер видел    
+                    # hits недавно, но на нашей частоте их нет —    
+                    # пауза передачи != потеря сигнала    
+                    any_hit = max(self._cw_last_hit.values(), default=0.0)    
+                    if (now_s - rec[2] > cw_lost_s    
+                            and now_s - any_hit < cw_lost_s):    
+                        del self._cw_decoders[f0]    
+                        logger.emit("CW_DECODE_CLOSE",    
+                                    f0=round(f0, 2), reason='lost')    
   
                 lanes = [(t.id, t.peak_hz, t.bandwidth_hz, t.snr_db,      
                           t.mode or '?', t.state, t.text[-60:])    
@@ -789,7 +792,10 @@ class WaterfallUI:
             if not f or bw <= 0:  
                 continue  
             if tid < 0:                          # сканерный псевдо-трек:  
-                f_lo, f_hi = f, f + bw           # f = нижний тон f0  
+                if mode == 'CW':                 # f = несущая (центр)  
+                    f_lo, f_hi = f - bw / 2, f + bw / 2  
+                else:                            # JTTY: f = нижний тон f0  
+                    f_lo, f_hi = f, f + bw  
             else:                                # трековый: f = peak_hz (центр)  
                 f_lo, f_hi = f - bw / 2, f + bw / 2  
             x0 = (f_lo - config.BAND_LO) / span * config.WF_W  
@@ -888,9 +894,24 @@ def main():
     ap.add_argument('--device', type=int, default=None)  
     args = ap.parse_args()  
   
-    ui_q = queue.Queue(maxsize=config.UI_QUEUE_SIZE)    
-    src = AudioSource(wav=args.wav, device=args.device)    
-    worker = DspWorker(src, ui_q)    
+    # молчаливые падения потоков -> stderr с traceback  
+    def _thread_hook(args):  
+        print(f'THREAD {args.thread.name}: '  
+              f'{args.exc_type.__name__}: {args.exc_value}',  
+              file=sys.stderr)  
+        traceback.print_exception(args.exc_type, args.exc_value,  
+                                  args.exc_traceback)  
+    threading.excepthook = _thread_hook  
+  
+    # диагностика зависаний: дамп всех потоков через 60 с  
+    import faulthandler    
+    # дамп стеков каждые 60 с при зависании; exit не нужен —    
+    # иначе программа умирает через минуту после старта    
+    faulthandler.dump_traceback_later(60.0, repeat=True)    
+  
+    ui_q = queue.Queue(maxsize=config.UI_QUEUE_SIZE)      
+    src = AudioSource(wav=args.wav, device=args.device)      
+    worker = DspWorker(src, ui_q)      
     
     # прогрев numba-JIT: первый feed() компилирует @njit-функции —    
     # делаем это до старта DSP-потока, иначе компиляция съест    

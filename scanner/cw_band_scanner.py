@@ -27,8 +27,9 @@ _SCAN_CFG_KEYS = ('FS', 'CW_SCAN_HISTORY_S', 'CW_SCAN_INTERVAL_S',
                   'CW_SCAN_MIN_ON_OFF_DB', 'CW_SCAN_DIAG_FSK',    
                   'CW_SCAN_LOST_S', 'CW_SCAN_HITS_KEEP_S',    
                   'CW_SCAN_RING_S', 'CW_SCAN_GAP_S',    
-                  'CW_SCAN_LIB_CFG', 'CW_SCAN_STFT_NFFT',      
-                  'CW_SCAN_STFT_HOP', 'CW_SCAN_MAX_STATES')      
+                  'CW_SCAN_LIB_CFG', 'CW_SCAN_STFT_NFFT',        
+                  'CW_SCAN_STFT_HOP', 'CW_SCAN_MAX_STATES',    
+                  'CW_SCAN_NFFT', 'CW_SCAN_HOP')      
 
 def _validate_cfg(cfg):    
     """Проверка параметров до spawn — понятная ошибка в DSP-процессе,    
@@ -46,8 +47,12 @@ def _validate_cfg(cfg):
     if win_s <= 0 or interval_s <= 0:    
         raise ValueError(    
             f'CW scan: WIN_S({win_s}) and INTERVAL_S({interval_s}) must be > 0')    
-    if cfg.get('CW_SCAN_MIN_HITS', 2) < 1:    
-        raise ValueError('CW scan: MIN_HITS must be >= 1')      
+    if cfg.get('CW_SCAN_MIN_HITS', 2) < 1:      
+        raise ValueError('CW scan: MIN_HITS must be >= 1')        
+    if cfg.get('CW_SCAN_MAX_STATES', 64) < 1:    
+        raise ValueError('CW scan: MAX_STATES must be >= 1')    
+    if cfg.get('CW_SCAN_DEDUP_DF', 5.0) <= 0:    
+        raise ValueError('CW scan: DEDUP_DF must be > 0')    
 
 class CwBandScanner:  
     """Управление жизненным циклом CW scan-процесса."""  
@@ -108,6 +113,11 @@ class CwBandScanner:
             except Exception:  
                 pass  
   
-    def join(self, timeout=None):  
-        if self._proc is not None:  
-            self._proc.join(timeout=timeout)
+    def join(self, timeout=None):    
+        if self._proc is not None:    
+            self._proc.join(timeout=timeout)    
+  
+    def is_alive(self):    
+        """True, если worker-процесс запущен и жив.    
+        False до start(), после завершения и после stop()."""    
+        return self._proc is not None and self._proc.is_alive()  
