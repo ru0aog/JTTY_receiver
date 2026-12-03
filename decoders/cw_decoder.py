@@ -1,12 +1,17 @@
 # decoders/cw_decoder.py — CW-декодер.  
 # Порт src/modes/cw_rx.cpp (RP2040_audio_dsp) — сам порт FLDigi cw.cxx.  
-# Тракт: mix -> LPF 80 Гц -> огибающая -> AGC -> гистерезис -> тайминг -> Морзе.  
+# Тракт: mix -> комплексный LPF 35 Гц (I/Q) -> |.| -> AGC -> гистерезис ->    
+# тайминг -> Морзе. Когерентное накопление: фильтрация до детектора даёт    
+# ~10*log10(80/35) ≈ 3.5 дБ за счёт полосы + выигрыш когерентности на    
+# низком SNR (шум не выпрямляется детектором).    
 import numpy as np  
 import config  
 from decoders.morse import MORSE  
   
 # --- параметры тракта (из cw_rx.cpp) -----------------------------------------  
-CW_LP_FC_HZ   = 80.0     # полоса канального LPF  
+CW_LP_FC_HZ   = 35.0     # полоса канального LPF (когерентная, I/Q)  
+                         # 35 Гц: фронт ~10 мс — для 20 WPM (dit 60 мс)  
+                         # достаточно; ниже ~25 Гц точки начнут сливаться  
 WIN_MS        = 5.0      # окно обработки огибающей, мс  
 START_WPM     = 20       # стартовая оценка скорости  
 SQUELCH_OPEN  = 6.0      # diff (сигнал-шум, дБ) для открытия сквелча  
@@ -27,10 +32,12 @@ class CwDecoder:
         self._mix = np.exp(-2j * np.pi * f0 / self.fs * n)  
         self._phase = 0.0  
   
-        # однополюсный LPF на огибающей  
-        dt = 1.0 / self.fs  
-        self._lp_a = dt / (dt + 1.0 / (2 * np.pi * CW_LP_FC_HZ))  
-        self._lp_y = 0.0  
+        # однополюсный LPF на комплексной базовой полосе (I/Q):    
+        # фильтрация ДО детектора -> когерентное накопление тона,    
+        # шум вне полосы ±35 Гц отфильтровывается до |.|    
+        dt = 1.0 / self.fs    
+        self._lp_a = dt / (dt + 1.0 / (2 * np.pi * CW_LP_FC_HZ))    
+        self._lp_y = 0.0 + 0.0j    
   
         # окно 5 мс  
         self._win = max(1, int(self.fs * WIN_MS / 1000))  
@@ -109,12 +116,12 @@ class CwDecoder:
         self._phase = (self._phase + n) % self.fs  
         bb = x * mix  
   
-        out = []  
-        for v in np.abs(bb):  
-            # однополюсный LPF -> огибающая  
-            self._lp_y += self._lp_a * (v - self._lp_y)  
-            self._wacc += self._lp_y  
-            self._wpos += 1  
+        out = []    
+        for v in bb:    
+            # LPF на I/Q -> модуль = когерентная огибающая    
+            self._lp_y += self._lp_a * (v - self._lp_y)    
+            self._wacc += abs(self._lp_y)    
+            self._wpos += 1    
             if self._wpos < self._win:  
                 continue  
             self._wpos = 0  
