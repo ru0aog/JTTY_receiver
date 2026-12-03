@@ -579,8 +579,10 @@ class DspWorker(threading.Thread):
                                             f=round(f_c, 1),  
                                             reason='decoder_budget')  
                                 continue  
-                            dec = CwDecoder(f_c)      
-                            self._cw_decoders[f_c] = [dec, '', now_s]      
+                            dec = CwDecoder(f_c)        
+                            # rec[3] = q подтверждения сканера (0..1) —        
+                            # оценка достоверности декода для lane        
+                            self._cw_decoders[f_c] = [dec, '', now_s, q]
                             logger.emit("CW_DECODE_START",      
                                         f=round(f_c, 2), q=round(q, 3))      
                             # suppression: JTTY-сканер не трекает hits      
@@ -661,18 +663,25 @@ class DspWorker(threading.Thread):
                 lanes = [(t.id, t.peak_hz, t.bandwidth_hz, t.snr_db,        
                           t.mode or '?', t.state, t.text[-60:])      
                          for t in tracks[:config.MAX_LANES]]      
-                # сканерные JTTY-декодеры — псевдо-треки, id -1..-99;      
-                # f0 = нижний тон, bw = 4 тона * 31.25 Гц      
-                for k, (f0, rec) in enumerate(        
-                        self._scan_decoders.items()):        
-                    lanes.append((-(1 + k), f0,        
-                                  4 * config.JTTY_TONE_STEP, 0.0,        
-                                  'JTTY', 'scan', rec[1][-60:]))        
-                # сканерные CW-декодеры — псевдо-треки, id -100..-199      
-                for k, (f0, rec) in enumerate(        
-                        self._cw_decoders.items()):        
-                    lanes.append((-(100 + k), f0, 30.0, 0.0,        
-                                  'CW', 'scan', rec[1][-60:]))        
+                # сканерные JTTY-декодеры — псевдо-треки, id -1..-99;        
+                # f0 = нижний тон, bw = 4 тона * 31.25 Гц;        
+                # snr = last_snr последнего декодированного кадра        
+                for k, (f0, rec) in enumerate(          
+                        self._scan_decoders.items()):          
+                    snr = getattr(rec[0], 'last_snr', None)          
+                    if snr is None:          
+                        snr = getattr(getattr(rec[0], 'dec', None),          
+                                      'last_snr', 0.0) or 0.0          
+                    lanes.append((-(1 + k), f0,          
+                                  4 * config.JTTY_TONE_STEP, snr,          
+                                  'JTTY', 'scan', rec[1][-60:]))          
+                # сканерные CW-декодеры — псевдо-треки, id -100..-199;        
+                # snr-поле = q подтверждения сканера (0..1, не дБ)        
+                for k, (f0, rec) in enumerate(          
+                        self._cw_decoders.items()):          
+                    lanes.append((-(100 + k), f0, 30.0,          
+                                  rec[3] if len(rec) > 3 else 0.0,          
+                                  'CW', 'scan', rec[1][-60:]))          
                 # ghost-lanes: закрытые CW-декодеры «догорают» —        
                 # полоса и последний текст видны ещё CW_GHOST_S        
                 for k, (f0, (txt, exp)) in enumerate(        
@@ -950,9 +959,13 @@ class WaterfallUI:
     def update_lanes(self, tracks):    
         width = int(self.lanes['width'])    
         out = []    
-        for tid, f, bw, snr, mode, state, text in tracks[:config.MAX_LANES]:    
-            line = (f"#{tid:<4} {f:7.1f} Hz  bw {bw:4.0f}  {snr:5.1f} dB  "    
-                    f"{mode or '?':<5} {state:<9} | ")    
+        for tid, f, bw, snr, mode, state, text in tracks[:config.MAX_LANES]:      
+            if tid < 0 and mode == 'CW':      
+                lvl = f"q {snr:4.2f}    "      # качество confirm, не дБ      
+            else:      
+                lvl = f"{snr:5.1f} dB"      
+            line = (f"#{tid:<4} {f:7.1f} Hz  bw {bw:4.0f}  {lvl}  "      
+                    f"{mode or '?':<5} {state:<9} | ")      
             avail = width - len(line)    
             if avail > 0:    
                 line += (text or '')[-avail:]   # хвост текста — свежие символы справа    

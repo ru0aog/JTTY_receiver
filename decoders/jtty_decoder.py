@@ -157,10 +157,13 @@ class JttyDecoder:
                                                      # CRC-фейле пробуем её      
                                                      # до общего поиска      
 
-        # состояние для отладки  
-        self.sync_score = 0  
-        self.sync_snr = -99.0  
-        self.snr_db = 0.0  
+        # состояние для отладки    
+        self.sync_score = 0    
+        self.sync_snr = -99.0    
+        self.snr_db = 0.0    
+        self.last_snr = None      # SNR последнего декодированного кадра    
+                                  # (для отображения в lane; None —    
+                                  # декодов ещё не было)    
   
         # WAVA в отдельном потоке: ~115 мс на кадр не должны  
         # блокировать DSP-поток (подвисания водопада)  
@@ -856,10 +859,12 @@ class JttyDecoder:
                 logger.emit("JTTY_CRC_FAIL", sync=sync_score,        
                             snr=snr_db, rung=rung)        
                 return        
-            logger.emit("JTTY_DECODE", text=text, sync=sync_score,        
-                        snr=snr_db, decoder=self._decoder,      
-                        rung=rung, half=(rung == 4))        
-            self._out.append((text, frame_start))      
+            logger.emit("JTTY_DECODE", text=text, sync=sync_score,          
+                        snr=snr_db, decoder=self._decoder,        
+                        rung=rung, half=(rung == 4))          
+            self.last_snr = float(snr_db)   # для lane: уровень          
+                                            # последнего декода          
+            self._out.append((text, frame_start))        
         except Exception as e:    
             logger.emit("DECODER_ERROR", mode='JTTY', details=repr(e))    
 
