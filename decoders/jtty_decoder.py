@@ -126,14 +126,21 @@ class JttyDecoder:
   
         # поток: сырой буфер + очередь символьных метрик    
         self._xbuf = np.zeros(0, dtype=np.float32)    
-        self._sym_q = deque(maxlen=4 * N_SYM * 4)     # ~4 кадра метрик    
+        self._sym_q = deque(maxlen=6 * N_SYM * 4)     # ~6 кадров метрик:      
+                                                      # запас под retry —      
+                                                      # позиция должна      
+                                                      # пережить ложный кадр      
+                                                      # + время декода      
         self._sym_idx = 0                              # счётчик метрик    
   
-        # кольцевой буфер сырых сэмплов для пересчёта метрик    
-        # при частотной расстройке (offset-компенсация по sync).    
-        # Размер: кадр + запас на hop-сдвиг sync-позиции.    
-        self._raw = np.zeros(N_SYM * self.nsps + 2 * config.BLOCK,      
-                             dtype=np.float32)      
+        # кольцевой буфер сырых сэмплов для пересчёта метрик      
+        # при частотной расстройке (offset-компенсация по sync).      
+        # Размер: 3 кадра + запас на hop-сдвиг sync-позиции —      
+        # retry после CRC-фейла должен достать сэмплы позиции,      
+        # накрытой окном ложного кадра (ложный кадр + настоящий      
+        # рядом = до 2 кадров назад от текущего фронта)      
+        self._raw = np.zeros(3 * N_SYM * self.nsps + 2 * config.BLOCK,        
+                             dtype=np.float32)        
         # диагностика offset-компенсации: пара (nominal, shifted) метрик    
         # сохраняется только при JTTY_OFFSET_DEBUG=True в config    
         self._offset_debug = None    
@@ -142,9 +149,13 @@ class JttyDecoder:
         self._raw_begin = 0     # абсолютный индекс _raw[0]    
         self._last_frame_end = -1                      # антидубль кадров    
         self._frame_start = -1                         # старт текущего кадра    
-        self._tried = set()                            # позиции, уже ушедшие    
-                                                     # на декод (антидубль    
-                                                     # без блокировки соседей)    
+        self._tried = set()                            # позиции, уже ушедшие      
+                                                     # на декод (антидубль      
+                                                     # без блокировки соседей)      
+        self._retry_pos = None                         # абс. позиция второго      
+                                                     # sync-кандидата: при      
+                                                     # CRC-фейле пробуем её      
+                                                     # до общего поиска      
 
         # состояние для отладки  
         self.sync_score = 0  
@@ -253,18 +264,47 @@ class JttyDecoder:
         # не тратим на него sync-поиск и не ставим ложный RAW_MISS    
         raw_hi = self._raw_begin // self.hop        # метрика, чьё окно    
                                                   # ещё в пределах _raw    
-        best = None      
-        best_sc = 0                                  # лучший score для дампа    
-        cand = []                                    # позиции score>=4    
+        # lookahead: позицию i оцениваем, только когда в очереди уже есть    
+        # i+1..i+LOOK — иначе захватим ранний склон sync-пика    
+        LOOK = 8                                     # 2 символа    
+        # retry: после CRC-фейла watermark откатан — сначала пробуем        
+        # запасную позицию, сохранённую при захвате кадра        
+        if self._retry_pos is not None:        
+            rp = self._retry_pos        
+            self._retry_pos = None        
+            i = rp - base        
+            if (0 <= i <= len(q) - need - LOOK        
+                    and rp >= raw_hi        
+                    and rp >= self._last_frame_end      
+                    and rp not in self._tried):      
+                score = 0      
+                pt = 0.0      
+                pa = 0.0      
+                for j in range(N_SYNC):      
+                    e = np.abs(q[i + 4 * j]) ** 2      
+                    if np.argmax(e) == SYNC[j]:      
+                        score += 1      
+                    pt += e[SYNC[j]]      
+                    pa += e.sum()      
+                pn = (pa - pt) / 3.0      
+                ssnr = 10 * np.log10(pt / pn) if pn > 0 else -99.0      
+                self._tried.add(rp)      
+                self._frame_start = rp      
+                self.sync_score = score      
+                self.sync_snr = float(ssnr)      
+                logger.emit("JTTY_SYNC_RETRY", pos=rp, score=score,      
+                            ssnr=f"{ssnr:.1f}")      
+                return [q[i + 4 * j] for j in range(N_SYM)]      
+      
+        best = None        
+        best2 = None                                 # запасной кандидат      
+        best_sc = 0                                  # лучший score для дампа      
+        cand = []                                    # позиции score>=4      
         # старт кадра — любая позиция, где помещается кадр;    
         # позиции внутри уже декодированного кадра пропускаем    
-        smin = getattr(config, 'JTTY_SMIN_DB', 4.6)    
-        nmin = getattr(config, 'JTTY_SYNC_MIN_HARD', 6)    
-        # lookahead: позицию i оцениваем, только когда в очереди уже есть  
-        # i+1..i+LOOK — иначе захватим ранний склон sync-пика, а лучшая  
-        # позиция ещё не поступила (кадр уходит со сдвигом на 1-2 hop)  
-        LOOK = 8                                     # 2 символа  
-        for i in range(len(q) - need + 1 - LOOK):      
+        smin = getattr(config, 'JTTY_SMIN_DB', 4.6)      
+        nmin = getattr(config, 'JTTY_SYNC_MIN_HARD', 6)      
+        for i in range(len(q) - need + 1 - LOOK):        
             if base + i < raw_hi:      
                 continue                    # сэмплы кадра уже перезаписаны    
             if base + i < self._last_frame_end:    
@@ -289,9 +329,12 @@ class JttyDecoder:
             pn = (pa - pt) / 3.0                     # шум на тон  
             ssnr = 10 * np.log10(pt / pn) if pn > 0 else -99.0  
             # референс: nsync > 6 .and. snr > smin  
-            if score > nmin and ssnr > smin:  
-                if best is None or pt > best[2]:     # лучший по когерентной мощности  
-                    best = (i, score, pt, ssnr)  
+            if score > nmin and ssnr > smin:    
+                if best is None or pt > best[2]:     # лучший по когерентной мощности    
+                    best2 = best                     # прежний лучший -> запасной    
+                    best = (i, score, pt, ssnr)    
+                elif best2 is None or pt > best2[2]:    
+                    best2 = (i, score, pt, ssnr)    
         if best is None:      
             # fallback: sync не найден на номинальной сетке — возможно,      
             # тон в провале между бинами Гёрцеля (расстройка ±15..45 Гц).      
@@ -303,11 +346,18 @@ class JttyDecoder:
                 if self._sym_idx % 256 < 4:    
                     logger.emit("JTTY_SYNC_MAX", score=best_sc)    
                 return None    
-        i, score, pt, ssnr = best      
-        # позиция уходит на декод — в _tried, а watermark НЕ двигаем:    
-        # при CRC-фейле соседние позиции (настоящий sync в ±1-2 hop)    
-        # останутся доступны для повторной попытки    
-        self._tried.add(base + i)    
+        i, score, pt, ssnr = best        
+        # запасной кандидат — на случай CRC-фейла основного:      
+        # _pop_out откатит watermark, и следующий _find_sync      
+        # возьмёт эту позицию через retry-ветку выше      
+        self._retry_pos = (base + best2[0]) if best2 is not None else None      
+        if best2 is not None:      
+            logger.emit("JTTY_SYNC_ALT", pos=base + best2[0],      
+                        score=best2[1], pt=f"{best2[2]:.1f}")      
+        # позиция уходит на декод — в _tried, а watermark НЕ двигаем:      
+        # при CRC-фейле соседние позиции (настоящий sync в ±1-2 hop)      
+        # останутся доступны для повторной попытки      
+        self._tried.add(base + i)      
         self._frame_start = base + i          # для антидубля после декода    
         self.sync_score = score  
         self.sync_snr = float(ssnr)  
@@ -973,9 +1023,13 @@ class JttyDecoder:
         pk = data_e.max(axis=1)      
         self.snr_db = float(10 * np.log10(      
             pk.mean() / (np.median(data_e) + 1e-12) + 1e-12))      
-        if self.snr_db < getattr(config, 'JTTY_SNR_GATE_DB', 3.0):      
-            self._last_frame_end = self._frame_start + 4 * N_SYM    
-            return self._pop_out()    
+        if self.snr_db < getattr(config, 'JTTY_SNR_GATE_DB', 3.0):        
+            # НЕ закрываем кадр: позиция ушла в _tried, но соседняя        
+            # sync-позиция (настоящий старт в ±1-2 hop) может дать        
+            # метрики лучше — откатываем watermark как при CRC-фейле        
+            if self._last_frame_end <= self._frame_start + 4 * N_SYM:      
+                self._last_frame_end = self._frame_start + 1      
+            return self._pop_out()      
 
         # кадр -> worker; при переполнении очереди кадр отбрасывается,  
         # а не копит отставание от реального времени  
@@ -1011,13 +1065,14 @@ class JttyDecoder:
         if not self._out:    
             return ''    
         text, frame_start = self._out.popleft()        
-        if text is None:          
-            # CRC-фейл: откатываем watermark до старта кадра —      
-            # соседние кандидаты освобождаются для retry.      
-            # Повтор той же позиции не пройдёт: она в _tried.      
-            if self._last_frame_end <= frame_start + 4 * N_SYM:        
-                self._last_frame_end = frame_start + 1        
-            return ''        
+        if text is None:            
+            # CRC-фейл: откатываем watermark до старта кадра —        
+            # соседние кандидаты освобождаются для retry.        
+            # Повтор той же позиции не пройдёт: она в _tried.        
+            if self._last_frame_end <= frame_start + 4 * N_SYM:          
+                self._last_frame_end = frame_start + 1          
+                logger.emit("JTTY_RETRY_ARM", pos=frame_start)      
+            return ''          
         # успешный декод: кадр закрыт, чистим _tried от старых позиций    
         self._tried = {t for t in self._tried    
                        if t > self._last_frame_end - 4 * N_SYM}    

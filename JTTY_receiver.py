@@ -645,14 +645,21 @@ class DspWorker(threading.Thread):
                             config, 'CW_SUPPRESS_GRACE_S', 30.0)      
                         self._push_cw_suppression()      
   
-                lanes = [(t.id, t.peak_hz, t.bandwidth_hz, t.snr_db,      
-                          t.mode or '?', t.state, t.text[-60:])    
-                         for t in tracks[:config.MAX_LANES]]    
-                # сканерные декодеры — псевдо-треки с отрицательным id    
-                for k, (f0, rec) in enumerate(      
-                        self._cw_decoders.items()):      
-                    lanes.append((-(100 + k), f0, 30.0, 0.0,      
-                                  'CW', 'scan', rec[1][-60:]))      
+                lanes = [(t.id, t.peak_hz, t.bandwidth_hz, t.snr_db,        
+                          t.mode or '?', t.state, t.text[-60:])      
+                         for t in tracks[:config.MAX_LANES]]      
+                # сканерные JTTY-декодеры — псевдо-треки, id -1..-99;      
+                # f0 = нижний тон, bw = 4 тона * 31.25 Гц      
+                for k, (f0, rec) in enumerate(        
+                        self._scan_decoders.items()):        
+                    lanes.append((-(1 + k), f0,        
+                                  4 * config.JTTY_TONE_STEP, 0.0,        
+                                  'JTTY', 'scan', rec[1][-60:]))        
+                # сканерные CW-декодеры — псевдо-треки, id -100..-199      
+                for k, (f0, rec) in enumerate(        
+                        self._cw_decoders.items()):        
+                    lanes.append((-(100 + k), f0, 30.0, 0.0,        
+                                  'CW', 'scan', rec[1][-60:]))        
                 # ghost-lanes: закрытые CW-декодеры «догорают» —        
                 # полоса и последний текст видны ещё CW_GHOST_S        
                 for k, (f0, (txt, exp)) in enumerate(        
