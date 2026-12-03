@@ -7,8 +7,9 @@
 #   cw20      — confirmed только после 2-го окна с новыми импульсами  
 #   rtty      — confirmed/visible пусты на всём прогоне  
 #   carrier   — confirmed/visible пусты (нет keying)  
-#   cw20+gap  — разрыв t_abs на 2 с -> сброс, повторное подтверждение  
-#   two_cw    — два независимых confirmed  
+#   cw20+gap  — разрыв t_abs на 2 с -> сброс, повторное подтверждение    
+#   two_cw    — два независимых confirmed    
+#   rtty_low / jtty_low — то же при SNR=8 (шумовые кандидаты)    
 #  
 #   python tools/cw_proc_test.py [--only cw20,rtty] [--verbose]  
 import os  
@@ -93,17 +94,18 @@ def _put_checked(q, item, th, timeout=30.0):
 def run_worker(x, gap_at=None, gap_n=0, verbose=False, timeout=60.0):  
     """Подаёт x блоками по BLOCK отсчётов; gap_at — индекс блока,  
     после которого t_abs сдвигается на gap_n отсчётов (разрыв потока).  
-    Возвращает (confirmed_all, visible_all, errors, metrics)."""  
+    Возвращает (confirmed_all, visible_all, errors, metrics, events).    
+    events — [(t_s, 'scan'|'metric', payload)] для временных    
+    assertions."""    
     in_q = queue.Queue(maxsize=64)  
     out_q = queue.Queue()          # полная история для assertions  
     th = threading.Thread(target=cw_scan_proc_main,  
                           args=(in_q, out_q, dict(CFG)), daemon=True)  
     th.start()  
   
-    t_abs = 0    
-    n_blocks = len(x) // BLOCK    
-    feed_deadline = time.monotonic() + timeout    
-    for i in range(n_blocks):    
+    t_abs = 0      
+    n_blocks = len(x) // BLOCK      
+    for i in range(n_blocks):      
         if gap_at is not None and i == gap_at:    
             t_abs += gap_n                    # искусственный разрыв    
         blk = x[i * BLOCK:(i + 1) * BLOCK]      
@@ -187,7 +189,23 @@ def test_jtty(verbose):
     conf, vis, err, _, _ = run_worker(x, verbose=verbose)    
     ok = not err and not conf and not vis    
     return ok, f'confirmed={conf} visible={list(vis)}'    
+
+def test_rtty_low(verbose):    
+    """RTTY при SNR=8 — шумовые кандидаты не должны подтверждаться."""    
+    x = gen_rtty('RYRY RYRY RYRY RYRY RYRY RYRY', mark=1090.0,    
+                 shift=170.0, baud=45.45, snr=8.0, seed=1)    
+    conf, vis, err, _, _ = run_worker(x, verbose=verbose)    
+    ok = not err and not conf and not vis    
+    return ok, f'confirmed={conf} visible={list(vis)}'    
   
+  
+def test_jtty_low(verbose):    
+    """JTTY при SNR=8 — то же ожидание."""    
+    x = gen_jtty('RU0AOG RU0AOG', freq=953.0, snr=8.0, seed=1)    
+    conf, vis, err, _, _ = run_worker(x, verbose=verbose)    
+    ok = not err and not conf and not vis    
+    return ok, f'confirmed={conf} visible={list(vis)}'    
+
 def test_cw_gap(verbose):    
     """CW 20 с; разрыв 2 с посередине -> сброс, повторное подтверждение.    
     Проверяем: confirmed есть, и его t_first >= времени gap    
@@ -237,14 +255,16 @@ def test_two_cw(verbose):
     return ok, f'confirmed={conf}'  
   
   
-TESTS = {    
-    'cw20': test_cw20,    
-    'rtty': test_rtty,    
-    'carrier': test_carrier,    
-    'jtty': test_jtty,    
-    'cw_gap': test_cw_gap,    
-    'two_cw': test_two_cw,    
-}    
+TESTS = {      
+    'cw20': test_cw20,      
+    'rtty': test_rtty,      
+    'rtty_low': test_rtty_low,    
+    'carrier': test_carrier,      
+    'jtty': test_jtty,      
+    'jtty_low': test_jtty_low,    
+    'cw_gap': test_cw_gap,      
+    'two_cw': test_two_cw,      
+}      
   
   
 def main():  

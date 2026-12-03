@@ -20,7 +20,10 @@
 #           для тестового стенда (абс. индексы начал импульсов)    
 #       visible:   {freq_hz: last_activity_abs}  
 #       last_hit_abs: int — абс. индекс последнего нового импульса  
-#   ('metric', {...})  
+#   ('metric', {cand, tracked, confirmed, state_drops, rejects})    
+#       rejects: {reject_reason: count} — причины отказов по    
+#           кандидатам текущего окна (диагностика, не влияет    
+#           на решения)    
 #   ('error', msg)  
   
 import numpy as np  
@@ -201,21 +204,28 @@ def cw_scan_proc_main(in_q, out_q, cfg):
                                    lib_cfg.get('stft_hop',  
                                                lib_cfg['stft_nfft'] // 4))  
   
-            # --- обновление состояний кандидатов ---  
-            for pk in peaks:    
-                if pk.suppressed_reason:    
-                    continue    
-                f = pk.freq_hz + i0 * hzb    
-                c = _cand_for(f)      
-                if c is None:      
+            # --- обновление состояний кандидатов ---    
+            reject_stats = {}    
+            for pk in peaks:      
+                if pk.suppressed_reason:      
+                    rej = f'SUPPRESSED_{pk.suppressed_reason}'    
+                    reject_stats[rej] = reject_stats.get(rej, 0) + 1    
                     continue      
-                c['last_seen'] = seg_end_abs      
-                if not c['first_seen']:      
-                    c['first_seen'] = seg_end_abs      
-                # confirm_cw ждёт абсолютную частоту — копия кандидата    
-                cand = cw.CwCandidate(freq_hz=f, snr_db=pk.snr_db,      
-                                      bw_hz=pk.bw_hz)      
-                rep = cw.confirm_cw(seg, fs, cand, lib_cfg, stft=stft)    
+                f = pk.freq_hz + i0 * hzb      
+                c = _cand_for(f)        
+                if c is None:        
+                    reject_stats['STATE_LIMIT'] = \
+                        reject_stats.get('STATE_LIMIT', 0) + 1    
+                    continue        
+                c['last_seen'] = seg_end_abs        
+                if not c['first_seen']:        
+                    c['first_seen'] = seg_end_abs        
+                # confirm_cw ждёт абсолютную частоту — копия кандидата      
+                cand = cw.CwCandidate(freq_hz=f, snr_db=pk.snr_db,        
+                                      bw_hz=pk.bw_hz)        
+                rep = cw.confirm_cw(seg, fs, cand, lib_cfg, stft=stft)      
+                rej = rep.reject_reason or 'CONFIRMED'    
+                reject_stats[rej] = reject_stats.get(rej, 0) + 1    
                 # heartbeat — только импульсы, прошедшие keying-гейты    
                 # (valid_keying_starts), дедуп с допуском dedup_dt    
                 new_pulses = 0    
@@ -267,10 +277,11 @@ def cw_scan_proc_main(in_q, out_q, cfg):
             _try_put(out_q,  
                      ('scan_result', confirmed, visible, last_hit_abs),  
                      drop_oldest=True)  
-            _try_put(out_q, ('metric', {    
-                'cand': len(peaks),    
-                'tracked': len(cands),    
-                'confirmed': len(confirmed),    
-                'state_drops': state_limit_drops}))    
+            _try_put(out_q, ('metric', {      
+                'cand': len(peaks),      
+                'tracked': len(cands),      
+                'confirmed': len(confirmed),      
+                'state_drops': state_limit_drops,    
+                'rejects': reject_stats}))      
         except Exception as e:  
             _try_put(out_q, ('error', f'cw_scan_proc: {e}'))
