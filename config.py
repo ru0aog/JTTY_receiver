@@ -199,6 +199,22 @@ SCAN_DEDUP_DT      = 0.5       # дедуп hits между перекрываю
 SCAN_DEDUP_DF      = 3.0       # ...и по частоте, Гц    
 TRACK_MAX_STEP_HZ    = 20      # макс. сдвиг центра трека за сканирование, Гц    
 
+# --- CW band-сканер (отдельный процесс) ---  
+CW_SCAN_HISTORY_S   = 12.0    # кольцо истории @FS  
+CW_SCAN_WIN_S       = 8.0     # окно анализа  
+CW_SCAN_INTERVAL_S  = 2.0     # период сканов (hop)  
+CW_SCAN_FMIN        = 300.0  
+CW_SCAN_FMAX        = 3000.0  
+CW_SCAN_THR_DB      = 8.0  
+CW_SCAN_MIN_HITS    = 2       # независимых подтверждений  
+CW_SCAN_HIT_GAP_S   = 8.0     # мин. интервал независимого hit (= WIN_S)  
+CW_SCAN_LOST_S      = 4.0     # heartbeat-окно  
+CW_SCAN_HITS_KEEP_S = 20.0    # жизнь hits  
+CW_SCAN_DEDUP_DF    = 5.0     # Гц, кластеризация частот  
+CW_SCAN_NFFT        = 4096  
+CW_SCAN_IN_Q_SIZE   = 4  
+CW_SCAN_DIAG_FSK    = False   # True — FSK-диагностика до keying-гейтов  
+
 
 # --- UI --------------------------------------------------------------------    
 WF_W              = 800        # под ширину lanes (110 chars ≈ 800 px)    
