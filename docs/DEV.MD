@@ -910,3 +910,100 @@ offline tools/jtty_sync_scan.py. Оба декодируются ("decoder":"lis
 
 
 
+  
+  
+## CW-тракт: сканер + декодер + интеграция (этап 6)  
+  
+### Архитектура  
+  
+DspWorker  
+  -> CwBandScanner (процесс): envelope_at -> keying -> confirm_cw  
+     -> CW_SCAN_CONFIRMED (f, q) -> CwDecoder(f) в _cw_decoders  
+  -> JttyBandScanner (процесс): suppression-список занятых  
+     CW-частот через {'type':'suppress','freqs':[...]}  
+  
+- `scanner/cw_scan_lib.py` — `envelope_at` уже когерентная:  
+  `z = filtfilt(LPF)(x·exp(-j2πft))`, `env = |z_dec|`. Порядок  
+  «LPF комплексного baseband -> модуль» — ключевой для SNR.  
+- `decoders/cw_decoder.py` — та же когерентная схема, полоса  
+  канала 35 Гц.  
+- `q` в `CW_SCAN_CONFIRMED` — метрика регулярности keying  
+  (чёткость ON/OFF, стабильность dit), НЕ SNR. На синтетике  
+  коррелирует с SNR (0.89 @ +20 дБ -> 0.71 @ −15 дБ), на эфире  
+  может проседать на хорошем сигнале (QSB, «кривая» рука) —  
+  гейт по `q` для подавления вывода отклонён.  
+  
+### Suppression CW -> JTTY  
+  
+- `BandScanner.set_suppressed(freqs)` — фасад, кладёт dict-пакет  
+  в `in_q` (maxsize=2, при переполнении дропается молча —  
+  следующее событие отправит актуальный список).  
+- Worker (`jtty_scan_proc.py`): фильтр hits `|f - sf| < 100 Гц`  
+  до трекинга + чистка накопленных hits после `cut`.  
+- DSP (`JTTY_receiver.py`): `_cw_suppress` = {f: expiry_s},  
+  `_push_cw_suppression()` шлёт `decoders.keys() + suppress.keys()`;  
+  грейс `CW_SUPPRESS_GRACE_S` = 30 с после `CW_DECODE_CLOSE`;  
+  периодическая переотправка в 5-с блоке (истёкшие записи).  
+- Вето `JTTY_SCAN_VETO reason=cw_confirmed` оставлено — страховка  
+  на окно до доставки suppression-пакета (~1 скан).  
+  
+### Ghost-lanes  
+  
+- `_cw_ghosts` = {f0: [text, expiry_s]}: после `CW_DECODE_CLOSE`  
+  lane живёт `CW_GHOST_S` = 60 с со статусом `lost` и замороженным  
+  текстом; id −200+. При возврате сигнала (`abs(g - f_c) < 20`)  
+  ghost удаляется — появляется живой lane.  
+- Альтернатива `CW_SCAN_LOST_S = 60` отклонена: декодер продолжал  
+  бы работать и дописывать мусор в текст, занимая слот.  
+  
+### Послесвечение спектроскопа  
+  
+- `_spec_hold` — per-bin max в dB с затуханием  
+  `SPEC_HOLD_DECAY_DB` = 1.5 дБ/кадр (~18 дБ/с при ~12 кадрах/с),  
+  как в `tools/af_panel.py` из RP2040_audio_dsp.  
+- Рисуется тёмно-зелёным `#0a5a0a` ПОД живой линией `lime`, обе  
+  с тегом `'trace'`. Буфер пересоздаётся при смене длины `band`.  
+  
+### Карта чувствительности CW (синтетика, gen_cw_wav.py)  
+  
+| SNR    | Сканер    | Декодер            |  
+|--------|-----------|--------------------|  
+| +5 дБ  | confirmed | чистый текст       |  
+| 0 дБ   | confirmed | чистый текст       |  
+| −5 дБ  | confirmed | чистый текст       |  
+| −10 дБ | confirmed | текст с ошибками   |  
+| −15 дБ | флапает   | мусор (сквелч на шуме) |  
+| −18/−20| нет       | —                  |  
+  
+Шум 60 с: ноль кандидатов, ноль confirmed, ноль ложных lane.  
+Два трека (800/1200 Гц): независимое декодирование, разные  
+позывные, `CW_DECODE_CLOSE` по `CW_SCAN_LOST_S` после конца  
+сигнала.  
+  
+### JTTY: retry-механика sync (8eb76ce)  
+  
+- `_find_sync` собирает топ-2 кандидата по `pt` (`best`, `best2`);  
+  запасной логируется `JTTY_SYNC_ALT`.  
+- При CRC-фейле `_pop_out` откатывает `_last_frame_end` до  
+  `frame_start + 1` (`JTTY_RETRY_ARM`); следующий `_find_sync`  
+  сначала пробует `_retry_pos` (`JTTY_SYNC_RETRY`), потом общий  
+  поиск — настоящий sync внутри окна ложного кадра доступен,  
+  т.к. не в `_tried` и watermark откатан.  
+- Буферы: `_raw` = `3*N_SYM*nsps + 2*BLOCK` (3 кадра сэмплов),  
+  `_sym_q` = `6*N_SYM*4` (6 кадров метрик) — retry достаёт  
+  позицию, накрытую окном ложного кадра.  
+- `LOOK = 8` определён до retry-ветки (порядок в функции важен).  
+- Retry-ветка возвращает кадр без повторной проверки  
+  `score/ssnr` — позиция уже прошла гейт при захвате; CRC —  
+  финальный отсев.  
+  
+### Компоновка UI  
+  
+- Спектроскоп `spec_h = 160`, водопад `WF_H = 304` (сумма 464 px  
+  сохранена). `draw_scope` и сетка привязаны к `self.spec_h`,  
+  `wf_data`/`wf_img` — к `config.WF_H` — масштабирование  
+  автоматическое.  
+
+
+
+
