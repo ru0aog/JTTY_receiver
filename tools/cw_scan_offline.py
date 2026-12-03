@@ -91,11 +91,12 @@ def gen_jtty(f0=953.125, snr=20.0, seed=0, repeat=3):
     return g.add_noise(g.synth(frames, f0), snr, seed)  
   
   
-def gen_rtty(mark=1090.0, space=906.0, snr=20.0, seed=0):  
-    import gen_rtty_wav as g  
-    return g.add_noise(  
-        g.synth(g.encode('RU0AOG/B TESTING BEACON'), mark, space),  
-        snr, seed)  
+def gen_rtty(mark=1090.0, space=906.0, snr=20.0, seed=0, repeat=3):    
+    import gen_rtty_wav as g    
+    return g.add_noise(    
+        g.synth(g.encode('RU0AOG/B TESTING BEACON ' * repeat),    
+                mark, space),    
+        snr, seed)    
   
   
 def gen_am_carrier(freq=800.0, dur=10.0, am_hz=2.0, depth=0.8,  
@@ -120,12 +121,14 @@ SELFTEST = {
     # name: (сигнал, ожидаемые подтверждённые частоты, Гц)    
     'cw10':        (lambda: gen_cw(wpm=10), [800.0]),    
     'cw20':        (lambda: gen_cw(wpm=20), [800.0]),    
-    'cw40':        (lambda: gen_cw(wpm=40), [800.0]),    
+    'cw40':        (lambda: gen_cw(wpm=40,    
+                        text='VVV DE RU0AOG/B TEST K '    
+                             'VVV DE RU0AOG/B TEST K'), [800.0]),      
     'cw_off+25':   (lambda: gen_cw(freq=825.0), [825.0]),    
     'cw_off+50':   (lambda: gen_cw(freq=850.0), [850.0]),    
     'cw_snr10':    (lambda: gen_cw(snr=10.0), [800.0]),    
-    'cw_dots':     (lambda: gen_cw(text='E E E E E E E E'), [800.0]),    
-    'cw_dashes':   (lambda: gen_cw(text='T T T T T T'), [800.0]),    
+    'cw_dots':     (lambda: gen_cw(text='E ' * 30), [800.0]),      
+    'cw_dashes':   (lambda: gen_cw(text='T ' * 26), [800.0]),      
     'carrier':     (lambda: gen_carrier(), []),    
     'noise':       (lambda: gen_noise(), []),    
     'am_carrier':  (lambda: gen_am_carrier(), []),    

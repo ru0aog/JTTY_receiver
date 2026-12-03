@@ -54,8 +54,10 @@ DEF = dict(
     dit_refit_iter  = 3,       # итерации назначение->МНК->переназначение  
     jtty_step_hz    = 31.25,   # шаг тонов JTTY (4-FSK)  
     rtty_shift_hz   = 170.0,   # разнос mark/space RTTY  
-    fsk_veto        = 0.7,     # fsk_score выше — критический признак
-    dit_min_conf    = 0.25,    # ниже — dit считается неоднозначным  
+    fsk_veto        = 0.7,     # fsk_score выше — критический признак  
+    dit_min_conf    = 0.25,    # ниже — dit считается неоднозначным    
+    morse_min_score = 0.5,     # ниже — интервалы не согласованы с    
+                               # структурой Морзе (гейт, не score)    
     dit_merge_tol   = 0.15,    # слияние близких гипотез dit  
     fsk_min_frames  = 20,      # мин. активных кадров для измеренного FSK  
     fsk_min_conf    = 10,      # мин. уверенных кадров для dyn-измерения  
@@ -1041,12 +1043,20 @@ def confirm_cw(iwave, fs, cand, cfg=DEF, stft=None):
     if fr['valid'] and fr['fsk_rejection_score'] > cfg['fsk_veto']:  
         rep.reject_reason = 'FSK_LIKE'  
         return rep  
-    # неизмеренный FSK + неоднозначный dit -> отказ    
-    dit_ambiguous = (rep.dit_ms <= 0    
-                     or rep.dit_confidence < cfg['dit_min_conf'])    
-    if not fr['valid'] and dit_ambiguous:    
-        rep.reject_reason = 'FSK_UNVERIFIED_AMBIGUOUS_DIT'    
-        return rep    
+    # неоднозначный dit -> отказ БЕЗУСЛОВНО: CW с нечитаемым темпом    
+    # не подтверждается; причина зависит от измеренности FSK    
+    dit_ambiguous = (rep.dit_ms <= 0      
+                     or rep.dit_confidence < cfg['dit_min_conf'])      
+    if dit_ambiguous:      
+        rep.reject_reason = ('FSK_UNVERIFIED_AMBIGUOUS_DIT'      
+                             if not fr['valid']      
+                             else 'AMBIGUOUS_DIT')      
+        return rep      
+    # слабая согласованность с морзе -> отказ: реальный CW имеет    
+    # структуру 1:3; RTTY/шумовой keying — нет    
+    if rep.morse_score < cfg['morse_min_score']:      
+        rep.reject_reason = 'POOR_MORSE_TIMING'      
+        return rep      
     # взвешенная оценка (компоненты 0..1)  
     q_stab = (0.5 if stab_hz is None  
               else 1.0 / (1.0 + stab_hz / 5.0))  
