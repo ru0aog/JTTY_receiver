@@ -6,3 +6,4 @@ dist/
 *.spec  
 *.exe  
 jtty_rx.log  
+*.wav
