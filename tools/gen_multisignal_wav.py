@@ -3,6 +3,7 @@
 # Сценарии (--scenario):  
 #   all      — CW + RTTY + JTTY одновременно на разных частотах  
 #   two_jtty — два JTTY-сигнала  
+#   cw_jtty  — два CW (600/1200 Гц) + два JTTY (953/1800 Гц)  
 #   noise    — только шум (false-positive тест)  
 import argparse, wave, os, sys  
 import numpy as np  
@@ -25,7 +26,7 @@ def place(sig, total_n):
 def main():  
     ap = argparse.ArgumentParser()  
     ap.add_argument('--scenario', default='all',  
-                    choices=['all', 'two_jtty', 'noise'])  
+                    choices=['all', 'two_jtty', 'cw_jtty', 'noise'])  
     ap.add_argument('--dur', type=float, default=30.0, help='длительность, с')  
     ap.add_argument('--snr', type=float, default=15.0,  
                     help='SNR каждого сигнала к общему шуму, дБ')  
@@ -46,6 +47,12 @@ def main():
     elif a.scenario == 'two_jtty':  
         mix += place(gj.synth(gj.message_frames('RU0AOG/B TEST'), 953.125), n)  
         mix += place(gj.synth(gj.message_frames('CQ CQ DE TEST'), 1500.0), n)  
+    elif a.scenario == 'cw_jtty':  
+        # два CW (разные частоты и скорости) + два JTTY  
+        mix += place(gc.synth('CQ CQ DE RU0AOG K', 600, 20), n)  
+        mix += place(gc.synth('CQ CQ DE UA1AAA K', 1200, 15), n)  
+        mix += place(gj.synth(gj.message_frames('RU0AOG/B TEST'), 953.125), n)  
+        mix += place(gj.synth(gj.message_frames('CQ CQ DE TEST'), 1800.0), n)  
     # noise — только шум  
   
     peak = np.max(np.abs(mix)) or 1.0  

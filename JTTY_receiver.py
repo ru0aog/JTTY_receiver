@@ -668,10 +668,10 @@ class DspWorker(threading.Thread):
                 # snr = last_snr последнего декодированного кадра        
                 for k, (f0, rec) in enumerate(          
                         self._scan_decoders.items()):          
-                    snr = getattr(rec[0], 'last_snr', None)          
-                    if snr is None:          
-                        snr = getattr(getattr(rec[0], 'dec', None),          
-                                      'last_snr', 0.0) or 0.0          
+                    snr = getattr(rec[0], 'last_snr', None)    
+                    if snr is None:    
+                        snr = getattr(getattr(rec[0], '_dec', None),    
+                                      'last_snr', 0.0) or 0.0      
                     lanes.append((-(1 + k), f0,          
                                   4 * config.JTTY_TONE_STEP, snr,          
                                   'JTTY', 'scan', rec[1][-60:]))          
