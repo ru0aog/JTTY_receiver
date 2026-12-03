@@ -105,10 +105,12 @@ class CwReport:
     freq_stability_hz: float = -1.0  # -1 = не измерено  
     freq_refine_status: str = ''     # CONVERGED/NO_DATA/UNSTABLE/...  
     freq_refine_iters: int = 0  
-    # keying  
-    n_pulses: int = 0  
-    n_gaps: int = 0  
-    n_valid_gaps: int = 0            # паузы в пределах gap_max_ms  
+    # keying    
+    n_pulses: int = 0    
+    n_gaps: int = 0    
+    n_valid_gaps: int = 0            # паузы в пределах gap_max_ms    
+    pulse_starts: list = field(default_factory=list)  # абс. индексы    
+                                     # начал ПОЛНЫХ ON-сегментов в iwave    
     duty: float = 0.0                # по всему окну (диагностика)  
     duty_complete: float = 0.0       # только полные сегменты  
     on_off_db: float = 0.0  
@@ -424,12 +426,13 @@ def count_keying(env, fs_env, cfg=DEF):
     """  
     env = np.asarray(env, dtype=np.float64)  
     n = len(env)  
-    out = dict(ok=False, on_ms=[], off_ms=[], on_ms_all=[],  
-               off_ms_all=[], n_pulses=0, n_gaps=0, n_valid_gaps=0,  
-               duty=0.0, duty_complete=0.0, on_off_db=0.0,  
-               agc_range_db=0.0, on_mask=np.zeros(n, bool),  
-               complete_on_mask=np.zeros(n, bool),  
-               complete_off_mask=np.zeros(n, bool))  
+    out = dict(ok=False, on_ms=[], off_ms=[], on_ms_all=[],    
+               off_ms_all=[], on_starts=[], n_pulses=0, n_gaps=0,    
+               n_valid_gaps=0,    
+               duty=0.0, duty_complete=0.0, on_off_db=0.0,    
+               agc_range_db=0.0, on_mask=np.zeros(n, bool),    
+               complete_on_mask=np.zeros(n, bool),    
+               complete_off_mask=np.zeros(n, bool))    
     if n < 8:  
         return out  
     lo = float(np.percentile(env, 20))  
@@ -470,13 +473,14 @@ def count_keying(env, fs_env, cfg=DEF):
         # внутренняя часть сегмента для амплитуды (без фронтов)  
         m = max(1, (b - a) // 4)  
         seg = env[a + m:b - m] if (b - a) > 2 * m else env[a:b]  
-        if st:  
-            on_all.append(dur)  
-            if complete:  
-                on_ms.append(dur)  
-                on_c_sum += b - a  
-                out['complete_on_mask'][a:b] = True  
-                a_on_vals.append(float(np.median(seg)))  
+        if st:    
+            on_all.append(dur)    
+            if complete:    
+                on_ms.append(dur)    
+                on_c_sum += b - a    
+                out['complete_on_mask'][a:b] = True    
+                a_on_vals.append(float(np.median(seg)))    
+                out['on_starts'].append(a)   # децимир. индекс начала    
         else:  
             off_all.append(dur)  
             if complete:  
@@ -1004,8 +1008,12 @@ def confirm_cw(iwave, fs, cand, cfg=DEF, stft=None):
     rep.n_valid_gaps = kr['n_valid_gaps']  
     rep.duty = kr['duty']  
     rep.duty_complete = kr['duty_complete']  
-    rep.on_off_db = kr['on_off_db']  
-    rep.agc_range_db = kr['agc_range_db']  
+    rep.on_off_db = kr['on_off_db']    
+    rep.agc_range_db = kr['agc_range_db']    
+    # абс. индексы начал ПОЛНЫХ импульсов в iwave — для подсчёта    
+    # новых keying-событий в cw_scan_proc (семантика MIN_HITS)    
+    _dec = (fs / fs_env) if fs_env > 0 else 1.0    
+    rep.pulse_starts = [int(round(s * _dec)) for s in kr['on_starts']]    
     # диагностический FSK до keying-гейтов  
     fr = None  
     if cfg.get('diag_fsk'):  

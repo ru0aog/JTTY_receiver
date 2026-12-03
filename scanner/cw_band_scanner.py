@@ -1,6 +1,12 @@
 # scanner/cw_band_scanner.py — фасад над scanner/cw_scan_proc.py.  
 # Spawn-процесс: вся NumPy-нагрузка вне GIL DSP/UI.  
 # Потоков внутри нет: DSP-поток сам кладёт блоки в in_q и дренит res_q.  
+#  
+# Контракт жизненного цикла:  
+#   start() — однократно; повторный вызов без stop() -> RuntimeError.  
+#   stop()  — идемпотентен; безопасен до start() и при повторном вызове.  
+#   После stop() объект не переиспользуется — создавайте новый.  
+#  
 #   in_q  <- {'type':'block', 't_abs': int64, 'iwave': int16}  
 #   res_q -> ('scan_result', confirmed, visible, last_hit_abs)  
 #            ('metric', {...})  
@@ -14,43 +20,47 @@ from scanner.cw_scan_proc import scan_proc_main
 _SCAN_CFG_KEYS = ('FS', 'CW_SCAN_HISTORY_S', 'CW_SCAN_INTERVAL_S',  
                   'CW_SCAN_WIN_S', 'CW_SCAN_FMIN', 'CW_SCAN_FMAX',  
                   'CW_SCAN_THR_DB', 'CW_SCAN_MIN_HITS',  
-                  'CW_SCAN_LOST_S', 'CW_SCAN_HITS_KEEP_S',  
-                  'CW_SCAN_DEDUP_DF', 'CW_SCAN_HIT_GAP_S')  
+                  'CW_SCAN_DEDUP_DF', 'CW_SCAN_DEDUP_DT',  
+                  'CW_SCAN_MAX_CANDIDATES', 'CW_SCAN_MAX_BW_HZ',  
+                  'CW_SCAN_MIN_ON_OFF_DB', 'CW_SCAN_DIAG_FSK')  
   
   
 class CwBandScanner:  
-    """Управляет жизненным циклом процесса CW-сканера.  
-    in_q — сюда DSP кладёт аудиоблоки (put_nowait, Full -> дроп).  
-    res_q — отсюда DSP забирает результаты (get_nowait)."""  
+    """Управление жизненным циклом CW scan-процесса."""  
   
     def __init__(self):  
-        ctx = mp.get_context('spawn')  
-        self.in_q = ctx.Queue(  
-            maxsize=getattr(config, 'CW_SCAN_IN_Q_SIZE', 4))  
-        self.res_q = ctx.Queue()  
-        cfg = {k: getattr(config, k) for k in _SCAN_CFG_KEYS  
-               if hasattr(config, k)}  
-        cfg['CW_SCAN_NFFT'] = getattr(config, 'CW_SCAN_NFFT', 4096)  
-        cfg['CW_SCAN_DIAG_FSK'] = getattr(  
-            config, 'CW_SCAN_DIAG_FSK', False)  
-        self._proc = ctx.Process(target=scan_proc_main,  
-                                 args=(self.in_q, self.res_q, cfg),  
-                                 daemon=True, name='cw-scan-proc')  
+        self.in_q = mp.Queue(maxsize=64)  
+        self.res_q = mp.Queue(maxsize=16)  
+        self._proc = None  
+        self._started = False  
+        self._stopped = False  
   
     def start(self):  
+        """Запуск процесса. Однократно; повтор -> RuntimeError."""  
+        if self._started:  
+            raise RuntimeError('CwBandScanner already started')  
+        cfg = {k: getattr(config, k) for k in _SCAN_CFG_KEYS  
+               if hasattr(config, k)}  
+        self._proc = mp.Process(target=scan_proc_main,  
+                                args=(self.in_q, self.res_q, cfg),  
+                                daemon=True, name='cw_scan')  
         self._proc.start()  
-  
-    def is_alive(self):  
-        return self._proc.is_alive()  
+        self._started = True  
   
     def stop(self):  
-        """Полный shutdown: poison pill -> join -> terminate -> закрытие  
-        mp-очередей. Идемпотентен."""  
+        """Poison pill + join + terminate. Безопасен при заполненной  
+        in_q (освобождает слот под pill) и при повторном вызове.  
+        Идемпотентен."""  
+        if self._stopped:  
+            return  
+        self._stopped = True  
+        if self._proc is None:  
+            return  
         try:  
             self.in_q.put_nowait(None)          # poison pill  
         except queue.Full:  
             try:  
-                self.in_q.get_nowait()  
+                self.in_q.get_nowait()          # освободить слот  
                 self.in_q.put_nowait(None)  
             except Exception:  
                 pass  
@@ -68,4 +78,5 @@ class CwBandScanner:
                 pass  
   
     def join(self, timeout=None):  
-        self._proc.join(timeout=timeout) 
+        if self._proc is not None:  
+            self._proc.join(timeout=timeout)
