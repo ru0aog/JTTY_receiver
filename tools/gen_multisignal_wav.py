@@ -48,11 +48,13 @@ def main():
         mix += place(gj.synth(gj.message_frames('RU0AOG/B TEST'), 953.125), n)  
         mix += place(gj.synth(gj.message_frames('CQ CQ DE TEST'), 1500.0), n)  
     elif a.scenario == 'cw_jtty':  
-        # два CW (разные частоты и скорости) + два JTTY  
-        mix += place(gc.synth('CQ CQ DE RU0AOG K', 600, 20), n)  
-        mix += place(gc.synth('CQ CQ DE UA1AAA K', 1200, 15), n)  
-        mix += place(gj.synth(gj.message_frames('RU0AOG/B TEST'), 953.125), n)  
-        mix += place(gj.synth(gj.message_frames('CQ CQ DE TEST'), 1800.0), n)  
+        # два CW (разные частоты и скорости) + два JTTY;  
+        # tile — сигналы повторяются на всю длительность файла  
+        reps = max(1, int(a.dur / 15) + 1)   # ~15 с на одну CW-фразу  
+        mix += place(np.tile(gc.synth('CQ CQ DE RU0AOG K', 600, 20), reps), n)  
+        mix += place(np.tile(gc.synth('CQ CQ DE UA1AAA K', 1200, 15), reps), n)  
+        mix += place(np.tile(gj.synth(gj.message_frames('RU0AOG/B TEST'), 953.125), reps), n)  
+        mix += place(np.tile(gj.synth(gj.message_frames('CQ CQ DE TEST'), 1800.0), reps), n)  
     # noise — только шум  
   
     peak = np.max(np.abs(mix)) or 1.0  
