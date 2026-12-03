@@ -186,7 +186,7 @@ SCAN_FMIN        = 100.0       # полоса поиска, Гц
 SCAN_FMAX        = 2900.0    
 SCAN_THR_DB      = 8.0         # пик над медианой шума, дБ    
 SCAN_MIN_HITS    = 3           # hits на решётке 2.496 с для CONFIRMED    
-SCAN_MAX_PEAKS   = 8           # cap кандидатов на чанк (как в offline)    
+SCAN_MAX_PEAKS   = 12          # cap кандидатов на чанк (как в offline)    
 SCAN_LOST_S       = 45.0       # пауза hits на частоте до закрытия декодера  
                              # (только если другие частоты активны)  
 # SCAN_RECREATE_S удалён — пересоздание после close разрешено сразу  
