@@ -97,9 +97,13 @@ class DspWorker(threading.Thread):
             self._band_scanner = JttyBandScanner()   # in_q/res_q внутри    
             self._band_scanner.start()    
         # CW band-сканер: f0 -> [dec, text, last_seen_s]    
-        self._cw_scanner = None    
-        self._cw_decoders = {}    
-        self._cw_last_hit = {}         # f -> last_activity (abs samples)    
+        self._cw_scanner = None      
+        self._cw_decoders = {}      
+        self._cw_last_hit = {}         # f -> last_activity (abs samples)      
+        self._cw_suppress = {}         # f -> expiry_s: грейс suppression        
+                                       # после CW_DECODE_CLOSE        
+        self._cw_ghosts = {}           # f0 -> [text, expiry_s]: lane        
+                                       # «догорает» после CW_DECODE_CLOSE        
         if getattr(config, 'CW_BAND_SCAN', False) and \
                 not getattr(config, 'FIXED_MODE', False):    
             from scanner.cw_band_scanner import CwBandScanner    
@@ -188,8 +192,10 @@ class DspWorker(threading.Thread):
             # новый процесс — пустой suppressed; CW-декодеры ниже    
             # очищаются, так что список пуст, но отправляем для    
             # консистентности контракта    
-            self._band_scanner.set_suppressed([])    
-        self._cw_decoders.clear()       # CwDecoder без close() — просто дроп    
+            self._band_scanner.set_suppressed([])      
+        self._cw_suppress.clear()        
+        self._cw_ghosts.clear()        
+        self._cw_decoders.clear()       # CwDecoder без close() — просто дроп        
         self._cw_last_hit.clear()      
         if self._cw_scanner is not None:    
             self._cw_scanner.stop()    
@@ -222,6 +228,18 @@ class DspWorker(threading.Thread):
         # та же шкала, что у heartbeat: sample_start/FS (обновляется в цикле)      
         self._scan_decoders[f0] = [dec, '', getattr(self, '_now_s', 0.0), 0.0]      
         logger.emit("JTTY_MANUAL_DECODE_START", f0=round(f0, 2))      
+
+    def _push_cw_suppression(self):  
+        """Отправить в JTTY-сканер список подавленных частот:  
+        живые CW-декодеры + частоты в грейс-периоде после close."""  
+        if self._band_scanner is None:  
+            return  
+        now = time.time()  
+        # вычистить истёкшие грейс-записи  
+        self._cw_suppress = {f: exp for f, exp in self._cw_suppress.items()  
+                             if now < exp}  
+        freqs = list(self._cw_decoders.keys()) + list(self._cw_suppress.keys())  
+        self._band_scanner.set_suppressed(freqs)  
 
     def run(self):  
         import traceback  
@@ -554,15 +572,20 @@ class DspWorker(threading.Thread):
                                             f=round(f_c, 1),  
                                             reason='decoder_budget')  
                                 continue  
-                            dec = CwDecoder(f_c)    
-                            self._cw_decoders[f_c] = [dec, '', now_s]    
-                            logger.emit("CW_DECODE_START",    
-                                        f=round(f_c, 2), q=round(q, 3))    
-                            # suppression: JTTY-сканер не трекает hits    
-                            # в полосе ±100 Гц вокруг CW-несущей    
-                            if self._band_scanner is not None:    
-                                self._band_scanner.set_suppressed(    
-                                    self._cw_decoders.keys())    
+                            dec = CwDecoder(f_c)      
+                            self._cw_decoders[f_c] = [dec, '', now_s]      
+                            logger.emit("CW_DECODE_START",      
+                                        f=round(f_c, 2), q=round(q, 3))      
+                            # suppression: JTTY-сканер не трекает hits      
+                            # в полосе ±100 Гц вокруг CW-несущей;      
+                            # частота уходит из грейса — её покрывает      
+                            # живой декодер      
+                            self._cw_suppress.pop(f_c, None)        
+                            self._push_cw_suppression()        
+                            # сигнал вернулся — ghost не нужен        
+                            for gf in [g for g in self._cw_ghosts        
+                                       if abs(g - f_c) < 20.0]:        
+                                del self._cw_ghosts[gf]        
   
                 # кормление сканерных декодеров + heartbeat + close      
                 for f0, rec in list(self._scan_decoders.items()):      
@@ -607,37 +630,52 @@ class DspWorker(threading.Thread):
                     any_hit = max(self._cw_last_hit.values(), default=0.0)    
                     if (now_s - rec[2] > cw_lost_s      
                             and now_s - any_hit < cw_lost_s):      
-                        del self._cw_decoders[f0]      
-                        logger.emit("CW_DECODE_CLOSE",      
-                                    f0=round(f0, 2), reason='lost')      
-                        # частота освободилась — JTTY-сканер снова      
-                        # может подтверждать сигналы в этой полосе      
-                        if self._band_scanner is not None:    
-                            self._band_scanner.set_suppressed(    
-                                self._cw_decoders.keys())    
+                        del self._cw_decoders[f0]          
+                        logger.emit("CW_DECODE_CLOSE",          
+                                    f0=round(f0, 2), reason='lost')          
+                        # ghost-lane: полоса остаётся в UI ещё        
+                        # CW_GHOST_S с замороженным текстом        
+                        self._cw_ghosts[f0] = [        
+                            rec[1],        
+                            now_s + getattr(config, 'CW_GHOST_S', 60.0)]        
+                        # грейс-период: частота остаётся подавленной      
+                        # ещё ~30 с — JTTY-сканер не подтверждает      
+                        # «хвост» умершего CW-сигнала      
+                        self._cw_suppress[f0] = time.time() + getattr(      
+                            config, 'CW_SUPPRESS_GRACE_S', 30.0)      
+                        self._push_cw_suppression()      
   
                 lanes = [(t.id, t.peak_hz, t.bandwidth_hz, t.snr_db,      
                           t.mode or '?', t.state, t.text[-60:])    
                          for t in tracks[:config.MAX_LANES]]    
                 # сканерные декодеры — псевдо-треки с отрицательным id    
-                for k, (f0, rec) in enumerate(    
-                        self._scan_decoders.items()):    
-                    lanes.append((-(k + 1), f0, 94.0, 0.0,    
-                                  'JTTY', 'scan', rec[1][-60:]))    
-                for k, (f0, rec) in enumerate(    
-                        self._cw_decoders.items()):    
-                    lanes.append((-(100 + k), f0, 30.0, 0.0,    
-                                  'CW', 'scan', rec[1][-60:]))    
-                self._emit("frame", spectrum=sp,      
-                           tracks=lanes[:config.MAX_LANES])      
+                for k, (f0, rec) in enumerate(      
+                        self._cw_decoders.items()):      
+                    lanes.append((-(100 + k), f0, 30.0, 0.0,      
+                                  'CW', 'scan', rec[1][-60:]))      
+                # ghost-lanes: закрытые CW-декодеры «догорают» —        
+                # полоса и последний текст видны ещё CW_GHOST_S        
+                for k, (f0, (txt, exp)) in enumerate(        
+                        list(self._cw_ghosts.items())):        
+                    if now_s >= exp:        
+                        del self._cw_ghosts[f0]        
+                        continue        
+                    lanes.append((-(200 + k), f0, 30.0, 0.0,        
+                                  'CW', 'lost', txt[-60:]))        
+                self._emit("frame", spectrum=sp,        
+                           tracks=lanes[:config.MAX_LANES])        
                 # --- диагностика производительности ---    
                 blk_ms = (time.monotonic() - t_blk0) * 1000    
                 if blk_ms > 50:                  # блок 64 мс — >50 мс плохо    
                     logger.emit("DSP_SLOW", level="WARNING",    
                                 ms=round(blk_ms, 1))    
-                self._qsize_t = getattr(self, '_qsize_t', 0.0)      
-                if now_s - self._qsize_t > 5.0:  # раз в 5 с      
-                    self._qsize_t = now_s      
+                self._qsize_t = getattr(self, '_qsize_t', 0.0)        
+                if now_s - self._qsize_t > 5.0:  # раз в 5 с        
+                    self._qsize_t = now_s        
+                    # истёкшие грейс-записи suppression — переотправить      
+                    if any(time.time() >= exp      
+                           for exp in self._cw_suppress.values()):      
+                        self._push_cw_suppression()      
                     for f0, rec in self._scan_decoders.items():      
                         q = getattr(rec[0], '_in_q', None)      
                         if q is not None:      
@@ -686,11 +724,12 @@ class WaterfallUI:
                   command=self.on_open_wav).pack(side='left', padx=4)    
   
         # --- спектроскоп (линия текущего спектра) ---  
-        self.spec_h = 80  
+        self.spec_h = 160  
         self.spec_cv = tk.Canvas(self.root, width=config.WF_W,    
                                  height=self.spec_h, bg='black')    
         self.spec_cv.pack()    
-        self.spec_cv.bind('<Button-1>', self.on_spec_click)    
+        self.spec_cv.bind('<Button-1>', self.on_spec_click)
+        self._spec_hold = None   # per-bin peak-hold для послесвечения
         for f in range(500, config.BAND_HI, 500):   # частотная сетка  
             x = (f - config.BAND_LO) / (config.BAND_HI - config.BAND_LO) * config.WF_W  
             self.spec_cv.create_line(x, 0, x, self.spec_h, fill='#333333')  
@@ -779,13 +818,28 @@ class WaterfallUI:
             return  
         floor = self.floor_var.get()  
         rng = self.range_var.get()  
-        v = np.clip((band - floor) / rng, 0, 1)  
-        xs = np.linspace(0, config.WF_W, len(v))  
-        ys = self.spec_h - v * (self.spec_h - 4)  
-        pts = np.empty(len(v) * 2)  
-        pts[0::2], pts[1::2] = xs, ys  
-        self.spec_cv.delete('trace')  
-        self.spec_cv.create_line(*pts.tolist(), fill='lime', tags='trace')  
+        v = np.clip((band - floor) / rng, 0, 1)    
+        xs = np.linspace(0, config.WF_W, len(v))    
+  
+        # --- послесвечение: per-bin max с затуханием ~1.5 дБ/кадр ---    
+        # (как в af_panel.py RP2040_audio_dsp: тёмно-зелёная линия ПОД живой)    
+        decay_db = getattr(config, 'SPEC_HOLD_DECAY_DB', 1.5)    
+        if self._spec_hold is None or len(self._spec_hold) != len(band):    
+            self._spec_hold = np.full(len(band), floor)    
+        self._spec_hold = np.maximum(band, self._spec_hold - decay_db)    
+        vh = np.clip((self._spec_hold - floor) / rng, 0, 1)    
+        ys_h = self.spec_h - vh * (self.spec_h - 4)    
+        pts_h = np.empty(len(vh) * 2)    
+        pts_h[0::2], pts_h[1::2] = xs, ys_h    
+  
+        ys = self.spec_h - v * (self.spec_h - 4)    
+        pts = np.empty(len(v) * 2)    
+        pts[0::2], pts[1::2] = xs, ys    
+        self.spec_cv.delete('trace')    
+        self.spec_cv.create_line(*pts_h.tolist(), fill='#0a5a0a',    
+                                 tags='trace')          # послесвечение    
+        self.spec_cv.create_line(*pts.tolist(), fill='lime',    
+                                 tags='trace')          # живая линия поверх    
   
         # --- два сильнейших пика: частоты текстом + метки ---  
         bin_hz = config.FS / config.FFT_N  
