@@ -915,11 +915,8 @@ def main():
                                   args.exc_traceback)  
     threading.excepthook = _thread_hook  
   
-    # диагностика зависаний: дамп всех потоков через 60 с  
-    import faulthandler    
-    # дамп стеков каждые 60 с при зависании; exit не нужен —    
-    # иначе программа умирает через минуту после старта    
-    faulthandler.dump_traceback_later(60.0, repeat=True)    
+    # faulthandler отключён — при подозрении на зависание включать    
+    # вручную: faulthandler.dump_traceback_later(60.0)     
   
     ui_q = queue.Queue(maxsize=config.UI_QUEUE_SIZE)      
     src = AudioSource(wav=args.wav, device=args.device)      
