@@ -1,4 +1,6 @@
 numpy  
+scipy  
+numba  
 sounddevice  
 soundfile  
 pyinstaller; sys_platform == 'win32'  
