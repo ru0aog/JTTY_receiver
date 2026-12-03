@@ -282,8 +282,8 @@ def freq_stability(z_dec, fs_env, on_mask, env, cfg=DEF):
     if np.count_nonzero(pair_mask) < cfg['stab_min_pairs']:  
         return None, None  
     # независимые фрагменты — старты эродированной маски  
-    starts = np.count_nonzero(er & ~np.roll(er, 1))  
-    n_segs = int(starts)  
+    prev = np.concatenate([[False], er[:-1]])   # без wraparound    
+    n_segs = int(np.count_nonzero(er & ~prev))    
     # минимальная амплитуда — 20% медианы ON  
     a_on = env[er]  
     if len(a_on) == 0:  
@@ -347,30 +347,34 @@ def refine_frequency(iwave, fs, f_centroid, cfg=DEF):
             env, z_dec, fs_env = envelope_at(iwave, fs, f, cfg)  
             thr = np.percentile(env, 60)  
             on_mask = env > thr  
-            off2, stab2 = freq_stability(z_dec, fs_env, on_mask, env,  
-                                         cfg)  
-            if off2 is not None:  
-                offset = off2  
-                stab = stab2  
-            break  
+            off2, stab2 = freq_stability(z_dec, fs_env, on_mask, env,    
+                                         cfg)    
+            if off2 is not None:    
+                offset = off2    
+                stab = stab2    
+            else:    
+                offset = None   # нет измерения на финальной частоте    
+                stab = None    
+            break    
         f = f_new  
         offset = off  
-        status = 'MAX_ITER'  
-    else:  
-        pass  
+        status = 'MAX_ITER'    
     # если цикл завершился по исчерпанию итераций с обновлением f —  
     # заключительное измерение для согласованной пары (f, offset)  
     if status == 'MAX_ITER':  
         env, z_dec, fs_env = envelope_at(iwave, fs, f, cfg)  
         thr = np.percentile(env, 60)  
         on_mask = env > thr  
-        off2, stab2 = freq_stability(z_dec, fs_env, on_mask, env, cfg)  
-        if off2 is not None:  
-            offset = off2  
-            stab = stab2  
-            if abs(off2) <= cfg['refine_tol_hz']:  
-                status = 'CONVERGED'  
-                converged = True  
+        off2, stab2 = freq_stability(z_dec, fs_env, on_mask, env, cfg)    
+        if off2 is not None:    
+            offset = off2    
+            stab = stab2    
+            if abs(off2) <= cfg['refine_tol_hz']:    
+                status = 'CONVERGED'    
+                converged = True    
+        else:    
+            offset = None    
+            stab = None    
     return f, offset, stab, it_done, converged, status  
   
   
@@ -898,7 +902,10 @@ def check_fsk_activity(iwave, fs, f_hz, cfg=DEF, stft=None):
         tested += 1    
         a_n = e_n[active]    
         a_o = e_o[active]    
-        if np.std(a_n) < 1e-12 or np.std(a_o) < 1e-12:    
+        # вариация должна быть заметной относительно уровня канала —    
+        # иначе корреляция/transfer считаются по шуму квантования    
+        if (np.std(a_n) < 0.05 * np.median(a_n)    
+                or np.std(a_o) < 0.05 * np.median(a_o)):    
             continue    
         # измеримость: энергия реально распределяется между позициями    
         # гипотезы — доля «остальных» тонов не на краях [0,1]    
@@ -1001,7 +1008,7 @@ def confirm_cw(iwave, fs, cand, cfg=DEF, stft=None):
     f, off, stab_hz, iters, converged, status = refine_frequency(  
         iwave, fs, cand.freq_hz, cfg)  
     rep.freq_hz = f  
-    rep.freq_offset_hz = off  
+    rep.freq_offset_hz = off if off is not None else 0.0    
     rep.freq_refine_iters = iters  
     rep.freq_refine_status = status  
     rep.freq_stability_hz = stab_hz if stab_hz is not None else -1.0  

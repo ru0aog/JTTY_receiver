@@ -61,9 +61,18 @@ def cw_scan_proc_main(in_q, out_q, cfg):
     lost_n = int(cfg['CW_SCAN_LOST_S'] * fs)  
     keep_n = int(cfg['CW_SCAN_HITS_KEEP_S'] * fs)    
     max_states = int(cfg.get('CW_SCAN_MAX_STATES', 64))    
-    nfft = cfg.get('CW_SCAN_NFFT', 4096)    
-    lib_cfg = dict(cw.DEF)    
-    lib_cfg.update(cfg.get('CW_LIB_CFG', {}))    
+    nfft = cfg.get('CW_SCAN_NFFT', 4096)      
+    # валидация до входа в цикл — ошибки конфигурации видны сразу    
+    if win_n <= 0 or hop_n <= 0:    
+        raise ValueError('CW scan: WIN_S/INTERVAL_S must be > 0')    
+    if not (0 < fmin < fmax <= fs / 2):    
+        raise ValueError('CW scan: need 0 < FMIN < FMAX <= FS/2')    
+    if min_hits < 1:    
+        raise ValueError('CW scan: MIN_HITS must be >= 1')    
+    if dedup_df <= 0 or dedup_dt <= 0:    
+        raise ValueError('CW scan: DEDUP_DF/DEDUP_DT must be > 0')    
+    lib_cfg = dict(cw.DEF)      
+    lib_cfg.update(cfg.get('CW_SCAN_LIB_CFG', {}))    
     # адаптер: CW_SCAN_* -> ключи ядра (если в DEF их нет)    
     _alias = {    
         'CW_SCAN_THR_DB': 'thr_db',    
@@ -73,17 +82,18 @@ def cw_scan_proc_main(in_q, out_q, cfg):
         'CW_SCAN_MIN_GAPS': 'min_gaps',    
         'CW_SCAN_DIAG_FSK': 'diag_fsk',    
     }    
-    for src, dst in _alias.items():    
-        if src in cfg and dst not in cfg.get('CW_LIB_CFG', {}):    
-            lib_cfg[dst] = cfg[src]    
+    for src, dst in _alias.items():      
+        if src in cfg and dst not in cfg.get('CW_SCAN_LIB_CFG', {}):      
+            lib_cfg[dst] = cfg[src]      
   
     ring = np.zeros(0, dtype=np.float64)  
     ring_start_abs = None      # абс. индекс ring[0]  
     ring_end_abs = None        # абс. индекс следующего отсчёта  
     since_scan = 0  
     # candidate_state: список словарей, жизненный цикл по last_activity  
-    cands = []  
-    last_hit_abs = 0  
+    cands = []    
+    last_hit_abs = 0    
+    state_limit_drops = 0    
   
     def _reset():  
         nonlocal ring, ring_start_abs, ring_end_abs, since_scan  
@@ -95,19 +105,18 @@ def cw_scan_proc_main(in_q, out_q, cfg):
         cands = []  
         last_hit_abs = 0  
   
-    def _cand_for(f):  
-        """Ближайший кандидат в пределах 2*dedup_df, иначе новый."""  
-        if cands:  
-            best = min(cands, key=lambda c: abs(f - c['freq']))  
-            if abs(f - best['freq']) <= dedup_df * 2.0:  
-                return best  
+    def _cand_for(f):    
+        """Ближайший кандидат в пределах 2*dedup_df, иначе новый."""    
+        nonlocal state_limit_drops    
+        if cands:    
+            best = min(cands, key=lambda c: abs(f - c['freq']))    
+            if abs(f - best['freq']) <= dedup_df * 2.0:    
+                return best    
         if len(cands) >= max_states:    
-            # вытесняем самого старого неподтверждённого;    
-            # confirmed не трогаем    
             stale = [c for c in cands if not c['confirmed']]    
+            state_limit_drops += 1    
             if stale:    
-                cands.remove(min(stale,    
-                                 key=lambda c: c['last_seen']))    
+                cands.remove(min(stale, key=lambda c: c['last_seen']))    
             else:    
                 return None    
         c = {'freq': f, 'first_seen': 0, 'last_seen': 0,    
@@ -252,9 +261,10 @@ def cw_scan_proc_main(in_q, out_q, cfg):
             _try_put(out_q,  
                      ('scan_result', confirmed, visible, last_hit_abs),  
                      drop_oldest=True)  
-            _try_put(out_q, ('metric', {  
-                'cand': len(peaks),  
-                'tracked': len(cands),  
-                'confirmed': len(confirmed)}))  
+            _try_put(out_q, ('metric', {    
+                'cand': len(peaks),    
+                'tracked': len(cands),    
+                'confirmed': len(confirmed),    
+                'state_drops': state_limit_drops}))    
         except Exception as e:  
             _try_put(out_q, ('error', f'cw_scan_proc: {e}'))

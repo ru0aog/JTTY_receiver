@@ -11,11 +11,13 @@
 #   res_q -> ('scan_result', confirmed, visible, last_hit_abs)  
 #            ('metric', {...})  
 #            ('error', repr_str)  
-import multiprocessing as mp  
-import queue  
-  
-import config  
+import multiprocessing as mp    
+import queue    
+    
+import config    
 from scanner.cw_scan_proc import cw_scan_proc_main    
+    
+_CTX = mp.get_context('spawn')    
   
 _SCAN_CFG_KEYS = ('FS', 'CW_SCAN_HISTORY_S', 'CW_SCAN_INTERVAL_S',    
                   'CW_SCAN_WIN_S', 'CW_SCAN_FMIN', 'CW_SCAN_FMAX',    
@@ -27,28 +29,47 @@ _SCAN_CFG_KEYS = ('FS', 'CW_SCAN_HISTORY_S', 'CW_SCAN_INTERVAL_S',
                   'CW_SCAN_RING_S', 'CW_SCAN_GAP_S',    
                   'CW_SCAN_LIB_CFG', 'CW_SCAN_STFT_NFFT',      
                   'CW_SCAN_STFT_HOP', 'CW_SCAN_MAX_STATES')      
-  
-  
+
+def _validate_cfg(cfg):    
+    """Проверка параметров до spawn — понятная ошибка в DSP-процессе,    
+    а не невнятный traceback внутри worker."""    
+    fs = cfg.get('FS', 16000)    
+    if fs <= 0:    
+        raise ValueError(f'CW scan: FS must be > 0, got {fs}')    
+    fmin = cfg.get('CW_SCAN_FMIN', 300)    
+    fmax = cfg.get('CW_SCAN_FMAX', 3000)    
+    if not (0 <= fmin < fmax <= fs / 2):    
+        raise ValueError(    
+            f'CW scan: need 0 <= FMIN({fmin}) < FMAX({fmax}) <= FS/2({fs/2})')    
+    win_s = cfg.get('CW_SCAN_WIN_S', 8.0)    
+    interval_s = cfg.get('CW_SCAN_INTERVAL_S', 2.0)    
+    if win_s <= 0 or interval_s <= 0:    
+        raise ValueError(    
+            f'CW scan: WIN_S({win_s}) and INTERVAL_S({interval_s}) must be > 0')    
+    if cfg.get('CW_SCAN_MIN_HITS', 2) < 1:    
+        raise ValueError('CW scan: MIN_HITS must be >= 1')      
+
 class CwBandScanner:  
     """Управление жизненным циклом CW scan-процесса."""  
   
-    def __init__(self):  
-        self.in_q = mp.Queue(maxsize=64)  
-        self.res_q = mp.Queue(maxsize=16)  
-        self._proc = None  
-        self._started = False  
-        self._stopped = False  
+    def __init__(self):    
+        self.in_q = _CTX.Queue(maxsize=64)    
+        self.res_q = _CTX.Queue(maxsize=16)    
+        self._proc = None    
+        self._started = False    
+        self._stopped = False    
   
     def start(self):    
         """Запуск процесса. Однократно; повтор -> RuntimeError.    
         Вызов после stop() запрещён — объект не переиспользуется."""    
-        if self._started or self._stopped:    
-            raise RuntimeError('CwBandScanner already started/stopped')    
-        cfg = {k: getattr(config, k) for k in _SCAN_CFG_KEYS  
-               if hasattr(config, k)}  
-        self._proc = mp.Process(target=cw_scan_proc_main,    
-                                args=(self.in_q, self.res_q, cfg),  
-                                daemon=True, name='cw_scan')  
+        if self._started or self._stopped:      
+            raise RuntimeError('CwBandScanner already started/stopped')      
+        cfg = {k: getattr(config, k) for k in _SCAN_CFG_KEYS    
+               if hasattr(config, k)}    
+        _validate_cfg(cfg)    
+        self._proc = _CTX.Process(target=cw_scan_proc_main,    
+                                  args=(self.in_q, self.res_q, cfg),    
+                                  daemon=True, name='cw_scan')    
         self._proc.start()  
         self._started = True  
   
