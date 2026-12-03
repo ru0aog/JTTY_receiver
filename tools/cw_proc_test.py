@@ -158,9 +158,9 @@ def test_cw20(verbose):
     conf, vis, err, _, events = run_worker(x, verbose=verbose)  
     # первое подтверждение 800 Гц: hit_count >= MIN_HITS и  
     # старты импульсов различны (дедуп по абс. индексам)  
-    first = next(  
-        (c for t, k, (cc, v) in events if k == 'scan'  
-         for c in cc if abs(c[0] - 800.0) < 10.0), None)  
+    first = next(    
+        (c for t, k, p in events if k == 'scan'    
+         for c in p[0] if abs(c[0] - 800.0) < 10.0), None)    
     ok = (not err and first is not None  
           and first[3] >= CFG['CW_SCAN_MIN_HITS']  
           and len(set(first[4])) >= CFG['CW_SCAN_MIN_HITS'])  
@@ -199,20 +199,24 @@ def test_cw_gap(verbose):
     gap_t = gap_block * BLOCK / FS          # момент разрыва, с    
     conf, vis, err, _, events = run_worker(    
         x, gap_at=gap_block, gap_n=2 * FS, verbose=verbose)    
-    # worker должен сообщить о сбросе  
-    gap_seen = any(k == 'metric' and p.get('event') == 'gap_reset'  
-                   for t, k, p in events)  
-    # до разрыва кандидат виден (keying-активность)  
-    seen_before = any(  
-        k == 'scan' and any(abs(f - 800.0) < 10.0 for f in v)  
-        for t, k, (c, v) in events)  
+    # worker должен сообщить о сбросе    
+    gap_idx = next(    
+        (i for i, (t, k, p) in enumerate(events)    
+         if k == 'metric' and p.get('event') == 'gap_reset'), None)    
+    gap_seen = gap_idx is not None    
+    # до разрыва кандидат виден (keying-активность) —    
+    # только события ДО gap_reset, иначе post-gap сканы    
+    # дадут ложноположительный seen_before    
+    seen_before = gap_seen and any(      
+        k == 'scan' and any(abs(f - 800.0) < 10.0 for f in p[1])      
+        for t, k, p in events[:gap_idx])      
     # первое подтверждение ПОСЛЕ разрыва: t_first на новой шкале  
     # и все hit_starts >= абс. индекса разрыва  
     gap_abs = gap_block * BLOCK + 2 * FS   # первый t_abs после gap  
-    post = [c for t, k, (cc, v) in events if k == 'scan'  
-            for c in cc  
-            if abs(c[0] - 800.0) < 10.0 and c[1] >= gap_t + 2.0  
-            and all(s >= gap_abs - BLOCK for s in c[4])]  
+    post = [c for t, k, p in events if k == 'scan'    
+            for c in p[0]    
+            if abs(c[0] - 800.0) < 10.0 and c[1] >= gap_t + 2.0    
+            and all(s >= gap_abs - BLOCK for s in c[4])]    
     ok = not err and gap_seen and seen_before and bool(post)  
     return ok, (f'post_gap_conf={post} gap_t={gap_t:.1f} '  
                 f'gap_reset={gap_seen} seen_before={seen_before}')  
