@@ -109,8 +109,13 @@ class CwReport:
     n_pulses: int = 0    
     n_gaps: int = 0    
     n_valid_gaps: int = 0            # паузы в пределах gap_max_ms    
-    pulse_starts: list = field(default_factory=list)  # абс. индексы    
-                                     # начал ПОЛНЫХ ON-сегментов в iwave    
+    # индексы в iwave (0 = начало окна), НЕ абсолютные индексы потока    
+    pulse_starts_samples: list = field(default_factory=list)    
+                                     # начала ПОЛНЫХ ON-сегментов    
+    valid_keying_starts: list = field(default_factory=list)    
+                                     # то же, только прошедшие    
+                                     # keying-гейты (для heartbeat    
+                                     # и MIN_HITS в cw_scan_proc)    
     duty: float = 0.0                # по всему окну (диагностика)  
     duty_complete: float = 0.0       # только полные сегменты  
     on_off_db: float = 0.0  
@@ -1010,10 +1015,11 @@ def confirm_cw(iwave, fs, cand, cfg=DEF, stft=None):
     rep.duty_complete = kr['duty_complete']  
     rep.on_off_db = kr['on_off_db']    
     rep.agc_range_db = kr['agc_range_db']    
-    # абс. индексы начал ПОЛНЫХ импульсов в iwave — для подсчёта    
-    # новых keying-событий в cw_scan_proc (семантика MIN_HITS)    
-    _dec = (fs / fs_env) if fs_env > 0 else 1.0    
-    rep.pulse_starts = [int(round(s * _dec)) for s in kr['on_starts']]    
+    # индексы начал ПОЛНЫХ импульсов в iwave (0 = начало окна) —    
+    # для подсчёта новых keying-событий в cw_scan_proc    
+    _dec = (fs / fs_env) if fs_env > 0 else 1.0      
+    rep.pulse_starts_samples = [int(round(s * _dec))    
+                                for s in kr['on_starts']]      
     # диагностический FSK до keying-гейтов  
     fr = None  
     if cfg.get('diag_fsk'):  
@@ -1032,15 +1038,24 @@ def confirm_cw(iwave, fs, cand, cfg=DEF, stft=None):
             or kr['n_valid_gaps'] < cfg['min_gaps']):    
         rep.reject_reason = 'INSUFFICIENT_KEYING'    
         return rep    
-    if kr['duty_complete'] > cfg['duty_max']:  
-        rep.reject_reason = 'NO_KEYING'  
-        return rep  
-    # морзе  
-    rep.dit_ms, rep.dit_confidence = estimate_dit(  
-        kr['on_ms'], kr['off_ms'], cfg)  
-    rep.morse_score = check_morse_timing(  
-        kr['on_ms'], kr['off_ms'], rep.dit_ms, cfg)  
-    rep.grid32_score = grid32_score(kr['on_ms'], kr['off_ms'])  
+    if kr['duty_complete'] > cfg['duty_max']:    
+        rep.reject_reason = 'NO_KEYING'    
+        return rep    
+    # старты импульсов, прошедших гейты длительности — heartbeat    
+    # и MIN_HITS считаются только по ним    
+    rep.valid_keying_starts = [    
+        int(round(s * _dec))    
+        for s, d in zip(kr['on_starts'], kr['on_ms'])    
+        if cfg['tone_min_ms'] <= d <= cfg['tone_max_ms']]    
+    # морзе    
+    # dit/morse — только по интервалам, прошедшим гейты длительности:    
+    # выбросы не должны искажать оценку темпа    
+    valid_gaps = [d for d in kr['off_ms'] if d <= cfg['gap_max_ms']]    
+    rep.dit_ms, rep.dit_confidence = estimate_dit(    
+        valid_tones, valid_gaps, cfg)    
+    rep.morse_score = check_morse_timing(    
+        valid_tones, valid_gaps, rep.dit_ms, cfg)    
+    rep.grid32_score = grid32_score(kr['on_ms'], kr['off_ms'])    
     # анти-FSK (если ещё не посчитан в diag-режиме)  
     if fr is None:  
         fr = check_fsk_activity(iwave, fs, f, cfg, stft=stft)  

@@ -47,16 +47,31 @@ def cw_scan_proc_main(in_q, out_q, cfg):
     fs = int(cfg.get('FS', 16000))  
     win_n = int(cfg['CW_SCAN_WIN_S'] * fs)  
     hop_n = int(cfg['CW_SCAN_INTERVAL_S'] * fs)  
-    ring_keep = int(cfg.get('CW_SCAN_RING_S', 12.0) * fs)  
+    ring_keep = int(cfg.get('CW_SCAN_RING_S', 12.0) * fs)    
+    if ring_keep < win_n:    
+        ring_keep = win_n + hop_n   # минимум: окно + один интервал    
     fmin = cfg['CW_SCAN_FMIN']  
     fmax = cfg['CW_SCAN_FMAX']  
-    dedup_df = cfg['CW_SCAN_DEDUP_DF']  
+    dedup_df = cfg['CW_SCAN_DEDUP_DF']    
+    dedup_dt = int(cfg.get('CW_SCAN_DEDUP_DT', 0.020) * fs)  # 20 мс    
     min_hits = cfg['CW_SCAN_MIN_HITS']  
     lost_n = int(cfg['CW_SCAN_LOST_S'] * fs)  
     keep_n = int(cfg['CW_SCAN_HITS_KEEP_S'] * fs)  
     nfft = cfg.get('CW_SCAN_NFFT', 4096)  
-    lib_cfg = dict(cw.DEF)  
-    lib_cfg.update(cfg.get('CW_LIB_CFG', {}))  
+    lib_cfg = dict(cw.DEF)    
+    lib_cfg.update(cfg.get('CW_LIB_CFG', {}))    
+    # адаптер: CW_SCAN_* -> ключи ядра (если в DEF их нет)    
+    _alias = {    
+        'CW_SCAN_THR_DB': 'thr_db',    
+        'CW_SCAN_MAX_BW_HZ': 'max_bw_hz',    
+        'CW_SCAN_MAX_CANDS': 'max_candidates',    
+        'CW_SCAN_MIN_PULSES': 'min_pulses',    
+        'CW_SCAN_MIN_GAPS': 'min_gaps',    
+        'CW_SCAN_DIAG_FSK': 'diag_fsk',    
+    }    
+    for src, dst in _alias.items():    
+        if src in cfg and dst not in cfg.get('CW_LIB_CFG', {}):    
+            lib_cfg[dst] = cfg[src]    
   
     ring = np.zeros(0, dtype=np.float64)  
     ring_start_abs = None      # абс. индекс ring[0]  
@@ -103,9 +118,11 @@ def cw_scan_proc_main(in_q, out_q, cfg):
             t_abs = item['t_abs']  
             if not isinstance(t_abs, (int, np.integer)) or t_abs < 0:  
                 raise ValueError('bad t_abs')  
-            iwave = np.asarray(iwave)  
-            if iwave.ndim != 1 or iwave.size == 0:  
-                raise ValueError('bad iwave')  
+            iwave = np.asarray(iwave)    
+            if iwave.ndim != 1 or iwave.size == 0:    
+                raise ValueError('bad iwave')    
+            if iwave.dtype != np.int16:    
+                raise ValueError(f'bad iwave dtype {iwave.dtype}')    
             if iwave.size > 4 * fs:  
                 raise ValueError('iwave too large')  
             blk = iwave.astype(np.float64) / 32768.0  
@@ -130,9 +147,10 @@ def cw_scan_proc_main(in_q, out_q, cfg):
                 ring_start_abs += drop  
             since_scan += n  
   
-            if since_scan < hop_n or len(ring) < win_n:  
-                continue  
-            since_scan -= hop_n   # остаток сохраняем — нет дрейфа  
+            if since_scan < hop_n or len(ring) < win_n:    
+                continue    
+            # при отставании пропускаем целые интервалы — не копим    
+            since_scan %= hop_n    
   
             seg = ring[-win_n:]  
             seg_start_abs = ring_end_abs - win_n  
@@ -157,39 +175,49 @@ def cw_scan_proc_main(in_q, out_q, cfg):
                                                lib_cfg['stft_nfft'] // 4))  
   
             # --- обновление состояний кандидатов ---  
-            for pk in peaks:  
-                if pk.suppressed_reason:  
-                    continue  
-                f = pk.freq_hz + i0 * hzb  
-                c = _cand_for(f)  
-                c['last_seen'] = seg_end_abs  
-                rep = cw.confirm_cw(seg, fs, pk, lib_cfg, stft=stft)  
-                # heartbeat — только валидная keying-активность:  
-                # новые импульсы, а не любой n_pulses>0  
-                new_pulses = 0  
-                for ps in rep.pulse_starts:  
-                    ps_abs = seg_start_abs + ps  
-                    if ps_abs not in c['seen_pulses']:  
-                        c['seen_pulses'].add(ps_abs)  
-                        c['hits'].append(ps_abs)  
-                        new_pulses += 1  
-                if new_pulses:  
-                    c['last_activity'] = seg_end_abs  
-                    last_hit_abs = max(last_hit_abs,  
-                                       max(c['hits'][-new_pulses:]))  
-                if rep.confirmed:  
-                    c['q'] = max(c['q'], rep.quality_score)  
+            for pk in peaks:    
+                if pk.suppressed_reason:    
+                    continue    
+                f = pk.freq_hz + i0 * hzb    
+                c = _cand_for(f)    
+                c['last_seen'] = seg_end_abs    
+                # confirm_cw ждёт абсолютную частоту — копия кандидата    
+                cand = cw.Candidate(freq_hz=f, snr_db=pk.snr_db,    
+                                    bw_hz=pk.bw_hz)    
+                rep = cw.confirm_cw(seg, fs, cand, lib_cfg, stft=stft)    
+                # heartbeat — только импульсы, прошедшие keying-гейты    
+                # (valid_keying_starts), дедуп с допуском dedup_dt    
+                new_pulses = 0    
+                newest = 0    
+                for ps in rep.valid_keying_starts:    
+                    ps_abs = seg_start_abs + ps    
+                    if any(abs(ps_abs - s) <= dedup_dt    
+                           for s in c['seen_pulses']):    
+                        continue    
+                    c['seen_pulses'].add(ps_abs)    
+                    c['hits'].append(ps_abs)    
+                    newest = max(newest, ps_abs)    
+                    new_pulses += 1    
+                if new_pulses:    
+                    # heartbeat привязан к времени импульса, не окна    
+                    c['last_activity'] = newest    
+                    last_hit_abs = max(last_hit_abs, newest)    
+                if rep.confirmed:    
+                    c['q'] = max(c['q'], rep.quality_score)    
                     if not c['confirmed'] and \
-                            len(c['hits']) >= min_hits:  
-                        c['confirmed'] = True  
-                        c['t_first'] = c['hits'][0] / fs  
+                            len(c['hits']) >= min_hits:    
+                        c['confirmed'] = True    
+                        c['t_first'] = min(c['hits']) / fs    
   
             # --- жизненный цикл: видимость по last_activity ---  
             alive = []  
             for c in cands:  
-                c['hits'] = [h for h in c['hits']  
-                             if seg_end_abs - h <= keep_n]  
-                c['seen_pulses'] = set(c['hits'])  
+                c['hits'] = [h for h in c['hits']    
+                             if seg_end_abs - h <= keep_n]    
+                # seen_pulses чистим по тому же окну, но не    
+                # пересоздаём из hits — там могут быть другие индексы    
+                c['seen_pulses'] = {s for s in c['seen_pulses']    
+                                    if seg_end_abs - s <= keep_n}    
                 if c['last_activity'] and \
                         seg_end_abs - c['last_activity'] <= lost_n:  
                     alive.append(c)  

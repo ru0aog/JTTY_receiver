@@ -15,14 +15,18 @@ import multiprocessing as mp
 import queue  
   
 import config  
-from scanner.cw_scan_proc import scan_proc_main  
+from scanner.cw_scan_proc import cw_scan_proc_main    
   
-_SCAN_CFG_KEYS = ('FS', 'CW_SCAN_HISTORY_S', 'CW_SCAN_INTERVAL_S',  
-                  'CW_SCAN_WIN_S', 'CW_SCAN_FMIN', 'CW_SCAN_FMAX',  
-                  'CW_SCAN_THR_DB', 'CW_SCAN_MIN_HITS',  
-                  'CW_SCAN_DEDUP_DF', 'CW_SCAN_DEDUP_DT',  
-                  'CW_SCAN_MAX_CANDIDATES', 'CW_SCAN_MAX_BW_HZ',  
-                  'CW_SCAN_MIN_ON_OFF_DB', 'CW_SCAN_DIAG_FSK')  
+_SCAN_CFG_KEYS = ('FS', 'CW_SCAN_HISTORY_S', 'CW_SCAN_INTERVAL_S',    
+                  'CW_SCAN_WIN_S', 'CW_SCAN_FMIN', 'CW_SCAN_FMAX',    
+                  'CW_SCAN_THR_DB', 'CW_SCAN_MIN_HITS',    
+                  'CW_SCAN_DEDUP_DF', 'CW_SCAN_DEDUP_DT',    
+                  'CW_SCAN_MAX_CANDIDATES', 'CW_SCAN_MAX_BW_HZ',    
+                  'CW_SCAN_MIN_ON_OFF_DB', 'CW_SCAN_DIAG_FSK',    
+                  'CW_SCAN_LOST_S', 'CW_SCAN_HITS_KEEP_S',    
+                  'CW_SCAN_RING_S', 'CW_SCAN_GAP_S',    
+                  'CW_SCAN_LIB_CFG', 'CW_SCAN_STFT_NFFT',    
+                  'CW_SCAN_STFT_HOP')    
   
   
 class CwBandScanner:  
@@ -41,7 +45,7 @@ class CwBandScanner:
             raise RuntimeError('CwBandScanner already started')  
         cfg = {k: getattr(config, k) for k in _SCAN_CFG_KEYS  
                if hasattr(config, k)}  
-        self._proc = mp.Process(target=scan_proc_main,  
+        self._proc = mp.Process(target=cw_scan_proc_main,    
                                 args=(self.in_q, self.res_q, cfg),  
                                 daemon=True, name='cw_scan')  
         self._proc.start()  
@@ -58,12 +62,17 @@ class CwBandScanner:
             return  
         try:  
             self.in_q.put_nowait(None)          # poison pill  
-        except queue.Full:  
-            try:  
-                self.in_q.get_nowait()          # освободить слот  
-                self.in_q.put_nowait(None)  
-            except Exception:  
-                pass  
+        except queue.Full:    
+            for _ in range(4):                # несколько попыток    
+                try:    
+                    self.in_q.get_nowait()    # освободить слот    
+                except Exception:    
+                    pass    
+                try:    
+                    self.in_q.put_nowait(None)    
+                    break    
+                except Exception:    
+                    pass    
         except Exception:  
             pass  
         self._proc.join(timeout=3.0)  
