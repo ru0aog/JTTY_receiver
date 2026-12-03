@@ -4,7 +4,10 @@ on:
   push:  
     tags: ['v*']  
   workflow_dispatch:  
-  
+ 
+permissions:  
+  contents: write    # нужно для attach файлов к релизу  
+
 jobs:  
   build:  
     runs-on: windows-latest  
