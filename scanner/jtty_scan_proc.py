@@ -18,10 +18,10 @@ import numpy as np
 from scipy.signal import resample_poly    
 from fractions import Fraction    
   
-from scanner.jtty_scan_lib import (FS_REF, FS6, DF2,  
-                                  ana64a, gen_syncwave,  
-                                  scan_chunk, confirm_periodic,  
-                                  _HAVE_NUMBA)  
+from scanner.jtty_scan_lib import (FS_REF, FS6, DF2, N13,    
+                                  ana64a, gen_syncwave,    
+                                  scan_chunk, confirm_periodic,    
+                                  _HAVE_NUMBA)    
   
   
 def _warmup(out_q):    
@@ -68,9 +68,12 @@ def scan_proc_main(in_q, out_q, cfg):
     hist_n = int(cfg['SCAN_HISTORY_S'] * FS_REF)      # кольцо @12k    
     hop_n  = int(cfg.get('SCAN_INTERVAL_S', 3.0) * FS_REF)    
     min_n  = int(cfg.get('SCAN_MIN_WIN_S', 4.0) * FS_REF)    
-    ring = np.zeros(0, dtype=np.int16)        # история @FS_REF    
-    ring_end_t = 0.0                          # abs-время конца ring, сек    
-    since_scan = 0                            # новых сэмплов @12k с прошлого скана    
+    ring = np.zeros(0, dtype=np.int16)        # история @FS_REF      
+    ring_end_t = 0.0                          # abs-время конца ring, сек      
+    since_scan = 0                            # новых сэмплов @12k с прошлого скана      
+    scanned_i0 = 0                            # граница сканирования в координатах      
+                                            # c0 @6k: сдвиги < scanned_i0 уже      
+                                            # обработаны прошлыми сканами      
     while True:      
         item = in_q.get()                     # блокирующе — CPU не жрём      
         if item is None:                      # poison pill      
@@ -91,9 +94,11 @@ def scan_proc_main(in_q, out_q, cfg):
             # детект разрыва: блок пришёл не вплотную к концу кольца      
             # (drop в DSP или старт потока) — кольцо не непрерывно,      
             # t0_abs соврёт. Сбрасываем историю и начинаем с этого блока.      
-            if ring.size and blk_t0 - ring_end_t > 0.05:      
-                ring = np.zeros(0, dtype=np.int16)      
-                since_scan = 0      
+            if ring.size and blk_t0 - ring_end_t > 0.05:        
+                ring = np.zeros(0, dtype=np.int16)        
+                since_scan = 0        
+                scanned_i0 = 0                # разрыв: история новая,      
+                                            # сканируем с нуля      
             # ресемплинг блока -> кольцо @FS_REF      
             x = resample_poly(iwave_in.astype(np.float64),        
                               frac.numerator, frac.denominator)        
@@ -120,9 +125,15 @@ def scan_proc_main(in_q, out_q, cfg):
             n_peaks = 0                          # сырых пиков из scan_chunk        
             # дальше без изменений: scan_chunk -> дедуп -> hits ->        
             # confirm_periodic -> heartbeat -> out_q (scan_result + metric)        
-            for _spk, i0, j, pk_db in scan_chunk(        
-                    c0, n6, csync, ja, jb, i0_step, thr_db,        
-                    max_peaks=max_peaks):        
+            # инкрементальный скан: обрабатываем только новый хвост окна.      
+            # i0_min = scanned_i0 - N13: overlap на один sync-интервал,      
+            # чтобы кандидат, начавшийся до границы, но ещё не уместившийся      
+            # целиком в прошлый скан, был пойман сейчас. Дедуп по (t,f)      
+            # отфильтрует повторные срабатывания в зоне overlap.      
+            i0_min = max(0, scanned_i0 - N13)      
+            for _spk, i0, j, pk_db in scan_chunk(          
+                    c0, n6, csync, ja, jb, i0_step, thr_db,          
+                    max_peaks=max_peaks, i0_min=i0_min):          
                 n_peaks += 1        
                 t = t0_abs + i0 / FS6         # абс. шкала — монотонная        
                 f = j * DF2      
@@ -149,7 +160,8 @@ def scan_proc_main(in_q, out_q, cfg):
                 hits.append((t, f, pk_db))      
                 dedup.setdefault((kt, kf), []).append((t, f))      
       
-            ms_detect = (time.monotonic() - t_det0) * 1000   # scan_chunk+дедуп        
+            scanned_i0 = n6                     # всё до конца окна обработано      
+            ms_detect = (time.monotonic() - t_det0) * 1000   # scan_chunk+дедуп          
             t_prune0 = time.monotonic()        
             cut = seg_end - keep_s        
             hits = [h for h in hits if h[0] > cut]      
