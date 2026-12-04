@@ -243,12 +243,32 @@ class DspWorker(threading.Thread):
                     getattr(config, 'CW_GHOST_S', 60.0)]      
             logger.emit("JTTY_SCAN_DECODE_CLOSE",      
                         f0=round(victim, 2), reason='evicted_by_manual')      
-        dec = JttyAsyncDecoder(f0)        
-        # та же шкала, что у heartbeat: sample_start/FS (обновляется в цикле);      
+        dec = JttyAsyncDecoder(f0)          
+        # backlog: клик по живому сигналу — декодер получает хвост      
+        # кольца и захватывает текущий кадр, а не ждёт следующий      
+        self._feed_backlog(dec, int(self._now_s * config.FS))      
+        # та же шкала, что у heartbeat: sample_start/FS (обновляется в цикле);        
         # rec[4]='manual' — защита от вытеснения другим кликом      
         self._scan_decoders[f0] = [dec, '',      
                                  getattr(self, '_now_s', 0.0), 0.0, 'manual']        
         logger.emit("JTTY_MANUAL_DECODE_START", f0=round(f0, 2))        
+
+    def _feed_backlog(self, dec, upto_abs):  
+        """Подать хвост ring-буфера в новый декодер: сигнал начался  
+        до старта декодера (скан + confirm занимают секунды), без  
+        backlog первый кадр всегда теряется.  
+        upto_abs — абсолютный индекс текущего блока (sample_start)."""  
+        back_s = getattr(config, 'SCAN_BACKLOG_S', 4.0)  
+        n = int(back_s * config.FS)  
+        start = max(0, int(upto_abs) - n)  
+        data = self.ring.read(start, int(upto_abs) - start)  
+        if data is None:  
+            logger.emit("JTTY_BACKLOG_MISS",  
+                        f0=round(getattr(dec, 'f0', 0.0), 1))  
+            return  
+        # кормим блоками по BLOCK — как живой поток  
+        for off in range(0, len(data), config.BLOCK):  
+            dec.process(data[off:off + config.BLOCK])  
 
     def _push_cw_suppression(self):  
         """Отправить в JTTY-сканер список подавленных частот:  
@@ -575,10 +595,15 @@ class DspWorker(threading.Thread):
                             # Асинхронная обёртка: process() O(1) в DSP,        
                             # декод в worker-потоке — декодеры не мешают        
                             # друг другу и не рвут текст на сильных сигналах    
-                            dec = JttyAsyncDecoder(f_med)          
-                            # сигнал вернулся: продолжаем текст из ghost  
-                            ghost = self._jtty_ghosts.pop(f_med, None)  
-                            old_txt = ghost[0] if ghost else ''  
+                            dec = JttyAsyncDecoder(f_med)            
+                            # backlog: сигнал начался до confirm —      
+                            # подаём хвост кольца, иначе первый кадр      
+                            # (а у одиночной посылки — единственный)      
+                            # теряется      
+                            self._feed_backlog(dec, blk.sample_start)      
+                            # сигнал вернулся: продолжаем текст из ghost    
+                            ghost = self._jtty_ghosts.pop(f_med, None)    
+                            old_txt = ghost[0] if ghost else ''    
                             kind = 'single' if n_hits < min_hits \
                                 else 'confirmed'    
                             self._scan_decoders[f_med] = [dec, old_txt,        

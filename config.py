@@ -207,6 +207,7 @@ SCAN_HITS_PER_F    = 8          # топ-N hits внутри частотной 
                               # >= SCAN_MIN_HITS с запасом — иначе cap  
                               # отрезает confirm_periodic материал  
 SCAN_HITS_FGROUP_HZ = 150.0     # ширина частотной группы для cap, Гц  
+SCAN_BACKLOG_S    = 4.0        # хвост ring-буфера новому JTTY-декодеру, с  
 
 # --- CW band-сканер (отдельный процесс) ---  
 CW_SCAN_HISTORY_S   = 12.0    # кольцо истории @FS  
