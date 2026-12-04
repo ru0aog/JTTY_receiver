@@ -214,6 +214,9 @@ def generate(args, fs=None):
                     drift=args.df, gap_s=args.gap, trail_s=args.trail,  
                     random_phase=args.random_phase, rng=rng_phase)  
         sig = add_noise(sig, args.snr, rng_noise)  
+        peak = float(np.max(np.abs(sig)))  
+        if peak > 0.98:                      # запас 0.02 до клиппинга  
+            sig = sig * (0.98 / peak)  
         nframes = len(msg) * args.repeat  
   
     stats = write_wav(args.out, sig, fs)  
