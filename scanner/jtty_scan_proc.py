@@ -212,11 +212,19 @@ def scan_proc_main(in_q, out_q, cfg):
             # терялся. Каждый hit — уже sync-корреляционный пик; даём        
             # ему шанс породить декодер, CRC — финальный арбитр.        
             # Приоритет у confirmed: singles добирают остаток бюджета.        
-            single_budget = max(0, cfg.get('MAX_JTTY_DECODERS', 4)        
-                                  - len(confirmed))        
-            single_min_pk = cfg.get('SCAN_SINGLE_MIN_PK', 25.0)        
-            single_cooldown = cfg.get('SCAN_SINGLE_COOLDOWN_S', 30.0)        
-            singles = []        
+            single_budget = max(0, cfg.get('MAX_JTTY_DECODERS', 4)          
+                                  - len(confirmed))          
+            single_min_pk = cfg.get('SCAN_SINGLE_MIN_PK', 25.0)          
+            single_cooldown = cfg.get('SCAN_SINGLE_COOLDOWN_S', 30.0)          
+            # veto по близости: hits-образы настоящего сигнала (боковые        
+            # пики sync-корреляции в ±~60-90 Гц от f0) порождали ложные        
+            # single-декодеры, которые жили на heartbeat и жгли CPU        
+            # (ms_sync ~10 мс/блок, _tried рос до десятков тысяч).        
+            # Single не стартует в пределах veto-зоны от confirmed        
+            # этого скана и от уже выданных singles.        
+            single_veto_hz = cfg.get('SCAN_SINGLE_VETO_HZ', 100.0)          
+            busy_f = [c[0] for c in confirmed]          
+            singles = []          
             if single_budget:        
                 # группировка по ~40 Гц (сетка дедупа): один single        
                 # на группу за скан, strongest по pk_db        
@@ -227,17 +235,26 @@ def scan_proc_main(in_q, out_q, cfg):
                     g = int(h[1] / 40.0)        
                     if g not in groups or h[2] > groups[g][2]:        
                         groups[g] = h        
-                for g, best in sorted(groups.items(),        
-                                      key=lambda kv: -kv[1][2]):        
-                    if seg_end - single_last.get(g, -1e9) < single_cooldown:        
+                for g, best in sorted(groups.items(),          
+                                      key=lambda kv: -kv[1][2]):          
+                    if seg_end - single_last.get(g, -1e9) < single_cooldown:          
+                        continue          
+                    # veto: рядом с confirmed/single — это образ, не новый        
+                    # сигнал. Настоящий сигнал в veto-зоне не стартует        
+                    # как single, но confirmed-ветка его всё равно видит.        
+                    if any(abs(best[1] - bf) < single_veto_hz        
+                           for bf in busy_f):        
                         continue        
                     # тот же формат (f, n_hits, t_first, pk_db), что у        
                     # confirm_periodic — иначе распаковка в scan_result        
                     # упадёт на dict. Singles отличимы по n_hits == 1        
                     # (confirmed всегда >= min_hits) и по n_singles.        
-                    singles.append((float(best[1]), 1,          
-                                    float(best[0]), float(best[2])))   
-                    single_last[g] = seg_end        
+                    singles.append((float(best[1]), 1,            
+                                    float(best[0]), float(best[2])))     
+                    single_last[g] = seg_end          
+                    busy_f.append(float(best[1]))   # два образа одного        
+                                                  # сигнала не породят        
+                                                  # два декодера        
                     if len(singles) >= single_budget:        
                         break        
             confirmed.extend(singles)        
