@@ -14,7 +14,6 @@ DEFAULT_FS = 12000
 SUPPORTED_FS = (12000, 16000)  
 TONE_STEP = 31.25  
 SYMBOL_S = 0.032  
-N_SYNC = 13  
 IS13 = [0, 2, 2, 3, 0, 0, 3, 2, 1, 3, 1, 2, 0]  
 G0, G1 = 0o1167, 0o1545  
 CRC_POLY = 0x80F  
@@ -22,6 +21,7 @@ GRAY4 = [0, 1, 3, 2]
 ALPHABET = ("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"  
             " +-./?!\"#$%,&*()_'=[]{}<>|:;")  
 TAIL_S = 0.1  
+DEFAULT_LEVEL = 0.3        # ~-10 dBFS, типичный уровень для WSJT-X 
 MAX_FRAMES = 16          # как JTTY_MAX_FRAMES в jtty_tx.cpp  
 MAX_TEXT_LEN = 80        # 16 кадров * 5 символов  
   
@@ -119,7 +119,7 @@ def message_frames(text):
   
   
 def synth(messages, f0, *, fs=DEFAULT_FS, offset=0.0, drift=0.0,  
-          gap_s=0.5, lead_s=0.5, trail_s=1.0,  
+          gap_s=0.5, lead_s=0.5, trail_s=1.0, level=DEFAULT_LEVEL,  
           random_phase=False, rng=None):  
     """Список сообщений (каждое — список itone-кадров) -> float32 CPFSK.  
   
@@ -144,7 +144,7 @@ def synth(messages, f0, *, fs=DEFAULT_FS, offset=0.0, drift=0.0,
             for i in range(len(seg)):  
                 f = f0 + offset + drift * t + fr[i // nsym] * TONE_STEP  
                 phase += 2.0 * np.pi * f / fs  
-                seg[i] = np.sin(phase)  
+                seg[i] = level * np.sin(phase)  
                 t += 1.0 / fs  
             parts.append(seg)  
         # хвост нижнего тона после каждого сообщения (EOM)  
@@ -152,7 +152,7 @@ def synth(messages, f0, *, fs=DEFAULT_FS, offset=0.0, drift=0.0,
         for i in range(tail):  
             f = f0 + offset + drift * t  
             phase += 2.0 * np.pi * f / fs  
-            tail_seg[i] = np.sin(phase)  
+            tail_seg[i] = level * np.sin(phase)  
             t += 1.0 / fs  
         parts.append(tail_seg)  
         if midx != len(messages) - 1:  
@@ -164,13 +164,15 @@ def synth(messages, f0, *, fs=DEFAULT_FS, offset=0.0, drift=0.0,
   
   
 def add_noise(sig, snr_db, rng):  
-    """SNR относительно средней мощности всего файла (file SNR)."""  
+    """SNR относительно средней мощности всего файла (file SNR).  
+    snr_db=None — чистый сигнал без шума."""  
+    if snr_db is None:  
+        return sig  
     noise = rng.standard_normal(len(sig)).astype(np.float32)  
     ps = float(np.mean(sig ** 2)) or 1.0  
     pn = float(np.mean(noise ** 2)) or 1.0  
     return sig + noise * np.sqrt(ps / pn * 10.0 ** (-snr_db / 10.0))  
-  
-  
+
 def write_wav(path, x, fs=DEFAULT_FS):  
     x = np.asarray(x, dtype=np.float32)  
     peak = float(np.max(np.abs(x))) if x.size else 0.0  
@@ -212,6 +214,7 @@ def generate(args, fs=None):
                 f"верхний тон {f_max:.1f} Гц выше Найквиста {fs / 2:.0f} Гц")  
         sig = synth(messages, args.f0, fs=fs, offset=args.offset,  
                     drift=args.df, gap_s=args.gap, trail_s=args.trail,  
+                    level=args.level,  
                     random_phase=args.random_phase, rng=rng_phase)  
         sig = add_noise(sig, args.snr, rng_noise)  
         peak = float(np.max(np.abs(sig)))  
@@ -230,8 +233,9 @@ def generate(args, fs=None):
 def _parser():  
     ap = argparse.ArgumentParser(description="JTTY WAV generator")  
     ap.add_argument("--text", default="RU0AOG/B RU0AOG/B TESTING BEACON")  
-    ap.add_argument("--f0", type=float, default=953.125)  
-    ap.add_argument("--snr", type=float, default=20.0, help="file SNR, дБ")  
+    ap.add_argument("--f0", type=float, default=1500.0)  
+    ap.add_argument("--snr", type=float, default=None,  
+                    help="file SNR, дБ; без флага — чистый сигнал без шума")  
     ap.add_argument("--offset", type=float, default=0.0)  
     ap.add_argument("--df", type=float, default=0.0, help="дрейф, Гц/с")  
     ap.add_argument("--repeat", type=int, default=1)  
@@ -239,6 +243,8 @@ def _parser():
                     help="пауза между сообщениями, с")  
     ap.add_argument("--trail", type=float, default=1.0,  
                     help="тишина после хвоста, с (нужна декодеру)")  
+    ap.add_argument("--level", type=float, default=DEFAULT_LEVEL,  
+                    help="амплитуда сигнала 0..1 (по умолчанию %(default)s)")  
     ap.add_argument("--no-signal", action="store_true")  
     ap.add_argument("--dur", type=float, default=0.0)  
     ap.add_argument("--seed", type=int, default=0)  
@@ -254,22 +260,22 @@ def _parser():
   
 class JttyGeneratorGUI:  
     PROFILE_PRESETS = {  
-        "Clean": dict(snr=20.0, offset=0.0, df=0.0, repeat=1, gap=0.5,  
-                      no_signal=False),  
-        "Sensitivity": dict(snr=-15.0, offset=0.0, df=0.0, repeat=3, gap=0.5,  
-                            no_signal=False),  
-        "AFC Offset +50": dict(snr=5.0, offset=50.0, df=0.0, repeat=3, gap=0.5,  
-                               no_signal=False),  
-        "AFC Offset -50": dict(snr=5.0, offset=-50.0, df=0.0, repeat=3, gap=0.5,  
-                               no_signal=False),  
-        "Frequency Drift": dict(snr=5.0, offset=0.0, df=0.5, repeat=3, gap=0.5,  
-                                no_signal=False),  
-        "Noise Only": dict(snr=20.0, offset=0.0, df=0.0, repeat=1, gap=0.5,  
-                           no_signal=True),  
-        "Long Beacon": dict(snr=10.0, offset=0.0, df=0.0, repeat=10, gap=0.5,  
-                            no_signal=False),  
-        "Weak Signal": dict(snr=-18.0, offset=0.0, df=0.0, repeat=5, gap=0.5,  
-                            no_signal=False),  
+        "Clean": dict(snr=20.0, use_noise=False, offset=0.0, df=0.0,  
+                      repeat=1, gap=0.5, no_signal=False),  
+        "Sensitivity": dict(snr=-15.0, use_noise=True, offset=0.0, df=0.0,  
+                            repeat=3, gap=0.5, no_signal=False),  
+        "AFC Offset +50": dict(snr=5.0, use_noise=True, offset=50.0, df=0.0,  
+                               repeat=3, gap=0.5, no_signal=False),  
+        "AFC Offset -50": dict(snr=5.0, use_noise=True, offset=-50.0, df=0.0,  
+                               repeat=3, gap=0.5, no_signal=False),  
+        "Frequency Drift": dict(snr=5.0, use_noise=True, offset=0.0, df=0.5,  
+                                repeat=3, gap=0.5, no_signal=False),  
+        "Noise Only": dict(snr=20.0, use_noise=False, offset=0.0, df=0.0,  
+                           repeat=1, gap=0.5, no_signal=True),  
+        "Long Beacon": dict(snr=10.0, use_noise=True, offset=0.0, df=0.0,  
+                            repeat=10, gap=0.5, no_signal=False),  
+        "Weak Signal": dict(snr=-18.0, use_noise=True, offset=0.0, df=0.0,  
+                            repeat=5, gap=0.5, no_signal=False),  
     }  
   
     def __init__(self, root):  
@@ -351,20 +357,22 @@ class JttyGeneratorGUI:
   
         params = ttk.LabelFrame(signal, text="Параметры модуляции", padding=8)  
         params.pack(fill="x")  
-        self.rate_var = self.var("rate", "Both (12 + 16 kHz)")  
+        self.rate_var = self.var("rate", "12 kHz")  
         ttk.Label(params, text="Частота дискретизации").grid(row=0, column=0, sticky="w", padx=6, pady=5)  
         ttk.Combobox(params, textvariable=self.rate_var,  
                      values=["12 kHz", "16 kHz", "Both (12 + 16 kHz)"],  
                      state="readonly", width=23).grid(row=0, column=1, sticky="w", padx=6, pady=5)  
-        self._entry(params, "Нижний тон f0, Гц", "f0", 953.125, 1)  
+        self._entry(params, "Нижний тон f0, Гц", "f0", 1500.0, 1)  
         self._entry(params, "Повторы", "repeat", 1, 2)  
         self._entry(params, "Пауза между сообщениями, с", "gap", 0.5, 3)  
+        self._entry(params, "Уровень сигнала 0..1", "level", DEFAULT_LEVEL, 4)  
   
         chan_params = ttk.LabelFrame(channel, text="Частотные параметры", padding=8)  
         chan_params.pack(fill="x", pady=(0, 10))  
-        self._entry(chan_params, "SNR по всему файлу, дБ", "snr", 20.0, 0)  
-        self._entry(chan_params, "Частотное смещение, Гц", "offset", 0.0, 1)  
-        self._entry(chan_params, "Линейный дрейф, Гц/с", "df", 0.0, 2)  
+        self._check(chan_params, "Добавить шум (SNR)", "use_noise", False, 0)  
+        self._entry(chan_params, "SNR по всему файлу, дБ", "snr", 20.0, 1)  
+        self._entry(chan_params, "Частотное смещение, Гц", "offset", 0.0, 2)  
+        self._entry(chan_params, "Линейный дрейф, Гц/с", "df", 0.0, 3)  
         checks = ttk.LabelFrame(channel, text="Дополнительные режимы", padding=8)  
         checks.pack(fill="x")  
         self._check(checks, "Случайная начальная фаза", "random_phase", True, 0)  
@@ -399,13 +407,17 @@ class JttyGeneratorGUI:
             raise ValueError("Повторы должны быть не меньше 1")  
         gap = float(self.vars["gap"].get())  
         f0 = float(self.vars["f0"].get())  
-        snr = float(self.vars["snr"].get())  
+        snr = (float(self.vars["snr"].get())  
+               if self.vars["use_noise"].get() else None)  
         offset = float(self.vars["offset"].get())  
         df = float(self.vars["df"].get())  
         dur = float(self.vars["dur"].get())  
         seed = int(self.vars["seed"].get())  
+        level = float(self.vars["level"].get())  
         if gap < 0 or dur < 0:  
             raise ValueError("Пауза и длительность не могут быть отрицательными")  
+        if not 0.0 < level <= 1.0:  
+            raise ValueError("Уровень должен быть в (0, 1]")  
         text = self.text_widget.get("1.0", "end-1c")  
         if not self.vars["no_signal"].get():  
             text = normalize_jtty(text)  
@@ -417,7 +429,7 @@ class JttyGeneratorGUI:
                     f"({len(text)}): не помещается в {MAX_FRAMES} кадров JTTY")  
         return SimpleNamespace(  
             text=text, f0=f0, snr=snr, offset=offset, df=df,  
-            repeat=repeat, gap=gap, trail=1.0,  
+            repeat=repeat, gap=gap, trail=1.0, level=level,  
             no_signal=self.vars["no_signal"].get(),  
             dur=dur, seed=seed, random_seed=self.vars["random_seed"].get(),  
             random_phase=self.vars["random_phase"].get(),  
@@ -475,7 +487,8 @@ class JttyGeneratorGUI:
                     "обрезано — фактический SNR файла искажён")  
         self._append_log("\n".join(lines + warnings))  
         self.status.set("Генерация завершена")  
-        messagebox.showinfo("JTTY WAV Generator", "\n".join(lines + warnings))  
+        if warnings:  
+            messagebox.showwarning("JTTY WAV Generator", "\n".join(warnings)) 
   
     def _append_log(self, text):  
         self.log.configure(state="normal")  
@@ -570,6 +583,8 @@ def main():
         ap.error("--repeat должен быть не меньше 1")  
     if a.gap < 0 or a.dur < 0 or a.trail < 0:  
         ap.error("--gap, --trail и --dur не могут быть отрицательными")  
+    if not 0.0 < a.level <= 1.0:  
+        ap.error("--level должен быть в (0, 1]")  
     try:  
         result = generate(a, a.sample_rate)  
     except Exception as exc:  
@@ -577,7 +592,8 @@ def main():
     print(f"{result['path']}: {result['duration']:.1f} с, "  
           f"{result['nframes']} кадров, FS={result['sample_rate']} Гц, "  
           f"f0={a.f0} Гц, offset={a.offset} Гц, drift={a.df} Гц/с, "  
-          f"SNR={a.snr} дБ, peak={result['peak']:.3f}, "  
+          f"SNR={a.snr if a.snr is not None else 'off'} дБ, "  
+          f"peak={result['peak']:.3f}, "  
           f"clipping={result['clipped_samples']} samples")  
     if result["clipped_samples"]:  
         print(f"ВНИМАНИЕ: {result['clipped_samples']} отсчётов обрезано — "  
