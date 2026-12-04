@@ -515,15 +515,24 @@ class DspWorker(threading.Thread):
                             logger.emit("JTTY_SCAN_ERR", level="ERROR",  
                                         err=f'unknown msg {msg[0]!r}')  
                             continue  
-                        _, confirmed, vis, _last_hit = msg  
-                        # heartbeat: [(f, last_hit_abs), ...] — per-frequency  
-                        self._scan_visible = [f for f, _ in vis]  
-                        self._scan_last_hit = {f: t for f, t in vis}  
-                        for f_med, n_hits, _t0, pk in confirmed:  
-                            logger.emit("JTTY_SCAN_CONFIRMED",  
-                                        f=round(f_med, 2), hits=n_hits,  
-                                        pk=round(pk, 1))  
+                        _, confirmed, vis, _last_hit = msg    
+                        # heartbeat: [(f, last_hit_abs), ...] — per-frequency    
+                        self._scan_visible = [f for f, _ in vis]    
+                        self._scan_last_hit = {f: t for f, t in vis}    
+                        # singles: n_hits==1 — одиночный hit вне решётки    
+                        # периодичности (непериодический сигнал);    
+                        # confirmed: n_hits >= SCAN_MIN_HITS на решётке    
+                        min_hits = getattr(config, 'SCAN_MIN_HITS', 3)    
                         for f_med, n_hits, _t0, pk in confirmed:    
+                            if n_hits < min_hits:    
+                                logger.emit("JTTY_SCAN_SINGLE",    
+                                            f=round(f_med, 2),    
+                                            pk=round(pk, 1))    
+                            else:    
+                                logger.emit("JTTY_SCAN_CONFIRMED",    
+                                            f=round(f_med, 2), hits=n_hits,    
+                                            pk=round(pk, 1))    
+                        for f_med, n_hits, _t0, pk in confirmed:      
                             # вето CW-сканера: CW-несущая внутри полосы    
                             # JTTY (f_med..f_med+94 Гц) — это CW-сигнал,    
                             # а не 4-FSK. Порог 100 Гц: f_med — нижний    
@@ -570,10 +579,13 @@ class DspWorker(threading.Thread):
                             # сигнал вернулся: продолжаем текст из ghost  
                             ghost = self._jtty_ghosts.pop(f_med, None)  
                             old_txt = ghost[0] if ghost else ''  
-                            self._scan_decoders[f_med] = [dec, old_txt,      
-                                                          now_s, 0.0, 'scan']          
-                            logger.emit("JTTY_SCAN_DECODE_START",  
-                                        f0=round(f_med, 2), hits=n_hits)  
+                            kind = 'single' if n_hits < min_hits \
+                                else 'confirmed'    
+                            self._scan_decoders[f_med] = [dec, old_txt,        
+                                                          now_s, 0.0, 'scan']            
+                            logger.emit("JTTY_SCAN_DECODE_START",    
+                                        f0=round(f_med, 2), hits=n_hits,    
+                                        kind=kind)    
                             
                 # --- CW band-сканер: живость процесса + события ---  
                 if (self._cw_scanner is not None  

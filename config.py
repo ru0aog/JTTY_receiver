@@ -198,7 +198,11 @@ SCAN_DEDUP_DT      = 0.5       # дедуп hits между перекрываю
                                # совпадение по времени, с    
 SCAN_DEDUP_DF      = 3.0       # ...и по частоте, Гц    
 TRACK_MAX_STEP_HZ    = 20      # макс. сдвиг центра трека за сканирование, Гц    
-SCAN_HITS_CAP      = 12         # общий лимит hits после per-frequency cap  
+SCAN_HITS_CAP      = 12         # общий лимит hits после per-frequency cap
+SCAN_SINGLE_MIN_PK  = 25.0   # мин. pk_db одиночного кандидата: ниже — шум,  
+                             # не тратим слот декодера (у сигнала pk 40+)  
+SCAN_SINGLE_RETRY_S = 30.0   # cooldown пересоздания декодера на одиночном  
+                             # кандидате: закрылся без декода — не спамим  
 SCAN_HITS_PER_F    = 8          # топ-N hits внутри частотной группы (~150 Гц);  
                               # >= SCAN_MIN_HITS с запасом — иначе cap  
                               # отрезает confirm_periodic материал  

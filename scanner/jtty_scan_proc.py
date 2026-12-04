@@ -62,9 +62,11 @@ def scan_proc_main(in_q, out_q, cfg):
     
     _warmup(out_q)    
   
-    hits = []                                 # (t_abs, f, pk_db)        
-    dedup = {}                                # (int, int) -> [(t, f)]        
-    suppressed = []                           # занятые CW-частоты, Гц    
+    hits = []                                 # (t_abs, f, pk_db)          
+    dedup = {}                                # (int, int) -> [(t, f)]          
+    suppressed = []                           # занятые CW-частоты, Гц      
+    single_last = {}                          # f-группа -> t последнего      
+                                            # single-кандидата (cooldown)      
     hist_n = int(cfg['SCAN_HISTORY_S'] * FS_REF)      # кольцо @12k    
     hop_n  = int(cfg.get('SCAN_INTERVAL_S', 3.0) * FS_REF)    
     min_n  = int(cfg.get('SCAN_MIN_WIN_S', 4.0) * FS_REF)    
@@ -94,11 +96,13 @@ def scan_proc_main(in_q, out_q, cfg):
             # детект разрыва: блок пришёл не вплотную к концу кольца      
             # (drop в DSP или старт потока) — кольцо не непрерывно,      
             # t0_abs соврёт. Сбрасываем историю и начинаем с этого блока.      
-            if ring.size and blk_t0 - ring_end_t > 0.05:        
-                ring = np.zeros(0, dtype=np.int16)        
-                since_scan = 0        
-                scanned_i0 = 0                # разрыв: история новая,      
-                                            # сканируем с нуля      
+            if ring.size and blk_t0 - ring_end_t > 0.05:          
+                ring = np.zeros(0, dtype=np.int16)          
+                since_scan = 0          
+                scanned_i0 = 0                # разрыв: история новая,        
+                                            # сканируем с нуля        
+                single_last.clear()           # cooldown в абс. времени —        
+                                            # после разрыва недействителен        
             # ресемплинг блока -> кольцо @FS_REF      
             x = resample_poly(iwave_in.astype(np.float64),        
                               frac.numerator, frac.denominator)        
@@ -201,9 +205,43 @@ def scan_proc_main(in_q, out_q, cfg):
                 hits = kept[:hits_cap]      
     
             ms_prune = (time.monotonic() - t_prune0) * 1000  # вычистка+cap        
-            t_conf0 = time.monotonic()        
-            confirmed = confirm_periodic(hits, min_hits=min_hits)      
-            ms_confirm = (time.monotonic() - t_conf0) * 1000        
+            t_conf0 = time.monotonic()          
+            confirmed = confirm_periodic(hits, min_hits=min_hits)        
+            # одиночные hits: непериодический JTTY (одиночная посылка,        
+            # QSO) не ложится на решётку confirm_periodic и раньше        
+            # терялся. Каждый hit — уже sync-корреляционный пик; даём        
+            # ему шанс породить декодер, CRC — финальный арбитр.        
+            # Приоритет у confirmed: singles добирают остаток бюджета.        
+            single_budget = max(0, cfg.get('MAX_JTTY_DECODERS', 4)        
+                                  - len(confirmed))        
+            single_min_pk = cfg.get('SCAN_SINGLE_MIN_PK', 25.0)        
+            single_cooldown = cfg.get('SCAN_SINGLE_COOLDOWN_S', 30.0)        
+            singles = []        
+            if single_budget:        
+                # группировка по ~40 Гц (сетка дедупа): один single        
+                # на группу за скан, strongest по pk_db        
+                groups = {}        
+                for h in hits:        
+                    if h[2] < single_min_pk:        
+                        continue        
+                    g = int(h[1] / 40.0)        
+                    if g not in groups or h[2] > groups[g][2]:        
+                        groups[g] = h        
+                for g, best in sorted(groups.items(),        
+                                      key=lambda kv: -kv[1][2]):        
+                    if seg_end - single_last.get(g, -1e9) < single_cooldown:        
+                        continue        
+                    # тот же формат (f, n_hits, t_first, pk_db), что у        
+                    # confirm_periodic — иначе распаковка в scan_result        
+                    # упадёт на dict. Singles отличимы по n_hits == 1        
+                    # (confirmed всегда >= min_hits) и по n_singles.        
+                    singles.append((float(best[1]), 1,          
+                                    float(best[0]), float(best[2])))   
+                    single_last[g] = seg_end        
+                    if len(singles) >= single_budget:        
+                        break        
+            confirmed.extend(singles)        
+            ms_confirm = (time.monotonic() - t_conf0) * 1000          
             # heartbeat: для каждой видимой частоты — время её последнего      
             # hit. DSP продлевает жизнь декодера по СВОЕЙ частоте, а не по    
             # глобальному максимуму (иначе шумовой hit на другой частоте    
@@ -233,8 +271,9 @@ def scan_proc_main(in_q, out_q, cfg):
                         'n_peaks': n_peaks,                # сырых пиков детекта      
                         'n_hits': n_hits_raw,          # до cap — реальная нагрузка      
                         'n_hits_kept': len(hits),      # после cap      
-                        'n_confirmed': len(confirmed),          
-                        'n_visible': len(vis)}))          
+                        'n_confirmed': len(confirmed),            
+                        'n_singles': len(singles),       # из них одиночные        
+                        'n_visible': len(vis)}))            
         except Exception as e:    
             import traceback    
             out_q.put(('error',    
