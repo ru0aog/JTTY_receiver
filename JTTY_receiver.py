@@ -270,11 +270,15 @@ class DspWorker(threading.Thread):
                     continue        
                 if blk is None:    
                     continue    
-                t_blk0 = time.monotonic()        # диагностика: длит. блока    
-                samples = blk.samples            # AudioBlock -> float32[BLOCK]    
-                self.ring.write_at(blk.sample_start, samples)    
-                cands = self.scanner.feed(samples)  
-                sp = self.scanner.get_spectrum()  
+                t_blk0 = time.monotonic()        # диагностика: длит. блока      
+                brk = self._brk = getattr(self, '_brk', None) or {}    
+                samples = blk.samples            # AudioBlock -> float32[BLOCK]      
+                self.ring.write_at(blk.sample_start, samples)      
+                _t = time.monotonic()    
+                cands = self.scanner.feed(samples)    
+                sp = self.scanner.get_spectrum()    
+                brk['scanner'] = brk.get('scanner', 0.0) + \
+                    (time.monotonic() - _t) * 1000    
   
                 if self.fixed_dec is not None:  
                     # FIXED_MODE: один канал, без трекера и классификации  
@@ -318,9 +322,12 @@ class DspWorker(threading.Thread):
                                 self, '_cw_drops', 0) + 1  
                             logger.emit("CW_SCAN_DROP",  
                                         drops=self._cw_drops)  
-                tracks = []      
-                if getattr(config, 'JTTY_TRACKER', True):    
-                    tracks = self.manager.update(cands)    
+                tracks = []        
+                if getattr(config, 'JTTY_TRACKER', True):      
+                    _t = time.monotonic()    
+                    tracks = self.manager.update(cands)      
+                    brk['tracker'] = brk.get('tracker', 0.0) + \
+                        (time.monotonic() - _t) * 1000    
                     live = {t.id for t in tracks}    
                     self._classified &= live    
                     # TRACK_LOST: освободить пробники умерших JTTY-треков    
@@ -389,10 +396,13 @@ class DspWorker(threading.Thread):
                                             bw=round(t.bandwidth_hz, 1),    
                                             snr=round(t.snr_db, 1))    
                                 self._classified.add(t.id)    
-                        if t.decoder is not None:    
-                            try:    
-                                t.text = (t.text +    
-                                          t.decoder.process(samples))[-4096:]    
+                        if t.decoder is not None:      
+                            try:      
+                                _t = time.monotonic()    
+                                t.text = (t.text +      
+                                          t.decoder.process(samples))[-4096:]      
+                                brk['track_dec'] = brk.get('track_dec', 0.0) + \
+                                    (time.monotonic() - _t) * 1000    
                                 if t.id in self._jtty_decoders:    
                                     self._jtty_texts[t.id] = t.text    
                             except Exception as e:    
@@ -402,8 +412,12 @@ class DspWorker(threading.Thread):
     
                     # пробники получают каждый блок; sync_confirmed ->    
                     # полный декодер на f0_initial (7D), дедуп по треку    
-                    for cand in self.probe_mgr.feed(samples, blk.sample_start,    
-                                                    now_s):    
+                    _t = time.monotonic()    
+                    _probe_cands = self.probe_mgr.feed(    
+                        samples, blk.sample_start, now_s)    
+                    brk['probes'] = brk.get('probes', 0.0) + \
+                        (time.monotonic() - _t) * 1000    
+                    for cand in _probe_cands:      
                         logger.emit("JTTY_SYNC_CONFIRMED", **cand)    
                         tid = cand['track_id']    
                         if tid in self._jtty_decoders:    
@@ -597,10 +611,13 @@ class DspWorker(threading.Thread):
                                 del self._cw_ghosts[gf]        
   
                 # кормление сканерных декодеров + heartbeat + close      
-                for f0, rec in list(self._scan_decoders.items()):      
-                    dec = rec[0]    
-                    try:    
-                        rec[1] = (rec[1] + dec.process(samples))[-4096:]    
+                for f0, rec in list(self._scan_decoders.items()):        
+                    dec = rec[0]      
+                    try:      
+                        _t = time.monotonic()    
+                        rec[1] = (rec[1] + dec.process(samples))[-4096:]      
+                        brk['jtty_scan'] = brk.get('jtty_scan', 0.0) + \
+                            (time.monotonic() - _t) * 1000    
                     except Exception as e:    
                         logger.emit("DECODER_ERROR", level="ERROR",    
                                     mode='JTTY_SCAN', details=repr(e))    
@@ -623,10 +640,13 @@ class DspWorker(threading.Thread):
   
                 # кормление CW-декодеров + heartbeat + close  
                 cw_lost_s = getattr(config, 'CW_SCAN_LOST_S', 30.0)  
-                for f0, rec in list(self._cw_decoders.items()):  
-                    try:  
-                        rec[1] = (rec[1] +  
-                                  rec[0].process(samples))[-4096:]  
+                for f0, rec in list(self._cw_decoders.items()):    
+                    try:    
+                        _t = time.monotonic()    
+                        rec[1] = (rec[1] +    
+                                  rec[0].process(samples))[-4096:]    
+                        brk['cw'] = brk.get('cw', 0.0) + \
+                            (time.monotonic() - _t) * 1000    
                     except Exception as e:  
                         logger.emit("DECODER_ERROR", level="ERROR",  
                                     mode='CW_SCAN', details=repr(e))  
@@ -698,9 +718,14 @@ class DspWorker(threading.Thread):
                 if blk_ms > 50:                  # блок 64 мс — >50 мс плохо    
                     logger.emit("DSP_SLOW", level="WARNING",    
                                 ms=round(blk_ms, 1))    
-                self._qsize_t = getattr(self, '_qsize_t', 0.0)        
-                if now_s - self._qsize_t > 5.0:  # раз в 5 с        
-                    self._qsize_t = now_s        
+                self._qsize_t = getattr(self, '_qsize_t', 0.0)          
+                if now_s - self._qsize_t > 5.0:  # раз в 5 с          
+                    self._qsize_t = now_s          
+                    if brk:    
+                        logger.emit("DSP_BREAKDOWN",    
+                                    **{k: round(v, 1)    
+                                       for k, v in brk.items()})    
+                        brk.clear()    
                     # истёкшие грейс-записи suppression — переотправить      
                     if any(time.time() >= exp      
                            for exp in self._cw_suppress.values()):      

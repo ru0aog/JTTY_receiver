@@ -7,7 +7,7 @@
 #        -> WAVA или list-WAVA (JTTY_DECODER) -> CRC12 -> TEXT5.    
 import numpy as np  
 from collections import deque  
-import queue, threading  
+import queue, threading, time  
 import config  
 from diagnostics import logger  
   
@@ -815,14 +815,15 @@ class JttyDecoder:
                 continue    
             self._decode_frame(item)    
   
-    def _decode_frame(self, item):    
-        """Декодировать один захваченный кадр (WAVA/list + CRC -> _out).    
-        Вызывается из worker-потока; при переполнении _frame_q —    
-        синхронно из process() (офлайн-режим, кадры не теряются)."""    
-        data_e, snr_db, sync_score, frame_start, df, zhalf = item      
-        try:      
-            text = ''      
-            rung = 0    
+    def _decode_frame(self, item):      
+        """Декодировать один захваченный кадр (WAVA/list + CRC -> _out).      
+        Вызывается из worker-потока; при переполнении _frame_q —      
+        синхронно из process() (офлайн-режим, кадры не теряются)."""      
+        data_e, snr_db, sync_score, frame_start, df, zhalf = item        
+        t0 = time.monotonic()          # замер стоимости декода кадра    
+        try:        
+            text = ''        
+            rung = 0      
             if self._decoder == 'list':    
                 # лестница как в референсе: L=1 -> L=2 -> L=4 -> half.    
                 # CRC проверяется на каждом ранге — первый успех стопит.    
@@ -850,18 +851,20 @@ class JttyDecoder:
                     if self._crc12(bits):      
                         text = self._unpack_text5(bits)      
                         break      
-            if not text:        
-                # CRC не сошёлся — просим process откатить пометку до        
-                # старта кадра (границу меняет только DSP-поток,        
-                # иначе гонка: worker откатывает после того, как        
-                # process уже пропустил соседние позиции)        
-                self._out.append((None, frame_start))        
-                logger.emit("JTTY_CRC_FAIL", sync=sync_score,        
-                            snr=snr_db, rung=rung)        
-                return        
-            logger.emit("JTTY_DECODE", text=text, sync=sync_score,          
-                        snr=snr_db, decoder=self._decoder,        
-                        rung=rung, half=(rung == 4))          
+            if not text:          
+                # CRC не сошёлся — просим process откатить пометку до          
+                # старта кадра (границу меняет только DSP-поток,          
+                # иначе гонка: worker откатывает после того, как          
+                # process уже пропустил соседние позиции)          
+                self._out.append((None, frame_start))          
+                logger.emit("JTTY_CRC_FAIL", sync=sync_score,          
+                            snr=snr_db, rung=rung,          
+                            ms=round((time.monotonic() - t0) * 1000))          
+                return          
+            logger.emit("JTTY_DECODE", text=text, sync=sync_score,            
+                        snr=snr_db, decoder=self._decoder,          
+                        rung=rung, half=(rung == 4),          
+                        ms=round((time.monotonic() - t0) * 1000))             
             self.last_snr = float(snr_db)   # для lane: уровень          
                                             # последнего декода          
             self._out.append((text, frame_start))        

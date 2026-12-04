@@ -26,9 +26,10 @@
 #           на решения)    
 #   ('error', msg)  
   
-import numpy as np  
-import queue as _queue  
-from scipy.signal import welch, medfilt  
+import numpy as np    
+import queue as _queue    
+import time    
+from scipy.signal import welch, medfilt    
   
 from scanner import cw_scan_lib as cw  
   
@@ -182,11 +183,12 @@ def cw_scan_proc_main(in_q, out_q, cfg):
             # при отставании пропускаем целые интервалы — не копим    
             since_scan %= hop_n    
   
-            seg = ring[-win_n:]  
-            seg_start_abs = ring_end_abs - win_n  
-            seg_end_abs = ring_end_abs  
-  
-            # --- спектральный этап (Welch, как в офлайн-стенде) ---  
+            seg = ring[-win_n:]    
+            seg_start_abs = ring_end_abs - win_n    
+            seg_end_abs = ring_end_abs    
+            t_scan0 = time.monotonic()    
+    
+            # --- спектральный этап (Welch, как в офлайн-стенде) ---    
             _, P = welch(seg, fs=fs, window='hann', nperseg=nfft,  
                          noverlap=nfft // 2, nfft=nfft,  
                          scaling='density')  
@@ -277,11 +279,12 @@ def cw_scan_proc_main(in_q, out_q, cfg):
             _try_put(out_q,  
                      ('scan_result', confirmed, visible, last_hit_abs),  
                      drop_oldest=True)  
-            _try_put(out_q, ('metric', {      
-                'cand': len(peaks),      
-                'tracked': len(cands),      
-                'confirmed': len(confirmed),      
-                'state_drops': state_limit_drops,    
-                'rejects': reject_stats}))      
+            _try_put(out_q, ('metric', {        
+                'scan_ms': round((time.monotonic() - t_scan0) * 1000),    
+                'cand': len(peaks),        
+                'tracked': len(cands),        
+                'confirmed': len(confirmed),        
+                'state_drops': state_limit_drops,      
+                'rejects': reject_stats}))        
         except Exception as e:  
             _try_put(out_q, ('error', f'cw_scan_proc: {e}'))
