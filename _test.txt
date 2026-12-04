@@ -14,13 +14,22 @@ python tools/gen_jtty_wav.py --text "RU0AOG/B TEST" --repeat 4 --gap 0.2 --snr 1
 python JTTY_receiver.py --wav tools/WAV/jtty_dense.wav
 
 Слабый сигнал (гейты не должны резать)
-python tools/gen_jtty_wav.py --text "RU0AOG/B TEST" --repeat 4 --gap 0.6 --snr -5 --out tools/WAV/jtty_m5.wav  
-python tools/gen_jtty_wav.py --text "RU0AOG/B TEST" --repeat 4 --gap 0.6 --snr -10 --out tools/WAV/jtty_m10.wav  
+python tools/gen_jtty_wav.py --text "RU0AOG/B TEST" --repeat 4 --snr -5 --out tools/WAV/jtty_m5.wav  
+python JTTY_receiver.py --wav tools/WAV/jtty_m5.wav  
+
+python tools/gen_jtty_wav.py --text "RU0AOG/B TEST" --repeat 4 --snr -10 --out tools/WAV/jtty_m10.wav  
+python JTTY_receiver.py --wav tools/WAV/jtty_m10.wav  
+
+python tools/gen_jtty_wav.py --text "RU0AOG/B TEST" --repeat 4 --gap 0.0 --snr -15 --out tools/WAV/jtty_m15.wav  
+python JTTY_receiver.py --wav tools/WAV/jtty_m15.wav 
+
 
 Частотные смещения (offset/drift — проверка _est_offset, fine_clipped)
-python tools/gen_jtty_wav.py --text "RU0AOG/B TEST" --repeat 4 --gap 0.6 --snr 15 --offset 10 --out tools/WAV/jtty_off10.wav  
-python tools/gen_jtty_wav.py --text "RU0AOG/B TEST" --repeat 4 --gap 0.6 --snr 15 --offset 25 --out tools/WAV/jtty_off25.wav  
-python tools/gen_jtty_wav.py --text "RU0AOG/B TEST" --repeat 4 --gap 0.6 --snr 15 --drift 1.0 --out tools/WAV/jtty_drift.wav  
+python tools/gen_jtty_wav.py --text "RU0AOG/B TEST" --repeat 4 --gap 0.0 --snr 5 --offset 10 --out tools/WAV/jtty_off10.wav
+python JTTY_receiver.py --wav tools/WAV/jtty_off10.wav
+
+python tools/gen_jtty_wav.py --text "RU0AOG/B TEST" --repeat 4 --gap 0.0 --snr 5 --offset 25 --out tools/WAV/jtty_off25.wav  
+python tools/gen_jtty_wav.py --text "RU0AOG/B TEST" --repeat 4 --gap 0.0 --snr 5 --drift 1.0 --out tools/WAV/jtty_drift.wav  
 
 Смешанные сценарии
 CW + JTTY — регрессия шторма (эталон)  
