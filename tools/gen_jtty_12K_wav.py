@@ -118,12 +118,26 @@ def message_frames(text):
             for i, a in enumerate(atoms)]  
   
   
+def _gfsk_step(n):  
+    """Нарастающая ступенька 0->1 длиной n отсчётов: 0.5*erfc(-k*s),  
+    s в долях символа от центра перехода. Аналог H(s) из  
+    waveform_kernels.f90 (commit ce94883): k = 2*pi*sqrt(2/ln2),  
+    переход занимает ~40% символа в каждую сторону."""  
+    from math import erfc, pi, sqrt, log  
+    k = 2.0 * pi * sqrt(2.0 / log(2.0))  
+    s = (np.arange(n) + 0.5 - n / 2.0) / n   # -0.5 .. +0.5 символа  
+    return 0.5 * np.array([erfc(-k * x) for x in s], dtype=np.float32)  
+  
+  
 def synth(messages, f0, *, fs=DEFAULT_FS, offset=0.0, drift=0.0,  
           gap_s=0.5, lead_s=0.5, trail_s=1.0, level=DEFAULT_LEVEL,  
           random_phase=False, rng=None):  
-    """Список сообщений (каждое — список itone-кадров) -> float32 CPFSK.  
+    """Список сообщений (каждое — список itone-кадров) -> float32 GFSK.  
   
     Кадры внутри сообщения идут непрерывно, как в jtty_tx.cpp.  
+    Переходы между тонами сглажены (BT=2.0, как render_gfsk в  
+    waveform_kernels.f90); края сообщения — raised-cosine ramp nsym/8,  
+    как apply_waveform_ramp в gen_ft8wave.f90.  
     После каждого сообщения — 100-мс хвост f0, затем пауза gap_s.  
     Дрейф считается по абсолютному времени файла.  
     В конце — trail_s тишины, чтобы декодер дочитал последний кадр."""  
@@ -132,6 +146,9 @@ def synth(messages, f0, *, fs=DEFAULT_FS, offset=0.0, drift=0.0,
     gap = np.zeros(int(round(fs * gap_s)), dtype=np.float32)  
     trail = np.zeros(int(round(fs * trail_s)), dtype=np.float32)  
     tail = int(round(fs * TAIL_S))  
+    nramp = max(1, nsym // 8)                    # как в референсе  
+    step = _gfsk_step(nsym)                      # ступенька 0->1 за символ  
+    ramp = 0.5 - 0.5 * np.cos(np.pi * np.arange(nramp) / nramp)  
     phase = (float(rng.uniform(0.0, 2.0 * np.pi))  
              if random_phase and rng is not None else 0.0)  
     t = 0.0  
@@ -139,22 +156,45 @@ def synth(messages, f0, *, fs=DEFAULT_FS, offset=0.0, drift=0.0,
     t += len(lead) / fs  
   
     for midx, msg in enumerate(messages):  
-        for fr in msg:  
-            seg = np.empty(len(fr) * nsym, dtype=np.float32)  
-            for i in range(len(seg)):  
-                f = f0 + offset + drift * t + fr[i // nsym] * TONE_STEP  
-                phase += 2.0 * np.pi * f / fs  
-                seg[i] = level * np.sin(phase)  
-                t += 1.0 / fs  
-            parts.append(seg)  
-        # хвост нижнего тона после каждого сообщения (EOM)  
-        tail_seg = np.empty(tail, dtype=np.float32)  
-        for i in range(tail):  
-            f = f0 + offset + drift * t  
+        # частотная посылка сообщения: тоны кадров + хвост f0,  
+        # переходы сглажены GFSK-ступенькой  
+        tones = [tone for fr in msg for tone in fr]  
+        n_msg = len(tones) * nsym + tail  
+        freq = np.empty(n_msg, dtype=np.float64)  
+        half = nsym // 2                         # переход: ±полсимвола от границы  
+        prev = 0.0                               # до сообщения — тон f0  
+        pos = 0  
+        for tone in tones:  
+            freq[pos:pos + nsym] = tone  
+            pos += nsym  
+        freq[pos:] = 0.0                         # хвост — тон f0  
+        # сглаживание: окно nsym, центрированное на каждой границе,  
+        # где тон меняется (как H(s) в waveform_kernels.f90)  
+        boundaries = [0] + [i for i in range(1, len(tones))  
+                            if tones[i] != tones[i - 1]] + [len(tones)]  
+        for b in boundaries:  
+            new = tones[b] if b < len(tones) else 0.0  
+            old = tones[b - 1] if b > 0 else 0.0  
+            d = new - old  
+            if not d:  
+                continue  
+            c = b * nsym                         # центр перехода — граница  
+            lo = max(0, c - half)  
+            hi = min(n_msg, c + half)  
+            seg_step = step[half - (c - lo): half + (hi - c)]  
+            freq[lo:hi] = old + d * seg_step  
+  
+        seg = np.empty(n_msg, dtype=np.float32)  
+        for i in range(n_msg):  
+            f = f0 + offset + drift * t + freq[i] * TONE_STEP  
             phase += 2.0 * np.pi * f / fs  
-            tail_seg[i] = level * np.sin(phase)  
+            seg[i] = level * np.sin(phase)  
             t += 1.0 / fs  
-        parts.append(tail_seg)  
+        # ramp на краях сообщения (raised cosine, nsym/8 отсчётов)  
+        seg[:nramp] *= ramp  
+        seg[-nramp:] *= ramp[::-1]  
+        parts.append(seg)  
+  
         if midx != len(messages) - 1:  
             parts.append(gap)  
             t += len(gap) / fs  
