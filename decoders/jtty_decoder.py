@@ -970,11 +970,16 @@ class JttyDecoder:
         n30 = 0  
         for i in range(30):  
             n30 = (n30 << 1) | int(bits[i])  
-        chars = []  
-        for j in range(TEXT5_LEN):               # первый символ = старшие 6 бит  
-            idx = (n30 >> (6 * (TEXT5_LEN - 1 - j))) & 0x3F  
-            chars.append(JTTY_ALPHABET[idx])  
-        return ''.join(chars).rstrip()  
+        chars = []    
+        for j in range(TEXT5_LEN):               # первый символ = старшие 6 бит    
+            idx = (n30 >> (6 * (TEXT5_LEN - 1 - j))) & 0x3F    
+            chars.append(JTTY_ALPHABET[idx])    
+        # пробелы на краях атома НЕ режем: атомы склеиваются вплотную,    
+        # и пробел на стыке — единственный разделитель слов    
+        # ("G/B T"+"EST  "+"RU0AO" -> "G/B TEST  RU0AO").    
+        # Хвостовые пробелы всего сообщения — забота места склейки    
+        # (self.text += txt в JTTY_receiver.py), не атома.    
+        return ''.join(chars)    
   
     # -- основной вход ---------------------------------------------------------  
     def process(self, block):    

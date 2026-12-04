@@ -7,7 +7,8 @@ python JTTY_receiver.py --wav tools/WAV/jtty_single.wav
 
 непрерывный поток — уже есть jtty_cont.wav, добавим слабый  
 python tools/gen_jtty_wav.py --text "RU0AOG/B TEST" --repeat 8 --gap 0.0 --snr 5 --out tools/WAV/jtty_cont_m5.wav  
-  
+python JTTY_receiver.py --wav tools/WAV/jtty_cont_m5.wav 
+
 плотные кадры с паузой вне решётки 2.496 с  
 python tools/gen_jtty_wav.py --text "RU0AOG/B TEST" --repeat 4 --gap 0.2 --snr 15 --out tools/WAV/jtty_dense.wav  
 
