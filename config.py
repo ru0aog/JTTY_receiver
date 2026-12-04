@@ -198,6 +198,11 @@ SCAN_DEDUP_DT      = 0.5       # дедуп hits между перекрываю
                                # совпадение по времени, с    
 SCAN_DEDUP_DF      = 3.0       # ...и по частоте, Гц    
 TRACK_MAX_STEP_HZ    = 20      # макс. сдвиг центра трека за сканирование, Гц    
+SCAN_HITS_CAP      = 12         # общий лимит hits после per-frequency cap  
+SCAN_HITS_PER_F    = 8          # топ-N hits внутри частотной группы (~150 Гц);  
+                              # >= SCAN_MIN_HITS с запасом — иначе cap  
+                              # отрезает confirm_periodic материал  
+SCAN_HITS_FGROUP_HZ = 150.0     # ширина частотной группы для cap, Гц  
 
 # --- CW band-сканер (отдельный процесс) ---  
 CW_SCAN_HISTORY_S   = 12.0    # кольцо истории @FS  

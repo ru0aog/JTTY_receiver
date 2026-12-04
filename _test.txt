@@ -1,0 +1,34 @@
+Генерация
+
+# 1. Несколько настоящих кадров подряд (проверка курсора best+1:  
+#    после strongest не теряются B и C). Плотная упаковка — gap 0.2 с.  
+python tools/gen_jtty_wav.py --text "RU0AOG/B TEST" --repeat 4 --gap 0.2 --snr 15 --out jtty_dense.wav  
+  
+# 2+3. Ложный sync перед настоящим + CRC-fail/retry — смешанный CW+JTTY  
+#    (эталонный сценарий, 60 с)  
+python tools/gen_multisignal_wav.py --scenario cw_jtty --dur 60 --snr 15 --out cw_jtty_test.wav  
+  
+# 4. Два JTTY одновременно (953 + 1500) — заодно проверка второго декодера  
+python tools/gen_multisignal_wav.py --scenario two_jtty --dur 40 --snr 15 --out two_jtty.wav  
+  
+# 5. Слабый сигнал — гейты не должны отсеять настоящие кадры  
+python tools/gen_jtty_wav.py --snr -5 --repeat 3 --out jtty_m5.wav  
+python tools/gen_jtty_wav.py --snr -10 --repeat 3 --out jtty_m10.wav  
+  
+# 6. Чистый шум — false-positive тест (ни одного декода быть не должно)  
+python tools/gen_jtty_wav.py --no-signal --dur 30 --out noise_test.wav  
+  
+# 7. Дрейф/смещение частоты — устойчивость sync и offgrid-поиска  
+python tools/gen_jtty_wav.py --offset 20 --snr 15 --out jtty_off20.wav  
+python tools/gen_jtty_wav.py --df 2.0 --snr 15 --out jtty_drift.wav  
+
+
+Прогон
+python JTTY_receiver.py --wav jtty_dense.wav  
+python JTTY_receiver.py --wav cw_jtty_test.wav  
+python JTTY_receiver.py --wav two_jtty.wav  
+python JTTY_receiver.py --wav jtty_m5.wav  
+python JTTY_receiver.py --wav jtty_m10.wav  
+python JTTY_receiver.py --wav noise_test.wav  
+python JTTY_receiver.py --wav jtty_off20.wav  
+python JTTY_receiver.py --wav jtty_drift.wav  
