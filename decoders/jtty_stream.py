@@ -6,9 +6,11 @@ import numpy as np
 from collections import deque    
 import queue, threading    
   
-import config  
-from diagnostics import logger  
-from decoders.jtty_reference import JttyReference  
+import config    
+from diagnostics import logger    
+from decoders.jtty_reference import JttyReference    
+  
+_GAP = object()   # упорядоченный маркер разрыва потока в _in_q    
   
   
 class JttyStreamDecoder:  
@@ -82,9 +84,19 @@ class JttyStreamDecoder:
                     self._collect(tail)      
                 self._flushed.set()      
                 return      
-            blk, want_probe = item        
-            try:      
-                import time as _t      
+            if item is _GAP:                   # разрыв потока: сброс состояния    
+                try:    
+                    self._ref.reset_after_discontinuity()    
+                except AttributeError:    
+                    pass                       # у JttyReference нет reset — см. ниже    
+                except Exception as e:    
+                    logger.emit("JTTY_WORKER_ERR", err=str(e))    
+                logger.emit("JTTY_DISCONTINUITY",    
+                            f0=round(self.f0, 2), reason='queue_evict')    
+                continue    
+            blk, want_probe = item          
+            try:        
+                import time as _t        
                 _t0 = _t.monotonic()      
                 results = self._ref.feed(blk)        
                 _ms = (_t.monotonic() - _t0) * 1000      
@@ -119,17 +131,20 @@ class JttyStreamDecoder:
         if self._lossless:      
             self._in_q.put((blk, want_probe))    # ждём место — без потерь    
             return    
-        try:      
-            self._in_q.put_nowait((blk, want_probe))      
-        except queue.Full:      
-            try:      
-                self._in_q.get_nowait()      
-            except queue.Empty:      
-                pass      
-            try:      
-                self._in_q.put_nowait((blk, want_probe))      
-            except queue.Full:      
-                pass      
+        try:        
+            self._in_q.put_nowait((blk, want_probe))        
+        except queue.Full:        
+            # выбросить ДВА элемента: слот под маркер разрыва + слот под блок    
+            for _ in range(2):    
+                try:        
+                    self._in_q.get_nowait()        
+                except queue.Empty:        
+                    break    
+            try:        
+                self._in_q.put_nowait(_GAP)      # маркер — worker сбросит состояние    
+                self._in_q.put_nowait((blk, want_probe))        
+            except queue.Full:        
+                pass        
   
     # -- внутреннее: разобрать результаты feed() --  
     def _collect(self, results):  

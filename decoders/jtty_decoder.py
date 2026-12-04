@@ -329,10 +329,16 @@ class JttyDecoder:
                 best_sc = score    
             if score >= 4:                       # маргинальный кандидат    
                 cand.append(i)                   # для offgrid-fallback    
-            pn = (pa - pt) / 3.0                     # шум на тон  
-            ssnr = 10 * np.log10(pt / pn) if pn > 0 else -99.0  
-            # референс: nsync > 6 .and. snr > smin  
-            if score > nmin and ssnr > smin:    
+            pn = (pa - pt) / 3.0                     # шум на тон    
+            ssnr = 10 * np.log10(pt / pn) if pn > 0 else -99.0    
+            # диагностика: все кандидаты выше score-порога, включая    
+            # отсеянных по ssnr — для калибровки гейта peak_ratio    
+            if score > nmin:    
+                logger.emit("JTTY_SYNC_CAND", pos=base + i,    
+                            score=score, ssnr=f"{ssnr:.1f}",    
+                            ssnr_ok=bool(ssnr > smin))    
+            # референс: nsync > 6 .and. snr > smin    
+            if score > nmin and ssnr > smin:      
                 if best is None or pt > best[2]:     # лучший по когерентной мощности    
                     best2 = best                     # прежний лучший -> запасной    
                     best = (i, score, pt, ssnr)    
@@ -961,11 +967,28 @@ class JttyDecoder:
             if self._offset_debug_on:            
                 self._offset_debug = (data_z, data_z_new)  # nominal/shifted            
             data_z = data_z_new            
-            if use_off:  
-                applied_offset = use_off        
-                df = use_off          # точная оценка заменяет грубую            
-  
-        data_e = np.abs(data_z) ** 2                    # энергии для SNR/argmax 
+            if use_off:    
+                applied_offset = use_off          
+                df = use_off          # точная оценка заменяет грубую              
+    
+            # гейт ложных sync: у настоящих кадров peak_ratio 23-28,    
+            # у ложных 1.8-9 (по логам JTTY_OFFSET). Двойное условие —    
+            # слабый peak_ratio не отбрасывает кандидата с сильным    
+            # sync_score (защита настоящих кадров на низком SNR).    
+            # Порог экспериментальный — калибруется по JTTY_SYNC_REJECT.    
+            pr_min = getattr(config, 'JTTY_PEAK_RATIO_MIN', 12.0)    
+            sc_min = getattr(config, 'JTTY_GATE_SCORE_MIN', 10)    
+            if ratio < pr_min and self.sync_score < sc_min:    
+                logger.emit("JTTY_SYNC_REJECT", pos=self._frame_start,    
+                            score=self.sync_score,    
+                            peak_ratio=round(ratio, 2))    
+                # откат watermark как при CRC-фейле: соседняя позиция    
+                # (настоящий sync в ±1-2 hop) остаётся доступной    
+                if self._last_frame_end <= self._frame_start + 4 * N_SYM:    
+                    self._last_frame_end = self._frame_start + 1    
+                return self._pop_out()    
+    
+        data_e = np.abs(data_z) ** 2                    # энергии для SNR/argmax   
         # SNR: пиковая тон-энергия vs медиана (как pt/pn в референсе)  
         pk = data_e.max(axis=1)  
         self.snr_db = float(10 * np.log10(  

@@ -3,10 +3,12 @@
 # весь goertzel-декод идёт в worker-потоке — DSP не блокируется.  
 # Интерфейс как у JttyDecoder: process(block)->str, close(), .f0, .text,  
 # ._in_q (для JTTY_DEC_QSIZE), set_lossless().  
-import queue, threading    
+import queue, threading      
+      
+from diagnostics import logger      
+from decoders.jtty_decoder import JttyDecoder      
     
-from diagnostics import logger    
-from decoders.jtty_decoder import JttyDecoder    
+_GAP = object()   # упорядоченный маркер разрыва потока в _in_q    
   
   
 class JttyAsyncDecoder:  
@@ -29,16 +31,18 @@ class JttyAsyncDecoder:
   
     def process(self, block):  
         """Поставить блок worker'у, забрать свежий текст. Не блокирует DSP."""  
-        try:    
-            self._in_q.put_nowait(block)    
-        except queue.Full:    
-            try:    
-                self._in_q.get_nowait()          # drop-oldest    
-                self._in_q.put_nowait(block)    
-                logger.log('JTTY_DEC_DROP',    
-                           {'f0': round(self.f0, 2)})    
-            except queue.Empty:    
-                pass    
+        try:      
+            self._in_q.put_nowait(block)      
+        except queue.Full:        
+            try:        
+                self._in_q.get_nowait()          # drop-oldest x2:      
+                self._in_q.get_nowait()          # место под _GAP + block      
+                self._in_q.put_nowait(_GAP)      # маркер разрыва —      
+                self._in_q.put_nowait(block)     # worker сбросит состояние      
+                logger.log('JTTY_DEC_DROP',        
+                           {'f0': round(self.f0, 2)})        
+            except queue.Empty:        
+                pass        
         out = ''  
         while True:  
             try:  
@@ -53,10 +57,16 @@ class JttyAsyncDecoder:
                 blk = self._in_q.get(timeout=0.5)  
             except queue.Empty:  
                 continue  
-            if blk is None:  
-                break  
-            try:    
-                txt = self._dec.process(blk)    
+            if blk is None:    
+                break    
+            if blk is _GAP:    
+                # разрыв потока: сброс в потоке-владельце состояния    
+                self._dec.reset_after_discontinuity()    
+                logger.log('JTTY_DISCONTINUITY',    
+                           {'f0': round(self.f0, 2), 'reason': 'queue_evict'})    
+                continue    
+            try:      
+                txt = self._dec.process(blk)      
                 if txt:    
                     self.text = (self.text + txt)[-4096:]    
                     self._out_q.put(txt)    

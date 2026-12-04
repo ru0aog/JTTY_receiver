@@ -221,15 +221,34 @@ class DspWorker(threading.Thread):
             logger.emit("JTTY_MANUAL_DECODE_SKIP", f0=round(f0, 1),    
                         reason='dup')    
             return    
-        total = len(self._jtty_decoders) + len(self._scan_decoders)    
-        if total >= getattr(config, 'MAX_JTTY_DECODERS', 3):    
-            logger.emit("JTTY_MANUAL_DECODE_SKIP", f0=round(f0, 1),    
-                        reason='decoder_budget')    
-            return    
-        dec = JttyAsyncDecoder(f0)      
-        # та же шкала, что у heartbeat: sample_start/FS (обновляется в цикле)      
-        self._scan_decoders[f0] = [dec, '', getattr(self, '_now_s', 0.0), 0.0]      
-        logger.emit("JTTY_MANUAL_DECODE_START", f0=round(f0, 2))      
+        total = len(self._jtty_decoders) + len(self._scan_decoders)      
+        if total >= getattr(config, 'MAX_JTTY_DECODERS', 3):      
+            # приоритет ручного: вытесняем самый старый scan-декодер      
+            # (rec[4] != 'manual'); если все manual — отказ      
+            victim = None      
+            for vf, vrec in self._scan_decoders.items():      
+                if len(vrec) < 5 or vrec[4] != 'manual':      
+                    if victim is None or vrec[2] < \
+                            self._scan_decoders[victim][2]:      
+                        victim = vf      
+            if victim is None:      
+                logger.emit("JTTY_MANUAL_DECODE_SKIP", f0=round(f0, 1),      
+                            reason='decoder_budget')      
+                return      
+            vrec = self._scan_decoders.pop(victim)      
+            vrec[0].close()      
+            if vrec[1]:      
+                self._jtty_ghosts[victim] = [      
+                    vrec[1], getattr(self, '_now_s', 0.0) +      
+                    getattr(config, 'CW_GHOST_S', 60.0)]      
+            logger.emit("JTTY_SCAN_DECODE_CLOSE",      
+                        f0=round(victim, 2), reason='evicted_by_manual')      
+        dec = JttyAsyncDecoder(f0)        
+        # та же шкала, что у heartbeat: sample_start/FS (обновляется в цикле);      
+        # rec[4]='manual' — защита от вытеснения другим кликом      
+        self._scan_decoders[f0] = [dec, '',      
+                                 getattr(self, '_now_s', 0.0), 0.0, 'manual']        
+        logger.emit("JTTY_MANUAL_DECODE_START", f0=round(f0, 2))        
 
     def _push_cw_suppression(self):  
         """Отправить в JTTY-сканер список подавленных частот:  
@@ -551,7 +570,8 @@ class DspWorker(threading.Thread):
                             # сигнал вернулся: продолжаем текст из ghost  
                             ghost = self._jtty_ghosts.pop(f_med, None)  
                             old_txt = ghost[0] if ghost else ''  
-                            self._scan_decoders[f_med] = [dec, old_txt, now_s, 0.0]        
+                            self._scan_decoders[f_med] = [dec, old_txt,      
+                                                          now_s, 0.0, 'scan']          
                             logger.emit("JTTY_SCAN_DECODE_START",  
                                         f0=round(f_med, 2), hits=n_hits)  
                             
@@ -641,19 +661,30 @@ class DspWorker(threading.Thread):
                     # только когда маяк передаёт. Закрываем только если    
                     # сканер видел hits недавно, но на нашей частоте их    
                     # нет — т.е. сигнал реально ушёл, а не просто молчит    
-                    lost_s = getattr(config, 'SCAN_LOST_S', 30.0)    
-                    any_hit = max(self._scan_last_hit.values(), default=0.0)    
-                    if (now_s - max(hit_t, rec[2]) > lost_s      
-                            and now_s - any_hit < lost_s):      
+                    lost_s = getattr(config, 'SCAN_LOST_S', 30.0)      
+                    any_hit = max(self._scan_last_hit.values(), default=0.0)      
+                    if (now_s - max(hit_t, rec[2]) > lost_s        
+                            and now_s - any_hit < lost_s):        
+                        dec.close()        
+                        del self._scan_decoders[f0]            
+                        logger.emit("JTTY_SCAN_DECODE_CLOSE",          
+                                    f0=round(f0, 2), reason='lost')          
+                        # ghost-lane: текст догорает, как у CW    
+                        if rec[1]:    
+                            self._jtty_ghosts[f0] = [    
+                                rec[1],    
+                                now_s + getattr(config, 'CW_GHOST_S', 60.0)]    
+                        continue      
+                    # auto-close по неактивности: ни hits, ни текста за      
+                    # JTTY_NOACT_S — декодер на пустой частоте (ручной      
+                    # клик мимо сигнала) не живёт вечно      
+                    noact_s = getattr(config, 'JTTY_NOACT_S', 60.0)      
+                    if (hit_t == 0.0 and not rec[1]      
+                            and now_s - rec[2] > noact_s):      
                         dec.close()      
-                        del self._scan_decoders[f0]          
-                        logger.emit("JTTY_SCAN_DECODE_CLOSE",        
-                                    f0=round(f0, 2), reason='lost')        
-                        # ghost-lane: текст догорает, как у CW  
-                        if rec[1]:  
-                            self._jtty_ghosts[f0] = [  
-                                rec[1],  
-                                now_s + getattr(config, 'CW_GHOST_S', 60.0)]  
+                        del self._scan_decoders[f0]      
+                        logger.emit("JTTY_SCAN_DECODE_CLOSE",      
+                                    f0=round(f0, 2), reason='no_activity')      
   
                 # кормление CW-декодеров + heartbeat + close  
                 cw_lost_s = getattr(config, 'CW_SCAN_LOST_S', 30.0)  
@@ -745,17 +776,17 @@ class DspWorker(threading.Thread):
                            tracks=lanes[:config.MAX_LANES])
                 # --- диагностика производительности ---    
                 blk_ms = (time.monotonic() - t_blk0) * 1000    
-                if blk_ms > 50:                  # блок 64 мс — >50 мс плохо    
-                    logger.emit("DSP_SLOW", level="WARNING",    
+                if blk_ms > 50:                  # блок 64 мс — >50 мс плохо
+                    logger.emit("DSP_SLOW", level="WARNING",
                                 ms=round(blk_ms, 1))    
-                self._qsize_t = getattr(self, '_qsize_t', 0.0)          
-                if now_s - self._qsize_t > 5.0:  # раз в 5 с          
-                    self._qsize_t = now_s          
-                    if brk:    
-                        logger.emit("DSP_BREAKDOWN",    
-                                    **{k: round(v, 1)    
-                                       for k, v in brk.items()})    
-                        brk.clear()    
+                self._qsize_t = getattr(self, '_qsize_t', 0.0)
+                if now_s - self._qsize_t > 5.0:  # раз в 5 с
+                    self._qsize_t = now_s
+                    if brk:
+                        logger.emit("DSP_BREAKDOWN",
+                                    **{k: round(v, 1)
+                                       for k, v in brk.items()})
+                        brk.clear()
                     # истёкшие грейс-записи suppression — переотправить      
                     if any(time.time() >= exp      
                            for exp in self._cw_suppress.values()):      
