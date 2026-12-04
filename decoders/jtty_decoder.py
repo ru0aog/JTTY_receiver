@@ -165,10 +165,17 @@ class JttyDecoder:
         # замер стоимости process() на блок — диагностика перегрузки        
         # worker'а (JTTY_DEC_DROP при qsize 64). Эмит раз в ~5 с:        
         # avg — фоновая стоимость, max — всплески на кадрах        
-        self._proc_ms_sum = 0.0        
-        self._proc_ms_n = 0        
-        self._proc_ms_max = 0.0        
-        self._proc_ms_t0 = time.monotonic()        
+        self._proc_ms_sum = 0.0          
+        self._proc_ms_n = 0          
+        self._proc_ms_max = 0.0          
+        self._proc_ms_t0 = time.monotonic()          
+        # раздельные таймеры этапов process(): где уходят 340-500 мс    
+        # на блок во время шторма — sync-скан, offset-оценки или метрики    
+        self._ms_metrics = 0.0      # _push_metrics (Гёрцель на блок)    
+        self._ms_sync = 0.0         # _find_sync (скан окна ~1400 поз.)    
+        self._ms_offset = 0.0       # _est_offset + _refine_start    
+        self._offset_calls = 0      # сколько раз дошли до offset-этапа    
+        self._frame_q_full = 0      # сколько раз _frame_q была полна    
 
         # состояние для отладки    
         self.sync_score = 0    
@@ -775,8 +782,10 @@ class JttyDecoder:
           frame_start — абсолютный индекс метрики старта кадра    
         Антидубль: один кадр отдаётся один раз — повторные sync    
         внутри помеченного диапазона возвращают sync=False."""    
-        block = np.asarray(block, dtype=np.float32)    
-        self._push_metrics(block)    
+        block = np.asarray(block, dtype=np.float32)      
+        _tm = time.monotonic()    
+        self._push_metrics(block)      
+        self._ms_metrics += (time.monotonic() - _tm) * 1000    
         frame = self._find_sync()    
         if frame is None:    
             return {'sync': False, 'score': self.sync_score,    
@@ -938,8 +947,10 @@ class JttyDecoder:
                         e0=f"{e[0]:.3f}", e1=f"{e[1]:.3f}",  
                         e2=f"{e[2]:.3f}", e3=f"{e[3]:.3f}",  
                         tone=int(np.argmax(e)))  
-        frame = self._find_sync()         
-        if frame is None:        
+        _tm = time.monotonic()    
+        frame = self._find_sync()           
+        self._ms_sync += (time.monotonic() - _tm) * 1000    
+        if frame is None:          
             self._proc_ms_acc(_pt0)    
             return self._pop_out()     # слить готовый текст из worker'а      
     
@@ -979,8 +990,10 @@ class JttyDecoder:
         self._offset_debug = None   # сброс — пара только для текущего кадра        
         applied_offset = 0.0        # фактически применённая коррекция        
         offset_valid = False        # оценка прошла проверку достоверности        
-        frame_start_smp = self._frame_start * self.hop          
-        frame_raw = self._raw_copy(frame_start_smp, N_SYM * self.nsps)          
+        self._offset_calls += 1    
+        _tm = time.monotonic()    
+        frame_start_smp = self._frame_start * self.hop            
+        frame_raw = self._raw_copy(frame_start_smp, N_SYM * self.nsps)            
         if frame_raw is None:        
             logger.emit("JTTY_RAW_MISS", pos=self._frame_start)        
         else:          
@@ -1008,9 +1021,10 @@ class JttyDecoder:
             if self._offset_debug_on:            
                 self._offset_debug = (data_z, data_z_new)  # nominal/shifted            
             data_z = data_z_new            
-            if use_off:    
-                applied_offset = use_off          
-                df = use_off          # точная оценка заменяет грубую              
+            if use_off:      
+                applied_offset = use_off            
+                df = use_off          # точная оценка заменяет грубую                
+            self._ms_offset += (time.monotonic() - _tm) * 1000    
     
             # гейт ложных sync: у настоящих кадров peak_ratio 23-28,        
             # у ложных 1.8-21 (по логам JTTY_OFFSET). Двойное условие —        
@@ -1130,8 +1144,9 @@ class JttyDecoder:
             # (3-4 хита на кадр) поставит дубли в очередь до того, как  
             # worker успеет декодировать и пометить _last_frame_end  
             self._last_frame_end = self._frame_start + 4 * N_SYM  
-        except queue.Full:        
-            # очередь переполнена: кадр ОТБРАСЫВАЕМ, а не декодируем      
+        except queue.Full:          
+            self._frame_q_full += 1    
+            # очередь переполнена: кадр ОТБРАСЫВАЕМ, а не декодируем        
             # синхронно — _decode_frame ~500 мс в worker-потоке      
             # превращает каждый блок в полсекунды работы, _in_q      
             # переполняется и начинается шторм JTTY_DEC_DROP.      
@@ -1152,14 +1167,22 @@ class JttyDecoder:
         self._proc_ms_n += 1    
         if ms > self._proc_ms_max:    
             self._proc_ms_max = ms    
-        if time.monotonic() - self._proc_ms_t0 > 5.0:    
-            logger.emit("JTTY_PROC_MS", f0=round(self.f0, 1),    
-                        n=self._proc_ms_n,    
-                        avg=round(self._proc_ms_sum / self._proc_ms_n, 2),    
-                        max=round(self._proc_ms_max, 2))    
-            self._proc_ms_sum = self._proc_ms_max = 0.0    
-            self._proc_ms_n = 0    
+        if time.monotonic() - self._proc_ms_t0 > 5.0:      
+            n = max(self._proc_ms_n, 1)    
+            logger.emit("JTTY_PROC_MS", f0=round(self.f0, 1),      
+                        n=self._proc_ms_n,      
+                        avg=round(self._proc_ms_sum / n, 2),      
+                        max=round(self._proc_ms_max, 2),      
+                        ms_metrics=round(self._ms_metrics / n, 2),    
+                        ms_sync=round(self._ms_sync / n, 2),    
+                        ms_offset=round(self._ms_offset / n, 2),    
+                        offset_calls=self._offset_calls,    
+                        frame_q_full=self._frame_q_full)    
+            self._proc_ms_sum = self._proc_ms_max = 0.0      
+            self._proc_ms_n = 0      
             self._proc_ms_t0 = time.monotonic()    
+            self._ms_metrics = self._ms_sync = self._ms_offset = 0.0    
+            self._offset_calls = self._frame_q_full = 0    
     
     def _pop_out(self):      
         """Готовый текст из worker'а (может быть '').    
