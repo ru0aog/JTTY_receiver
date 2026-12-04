@@ -106,19 +106,24 @@ def scan_proc_main(in_q, out_q, cfg):
             # триггер: hop новых данных И минимальное окно набрано    
             if since_scan < hop_n or len(ring) < min_n:      
                 continue      
-            since_scan = 0      
-            t_scan0 = time.monotonic()           # метрика длительности скана        
-            iwave = ring      
-            t0_abs = ring_end_t - len(ring) / FS_REF      
-            c0 = ana64a(iwave)      
-            n6 = len(iwave) // 2      
-            c0[n6:] = 0.0      
-            seg_end = t0_abs + len(iwave) / FS_REF      
-            # дальше без изменений: scan_chunk -> дедуп -> hits ->      
-            # confirm_periodic -> heartbeat -> out_q (scan_result + metric)      
-            for _spk, i0, j, pk_db in scan_chunk(      
-                    c0, n6, csync, ja, jb, i0_step, thr_db,      
-                    max_peaks=max_peaks):      
+            since_scan = 0        
+            t_scan0 = time.monotonic()           # метрика длительности скана          
+            iwave = ring        
+            t0_abs = ring_end_t - len(ring) / FS_REF        
+            t_ana0 = time.monotonic()            # --- тайминг этапов ---  
+            c0 = ana64a(iwave)        
+            n6 = len(iwave) // 2        
+            c0[n6:] = 0.0        
+            seg_end = t0_abs + len(iwave) / FS_REF        
+            ms_ana = (time.monotonic() - t_ana0) * 1000        
+            t_det0 = time.monotonic()        
+            n_peaks = 0                          # сырых пиков из scan_chunk        
+            # дальше без изменений: scan_chunk -> дедуп -> hits ->        
+            # confirm_periodic -> heartbeat -> out_q (scan_result + metric)        
+            for _spk, i0, j, pk_db in scan_chunk(        
+                    c0, n6, csync, ja, jb, i0_step, thr_db,        
+                    max_peaks=max_peaks):        
+                n_peaks += 1        
                 t = t0_abs + i0 / FS6         # абс. шкала — монотонная        
                 f = j * DF2      
                 # suppression: CW-сканер занял частоту — не трекаем    
@@ -141,10 +146,12 @@ def scan_proc_main(in_q, out_q, cfg):
                         break    
                 if dup:    
                     continue    
-                hits.append((t, f, pk_db))    
-                dedup.setdefault((kt, kf), []).append((t, f))    
-    
-            cut = seg_end - keep_s      
+                hits.append((t, f, pk_db))      
+                dedup.setdefault((kt, kf), []).append((t, f))      
+      
+            ms_detect = (time.monotonic() - t_det0) * 1000   # scan_chunk+дедуп        
+            t_prune0 = time.monotonic()        
+            cut = seg_end - keep_s        
             hits = [h for h in hits if h[0] > cut]      
             # выкидываем уже натреканные hits на подавленных частотах —    
             # иначе они продолжат heartbeat/confirm после suppress    
@@ -181,8 +188,11 @@ def scan_proc_main(in_q, out_q, cfg):
                 kept.sort(key=lambda h: -h[2])      
                 hits = kept[:hits_cap]      
     
-            confirmed = confirm_periodic(hits, min_hits=min_hits)    
-            # heartbeat: для каждой видимой частоты — время её последнего    
+            ms_prune = (time.monotonic() - t_prune0) * 1000  # вычистка+cap        
+            t_conf0 = time.monotonic()        
+            confirmed = confirm_periodic(hits, min_hits=min_hits)      
+            ms_confirm = (time.monotonic() - t_conf0) * 1000        
+            # heartbeat: для каждой видимой частоты — время её последнего      
             # hit. DSP продлевает жизнь декодера по СВОЕЙ частоте, а не по    
             # глобальному максимуму (иначе шумовой hit на другой частоте    
             # будет держать мёртвый декодер вечно).    
@@ -201,13 +211,18 @@ def scan_proc_main(in_q, out_q, cfg):
             # метрика: длительность скана и размер истории hits.      
             # Рост scan_ms с n_hits -> узкое место в confirm_periodic/      
             # дедупе (лечится cap'ом hits или меньшим SCAN_HITS_KEEP_S).      
-            out_q.put(('metric',        
-                       {'scan_ms': round(        
-                            (time.monotonic() - t_scan0) * 1000),        
-                        'n_hits': n_hits_raw,          # до cap — реальная нагрузка    
-                        'n_hits_kept': len(hits),      # после cap    
-                        'n_confirmed': len(confirmed),        
-                        'n_visible': len(vis)}))        
+            out_q.put(('metric',          
+                       {'scan_ms': round(          
+                            (time.monotonic() - t_scan0) * 1000),          
+                        'ms_ana': round(ms_ana),           # ana64a (FFT окна)      
+                        'ms_detect': round(ms_detect),     # scan_chunk + дедуп      
+                        'ms_prune': round(ms_prune),       # вычистка + cap      
+                        'ms_confirm': round(ms_confirm),   # confirm_periodic      
+                        'n_peaks': n_peaks,                # сырых пиков детекта      
+                        'n_hits': n_hits_raw,          # до cap — реальная нагрузка      
+                        'n_hits_kept': len(hits),      # после cap      
+                        'n_confirmed': len(confirmed),          
+                        'n_visible': len(vis)}))          
         except Exception as e:    
             import traceback    
             out_q.put(('error',    

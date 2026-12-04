@@ -158,10 +158,17 @@ class JttyDecoder:
                                                      # ~2 с и переоценивается      
                                                      # каждый блок; без дедупа      
                                                      # лог раздувается в 10-20x    
-        self._retry_pos = None                         # абс. позиция второго        
-                                                     # sync-кандидата: при      
-                                                     # CRC-фейле пробуем её      
-                                                     # до общего поиска      
+        self._retry_pos = None                         # абс. позиция второго          
+                                                     # sync-кандидата: при        
+                                                     # CRC-фейле пробуем её        
+                                                     # до общего поиска        
+        # замер стоимости process() на блок — диагностика перегрузки        
+        # worker'а (JTTY_DEC_DROP при qsize 64). Эмит раз в ~5 с:        
+        # avg — фоновая стоимость, max — всплески на кадрах        
+        self._proc_ms_sum = 0.0        
+        self._proc_ms_n = 0        
+        self._proc_ms_max = 0.0        
+        self._proc_ms_t0 = time.monotonic()        
 
         # состояние для отладки    
         self.sync_score = 0    
@@ -920,9 +927,10 @@ class JttyDecoder:
         return ''.join(chars).rstrip()  
   
     # -- основной вход ---------------------------------------------------------  
-    def process(self, block):  
-        block = np.asarray(block, dtype=np.float32)  
-        self._push_metrics(block)  
+    def process(self, block):    
+        _pt0 = time.monotonic()    
+        block = np.asarray(block, dtype=np.float32)    
+        self._push_metrics(block)    
         # контроль: раз в ~2 с — энергии 4 тонов и argmax последней метрики  
         if self._sym_idx % 256 < 4 and self._sym_q:  
             e = np.abs(self._sym_q[-1])  
@@ -930,9 +938,10 @@ class JttyDecoder:
                         e0=f"{e[0]:.3f}", e1=f"{e[1]:.3f}",  
                         e2=f"{e[2]:.3f}", e3=f"{e[3]:.3f}",  
                         tone=int(np.argmax(e)))  
-        frame = self._find_sync()       
-        if frame is None:      
-            return self._pop_out()     # слить готовый текст из worker'а    
+        frame = self._find_sync()         
+        if frame is None:        
+            self._proc_ms_acc(_pt0)    
+            return self._pop_out()     # слить готовый текст из worker'а      
     
         # пред-гейт ложных sync ДО _est_offset/_refine_start:        
         # по логам все настоящие кадры имеют score >= 11, все ложные —        
@@ -954,9 +963,10 @@ class JttyDecoder:
             # (настоящий sync в ±1-2 hop) остаётся доступной        
             if self._last_frame_end <= self._frame_start + 4 * N_SYM:        
                 self._last_frame_end = self._frame_start + 1        
+            self._proc_ms_acc(_pt0)    
             return self._pop_out()        
-    
-        data_z = np.array(frame[N_SYNC:])               # (46,4) комплексные            
+      
+        data_z = np.array(frame[N_SYNC:])               # (46,4) комплексные               
         # смещение частоты по фазам sync — только для логирования          
         # и w_step когерентной метрики (оценка грубая, для коррекции          
         # используется _est_offset по sync-шаблону).          
@@ -1026,11 +1036,12 @@ class JttyDecoder:
                             pr_min=round(pr_min, 1))        
                 # откат watermark как при CRC-фейле: соседняя позиция      
                 # (настоящий sync в ±1-2 hop) остаётся доступной      
-                if self._last_frame_end <= self._frame_start + 4 * N_SYM:      
-                    self._last_frame_end = self._frame_start + 1      
-                return self._pop_out()      
-    
-        data_e = np.abs(data_z) ** 2                    # энергии для SNR/argmax   
+                if self._last_frame_end <= self._frame_start + 4 * N_SYM:        
+                    self._last_frame_end = self._frame_start + 1        
+                self._proc_ms_acc(_pt0)    
+                return self._pop_out()        
+      
+        data_e = np.abs(data_z) ** 2                    # энергии для SNR/argmax     
         # SNR: пиковая тон-энергия vs медиана (как pt/pn в референсе)  
         pk = data_e.max(axis=1)  
         self.snr_db = float(10 * np.log10(  
@@ -1100,11 +1111,12 @@ class JttyDecoder:
             # НЕ закрываем кадр: позиция ушла в _tried, но соседняя        
             # sync-позиция (настоящий старт в ±1-2 hop) может дать        
             # метрики лучше — откатываем watermark как при CRC-фейле        
-            if self._last_frame_end <= self._frame_start + 4 * N_SYM:      
-                self._last_frame_end = self._frame_start + 1      
-            return self._pop_out()      
-
-        # кадр -> worker; при переполнении очереди кадр отбрасывается,  
+            if self._last_frame_end <= self._frame_start + 4 * N_SYM:        
+                self._last_frame_end = self._frame_start + 1        
+            self._proc_ms_acc(_pt0)    
+            return self._pop_out()        
+  
+        # кадр -> worker; при переполнении очереди кадр отбрасывается,    
         # а не копит отставание от реального времени  
         try:  
             # полусимвольные метрики для fallback-ранга — только если    
@@ -1118,20 +1130,38 @@ class JttyDecoder:
             # (3-4 хита на кадр) поставит дубли в очередь до того, как  
             # worker успеет декодировать и пометить _last_frame_end  
             self._last_frame_end = self._frame_start + 4 * N_SYM  
-        except queue.Full:      
-            # очередь переполнена (офлайн-прогон быстрее реального времени):    
-            # декодируем кадр синхронно здесь — не теряем его.    
-            # В реальном времени ветка почти недостижима (worker успевает).    
-            self._last_frame_end = self._frame_start + 4 * N_SYM      
-            logger.emit("JTTY_QUEUE_FULL", sync=self.sync_score)      
-            zhalf = (self._retune_data_zhalf(frame_raw, use_off)    
-                     if frame_raw is not None else None)    
-            self._decode_frame(          
-                (data_z, self.snr_db, self.sync_score,          
-                 self._frame_start, df, zhalf))    
-        return self._pop_out()  
+        except queue.Full:        
+            # очередь переполнена: кадр ОТБРАСЫВАЕМ, а не декодируем      
+            # синхронно — _decode_frame ~500 мс в worker-потоке      
+            # превращает каждый блок в полсекунды работы, _in_q      
+            # переполняется и начинается шторм JTTY_DEC_DROP.      
+            # Потерянный кадр остаётся в _frame_hist — retry      
+            # подхватит позицию, если она в _tried.      
+            self._last_frame_end = self._frame_start + 4 * N_SYM        
+            logger.emit("JTTY_FRAME_DROP", pos=self._frame_start,      
+                        score=self.sync_score,      
+                        snr=round(self.snr_db, 1),      
+                        qsize=self._frame_q.qsize())        
+        self._proc_ms_acc(_pt0)    
+        return self._pop_out()    
   
-    def _pop_out(self):    
+    def _proc_ms_acc(self, t0):    
+        """Накопить замер process(); раз в ~5 с эмитить avg/max."""    
+        ms = (time.monotonic() - t0) * 1000    
+        self._proc_ms_sum += ms    
+        self._proc_ms_n += 1    
+        if ms > self._proc_ms_max:    
+            self._proc_ms_max = ms    
+        if time.monotonic() - self._proc_ms_t0 > 5.0:    
+            logger.emit("JTTY_PROC_MS", f0=round(self.f0, 1),    
+                        n=self._proc_ms_n,    
+                        avg=round(self._proc_ms_sum / self._proc_ms_n, 2),    
+                        max=round(self._proc_ms_max, 2))    
+            self._proc_ms_sum = self._proc_ms_max = 0.0    
+            self._proc_ms_n = 0    
+            self._proc_ms_t0 = time.monotonic()    
+    
+    def _pop_out(self):      
         """Готовый текст из worker'а (может быть '').    
         Элементы _out: (text, frame_start); text=None — CRC-фейл,    
         откатываем антидубль до старта кадра для повторной попытки."""    
