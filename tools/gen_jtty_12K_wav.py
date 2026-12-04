@@ -1,11 +1,10 @@
 #!/usr/bin/env python3  
 # tools/gen_jtty_wav.py  
 # JTTY WAV generator: original TEXT5/CRC/TBCC/GRAY4 codec + CPFSK/AWGN.  
-# Backward-compatible CLI; launch GUI with --gui.  
+# GUI по умолчанию; любые CLI-флаги — режим генерации.  
 import argparse  
 import json  
 import math  
-import os  
 import wave  
 from pathlib import Path  
   
@@ -119,46 +118,53 @@ def message_frames(text):
             for i, a in enumerate(atoms)]  
   
   
-def synth(frames, f0, fs=DEFAULT_FS, offset=0.0, drift=0.0,  
-          gap_s=0.5, lead_s=0.5, random_phase=False, rng=None):  
-    """itone-кадры -> float32 CPFSK с непрерывной фазой.  
+def synth(messages, f0, *, fs=DEFAULT_FS, offset=0.0, drift=0.0,  
+          gap_s=0.5, lead_s=0.5, trail_s=1.0,  
+          random_phase=False, rng=None):  
+    """Список сообщений (каждое — список itone-кадров) -> float32 CPFSK.  
   
-    Дрейф считается по абсолютному времени файла (не замирает в паузах).  
-    100-мс хвост нижнего тона добавляется один раз в конце передачи,  
-    как в jtty_tx.cpp (tail_tone)."""  
+    Кадры внутри сообщения идут непрерывно, как в jtty_tx.cpp.  
+    После каждого сообщения — 100-мс хвост f0, затем пауза gap_s.  
+    Дрейф считается по абсолютному времени файла.  
+    В конце — trail_s тишины, чтобы декодер дочитал последний кадр."""  
     nsym = samples_per_symbol(fs)  
     lead = np.zeros(int(round(fs * lead_s)), dtype=np.float32)  
     gap = np.zeros(int(round(fs * gap_s)), dtype=np.float32)  
+    trail = np.zeros(int(round(fs * trail_s)), dtype=np.float32)  
     tail = int(round(fs * TAIL_S))  
     phase = (float(rng.uniform(0.0, 2.0 * np.pi))  
              if random_phase and rng is not None else 0.0)  
     t = 0.0  
     parts = [lead]  
-    t += len(lead) / fs  # дрейф идёт и во время lead  
+    t += len(lead) / fs  
   
-    for idx, fr in enumerate(frames):  
-        frame_samples = len(fr) * nsym  
-        # хвост f0 только после последнего кадра передачи  
-        seg_tail = tail if idx == len(frames) - 1 else 0  
-        seg = np.empty(frame_samples + seg_tail, dtype=np.float32)  
-        for i in range(len(seg)):  
+    for midx, msg in enumerate(messages):  
+        for fr in msg:  
+            seg = np.empty(len(fr) * nsym, dtype=np.float32)  
+            for i in range(len(seg)):  
+                f = f0 + offset + drift * t + fr[i // nsym] * TONE_STEP  
+                phase += 2.0 * np.pi * f / fs  
+                seg[i] = np.sin(phase)  
+                t += 1.0 / fs  
+            parts.append(seg)  
+        # хвост нижнего тона после каждого сообщения (EOM)  
+        tail_seg = np.empty(tail, dtype=np.float32)  
+        for i in range(tail):  
             f = f0 + offset + drift * t  
-            if i < frame_samples:  
-                f += fr[i // nsym] * TONE_STEP  
             phase += 2.0 * np.pi * f / fs  
-            seg[i] = np.sin(phase)  
+            tail_seg[i] = np.sin(phase)  
             t += 1.0 / fs  
-        parts.append(seg)  
-        if idx != len(frames) - 1:  
+        parts.append(tail_seg)  
+        if midx != len(messages) - 1:  
             parts.append(gap)  
-            t += len(gap) / fs  # дрейф продолжается во время паузы  
+            t += len(gap) / fs  
   
+    parts.append(trail)  
     return np.concatenate(parts)  
   
   
-def add_noise(sig, snr_db, seed=0):  
+def add_noise(sig, snr_db, rng):  
     """SNR относительно средней мощности всего файла (file SNR)."""  
-    rng = np.random.default_rng(seed)  
     noise = rng.standard_normal(len(sig)).astype(np.float32)  
     ps = float(np.mean(sig ** 2)) or 1.0  
     pn = float(np.mean(noise ** 2)) or 1.0  
@@ -185,20 +191,30 @@ def generate(args, fs=None):
     fs = int(fs or args.sample_rate)  
     if fs not in SUPPORTED_FS:  
         raise ValueError(f"Поддерживаются частоты: {SUPPORTED_FS}")  
-    rng = np.random.default_rng(None if args.random_seed else args.seed)  
+    seed = None if args.random_seed else args.seed  
+    rng_phase, rng_noise = (np.random.default_rng(s)  
+                            for s in np.random.SeedSequence(seed).spawn(2))  
   
     if args.no_signal:  
         dur = args.dur if args.dur > 0 else 18.0  
-        sig = (rng.standard_normal(int(round(fs * dur))) * 0.1).astype(np.float32)  
+        sig = (rng_noise.standard_normal(int(round(fs * dur))) * 0.1).astype(np.float32)  
         nframes = 0  
     else:  
-        frames = message_frames(args.text) * args.repeat  
-        sig = synth(frames, args.f0, fs=fs, offset=args.offset,  
-                    drift=args.df, gap_s=args.gap,  
-                    random_phase=args.random_phase, rng=rng)  
-        sig = add_noise(sig, args.snr,  
-                        None if args.random_seed else args.seed)  
-        nframes = len(frames)  
+        msg = message_frames(args.text)  
+        messages = [msg] * args.repeat  
+        # проверка Найквиста: верхний тон + дрейф за весь файл  
+        total_s = (args.lead if hasattr(args, "lead") else 0.5) + sum(  
+            len(m) * 59 * SYMBOL_S + TAIL_S for m in messages) \
+            + args.gap * (len(messages) - 1)  
+        f_max = args.f0 + args.offset + 3 * TONE_STEP + abs(args.df) * total_s  
+        if f_max >= fs / 2:  
+            raise ValueError(  
+                f"верхний тон {f_max:.1f} Гц выше Найквиста {fs / 2:.0f} Гц")  
+        sig = synth(messages, args.f0, fs=fs, offset=args.offset,  
+                    drift=args.df, gap_s=args.gap, trail_s=args.trail,  
+                    random_phase=args.random_phase, rng=rng_phase)  
+        sig = add_noise(sig, args.snr, rng_noise)  
+        nframes = len(msg) * args.repeat  
   
     stats = write_wav(args.out, sig, fs)  
     return {  
@@ -216,7 +232,10 @@ def _parser():
     ap.add_argument("--offset", type=float, default=0.0)  
     ap.add_argument("--df", type=float, default=0.0, help="дрейф, Гц/с")  
     ap.add_argument("--repeat", type=int, default=1)  
-    ap.add_argument("--gap", type=float, default=0.5)  
+    ap.add_argument("--gap", type=float, default=0.5,  
+                    help="пауза между сообщениями, с")  
+    ap.add_argument("--trail", type=float, default=1.0,  
+                    help="тишина после хвоста, с (нужна декодеру)")  
     ap.add_argument("--no-signal", action="store_true")  
     ap.add_argument("--dur", type=float, default=0.0)  
     ap.add_argument("--seed", type=int, default=0)  
@@ -336,7 +355,7 @@ class JttyGeneratorGUI:
                      state="readonly", width=23).grid(row=0, column=1, sticky="w", padx=6, pady=5)  
         self._entry(params, "Нижний тон f0, Гц", "f0", 953.125, 1)  
         self._entry(params, "Повторы", "repeat", 1, 2)  
-        self._entry(params, "Пауза между кадрами, с", "gap", 0.5, 3)  
+        self._entry(params, "Пауза между сообщениями, с", "gap", 0.5, 3)  
   
         chan_params = ttk.LabelFrame(channel, text="Частотные параметры", padding=8)  
         chan_params.pack(fill="x", pady=(0, 10))  
@@ -372,36 +391,34 @@ class JttyGeneratorGUI:
   
     def _get_args(self, out_path, fs):  
         from types import SimpleNamespace  
-        try:  
-            repeat = int(self.vars["repeat"].get())  
-            if repeat < 1:  
-                raise ValueError("Повторы должны быть не меньше 1")  
-            gap = float(self.vars["gap"].get())  
-            f0 = float(self.vars["f0"].get())  
-            snr = float(self.vars["snr"].get())  
-            offset = float(self.vars["offset"].get())  
-            df = float(self.vars["df"].get())  
-            dur = float(self.vars["dur"].get())  
-            seed = int(self.vars["seed"].get())  
-            if gap < 0 or dur < 0:  
-                raise ValueError("Пауза и длительность не могут быть отрицательными")  
-            text = self.text_widget.get("1.0", "end-1c")  
-            if not self.vars["no_signal"].get():  
-                text = normalize_jtty(text)  
-                if not text:  
-                    raise ValueError("Введите текст для передачи")  
-                if len(text) > MAX_TEXT_LEN:  
-                    raise ValueError(  
-                        f"Текст длиннее {MAX_TEXT_LEN} символов "  
-                        f"({len(text)}): не помещается в {MAX_FRAMES} кадров JTTY")  
-            return SimpleNamespace(  
-                text=text, f0=f0, snr=snr, offset=offset, df=df,  
-                repeat=repeat, gap=gap, no_signal=self.vars["no_signal"].get(),  
-                dur=dur, seed=seed, random_seed=self.vars["random_seed"].get(),  
-                random_phase=self.vars["random_phase"].get(),  
-                sample_rate=fs, out=out_path)  
-        except ValueError as exc:  
-            raise ValueError(str(exc))  
+        repeat = int(self.vars["repeat"].get())  
+        if repeat < 1:  
+            raise ValueError("Повторы должны быть не меньше 1")  
+        gap = float(self.vars["gap"].get())  
+        f0 = float(self.vars["f0"].get())  
+        snr = float(self.vars["snr"].get())  
+        offset = float(self.vars["offset"].get())  
+        df = float(self.vars["df"].get())  
+        dur = float(self.vars["dur"].get())  
+        seed = int(self.vars["seed"].get())  
+        if gap < 0 or dur < 0:  
+            raise ValueError("Пауза и длительность не могут быть отрицательными")  
+        text = self.text_widget.get("1.0", "end-1c")  
+        if not self.vars["no_signal"].get():  
+            text = normalize_jtty(text)  
+            if not text:  
+                raise ValueError("Введите текст для передачи")  
+            if len(text) > MAX_TEXT_LEN:  
+                raise ValueError(  
+                    f"Текст длиннее {MAX_TEXT_LEN} символов "  
+                    f"({len(text)}): не помещается в {MAX_FRAMES} кадров JTTY")  
+        return SimpleNamespace(  
+            text=text, f0=f0, snr=snr, offset=offset, df=df,  
+            repeat=repeat, gap=gap, trail=1.0,  
+            no_signal=self.vars["no_signal"].get(),  
+            dur=dur, seed=seed, random_seed=self.vars["random_seed"].get(),  
+            random_phase=self.vars["random_phase"].get(),  
+            sample_rate=fs, out=out_path)  
   
     def _generate(self):  
         from tkinter import messagebox  
@@ -412,31 +429,50 @@ class JttyGeneratorGUI:
             base = Path(self.out_var.get()).expanduser()  
             if not str(base).strip():  
                 raise ValueError("Укажите имя выходного файла")  
-            results = []  
+            if not base.suffix:  
+                base = base.with_suffix(".wav")  
+            jobs = []  
             for fs in rates:  
-                if len(rates) == 1:  
-                    target = base  
-                else:  
-                    target = base.with_name(f"{base.stem}_{fs // 1000}k{base.suffix or '.wav'}")  
-                args = self._get_args(str(target), fs)  
-                results.append(generate(args, fs))  
-            lines = []  
-            warnings = []  
-            for r in results:  
-                lines.append(  
-                    f"{r['path']}: {r['sample_rate']} Hz, {r['duration']:.2f} s, "  
-                    f"кадров: {r['nframes']}, peak={r['peak']:.3f}, "  
-                    f"clipping samples={r['clipped_samples']}")  
-                if r["clipped_samples"]:  
-                    warnings.append(  
-                        f"{r['path']}: {r['clipped_samples']} отсчётов "  
-                        "обрезано — фактический SNR файла искажён")  
-            self._append_log("\n".join(lines + warnings))  
-            self.status.set("Генерация завершена")  
-            messagebox.showinfo("JTTY WAV Generator", "\n".join(lines + warnings))  
+                target = base if len(rates) == 1 else base.with_name(  
+                    f"{base.stem}_{fs // 1000}k{base.suffix}")  
+                jobs.append((self._get_args(str(target), fs), fs))  
         except Exception as exc:  
+            messagebox.showerror("Ошибка", str(exc))  
+            return  
+  
+        self.generate_button.configure(state="disabled")  
+        self.status.set("Генерация…")  
+        import threading  
+        threading.Thread(target=self._worker, args=(jobs,),  
+                         daemon=True).start()  
+  
+    def _worker(self, jobs):  
+        try:  
+            results = [generate(args, fs) for args, fs in jobs]  
+            self.root.after(0, self._on_done, results, None)  
+        except Exception as exc:  
+            self.root.after(0, self._on_done, None, exc)  
+  
+    def _on_done(self, results, exc):  
+        from tkinter import messagebox  
+        self.generate_button.configure(state="normal")  
+        if exc is not None:  
             self.status.set("Ошибка генерации")  
             messagebox.showerror("Ошибка", str(exc))  
+            return  
+        lines, warnings = [], []  
+        for r in results:  
+            lines.append(  
+                f"{r['path']}: {r['sample_rate']} Hz, {r['duration']:.2f} s, "  
+                f"кадров: {r['nframes']}, peak={r['peak']:.3f}, "  
+                f"clipping samples={r['clipped_samples']}")  
+            if r["clipped_samples"]:  
+                warnings.append(  
+                    f"{r['path']}: {r['clipped_samples']} отсчётов "  
+                    "обрезано — фактический SNR файла искажён")  
+        self._append_log("\n".join(lines + warnings))  
+        self.status.set("Генерация завершена")  
+        messagebox.showinfo("JTTY WAV Generator", "\n".join(lines + warnings))  
   
     def _append_log(self, text):  
         self.log.configure(state="normal")  
@@ -529,8 +565,8 @@ def main():
     a = ap.parse_args()  
     if a.repeat < 1:  
         ap.error("--repeat должен быть не меньше 1")  
-    if a.gap < 0 or a.dur < 0:  
-        ap.error("--gap и --dur не могут быть отрицательными")  
+    if a.gap < 0 or a.dur < 0 or a.trail < 0:  
+        ap.error("--gap, --trail и --dur не могут быть отрицательными")  
     try:  
         result = generate(a, a.sample_rate)  
     except Exception as exc:  
