@@ -941,3 +941,62 @@ AudioSource (sounddevice / wav)
 
 
 
+  
+  
+## Диагностика производительности и UI (05d5d95)  
+  
+### 52. logger.log — AttributeError, шторм DECODER_ERROR  
+- **Файл:** `diagnostics/logger.py`  
+- **Симптом:** `DECODER_ERROR AttributeError("module  
+  'diagnostics.logger' has no attribute 'log'")` — сотни ошибок  
+  в секунду, реальные события JTTY_DEC_DROP/JTTY_DEC_ERR  
+  терялись.  
+- **Причина:** `jtty_scan_decoder`/`jtty_async` вызывают  
+  `logger.log('EVENT', {...})`, а в logger.py был только `emit()`.  
+- **Фикс:** алиас `def log(event, details=None, level="INFO")`  
+  -> `emit(event, level=level, **(details or {}))`.  
+- **Примечание:** первая версия алиаса `(level, event)` была  
+  неверной — реальные call-сайты передают event первым.  
+  
+### 53. JTTY-lane: SNR всегда 0.0 dB  
+- **Файлы:** `decoders/jtty_decoder.py`, `JTTY_receiver.py`  
+- **Причина:** `last_snr` не сохранялся в декодере; в lanes  
+  читался `rec[0].dec`, а обёртка `JttyAsyncDecoder` хранит  
+  декодер в `self._dec`.  
+- **Фикс:** `self.last_snr = None` в `__init__`,  
+  `self.last_snr = float(snr_db)` при успешном `JTTY_DECODE`;  
+  в lanes `getattr(rec[0], 'last_snr', None)` с fallback на  
+  `rec[0]._dec`.  
+  
+### 54. CW-lane: качество сигнала не отображалось  
+- **Файл:** `JTTY_receiver.py`  
+- **Фикс:** `q` из `CW_SCAN_CONFIRMED` сохраняется в  
+  `rec[3]` при `CW_DECODE_START`, выводится в lane как `q 0.89`.  
+  
+### 55. Форматирование lanes разное у CW и JTTY  
+- **Файл:** `JTTY_receiver.py` (`update_lanes`)  
+- **Фикс:** единая колонка качества шириной 7: `q 0.89 ` для CW,  
+  `31.3dB ` для JTTY; выравнивание mode/state/текста совпадает.  
+  
+### 56. Подписи полос декодеров на спектроскопе  
+- **Файл:** `JTTY_receiver.py` (`draw_bands`)  
+- **Фикс:** `create_text` с `f0 + state` вверху полосы (y=2,  
+  cyan, Consolas 8) на чёрной подложке (`create_rectangle` по  
+  `bbox`, `tag_lower` под текст) — граница полосы не сливается  
+  с надписью. Оба объекта с тегом 'band'.  
+  
+## Открыто (подтверждено замерами 05d5d95)  
+  
+### 57. Шторм JTTY_DEC_DROP — worker-потоки декодеров перегружены  
+- **Замеры:** `JTTY_DECODE ms≈95–100` (rung 1),  
+  `JTTY_CRC_FAIL ms≈490–550` (rung 4 + half) — каждый ложный  
+  кадр стоит ~0.5 с; очередь 64 заполняется за секунды.  
+  `DSP_BREAKDOWN`: scanner ~200 мс/5с, cw ~90–115 мс,  
+  jtty_scan 1–4 мс — DSP-поток НЕ перегружен, узкое место —  
+  worker-потоки JttyDecoder.  
+- **Данные для гейта:** настоящие sync — score 13,  
+  peak_ratio 23–28; ложные — score 7–9, peak_ratio 1.8–19.8.  
+- **План:** кандидат с `score < 10` допускать к декоду только  
+  при `peak_ratio >= 20` — отсев до постановки в `_frame_q`.  
+
+

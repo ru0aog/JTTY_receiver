@@ -93,17 +93,18 @@ class DspWorker(threading.Thread):
         self._next_scan_s = 0.0        # время следующего снимка для сканера    
         if getattr(config, 'JTTY_BAND_SCAN', False) and \
                 not getattr(config, 'FIXED_MODE', False):    
-            from scanner.jtty_band_scanner import JttyBandScanner    
-            self._band_scanner = JttyBandScanner()   # in_q/res_q внутри    
-            self._band_scanner.start()    
-        # CW band-сканер: f0 -> [dec, text, last_seen_s]    
-        self._cw_scanner = None      
-        self._cw_decoders = {}      
-        self._cw_last_hit = {}         # f -> last_activity (abs samples)      
-        self._cw_suppress = {}         # f -> expiry_s: грейс suppression        
-                                       # после CW_DECODE_CLOSE        
-        self._cw_ghosts = {}           # f0 -> [text, expiry_s]: lane        
-                                       # «догорает» после CW_DECODE_CLOSE        
+            from scanner.jtty_band_scanner import JttyBandScanner
+            self._band_scanner = JttyBandScanner()   # in_q/res_q внутри
+            self._band_scanner.start()
+        # CW band-сканер: f0 -> [dec, text, last_seen_s]
+        self._cw_scanner = None
+        self._cw_decoders = {}
+        self._cw_last_hit = {}         # f -> last_activity (abs samples)
+        self._cw_suppress = {}         # f -> expiry_s: грейс suppression
+                                       # после CW_DECODE_CLOSE
+        self._cw_ghosts = {}           # f0 -> [text, expiry_s]: lane
+                                       # «догорает» после CW_DECODE_CLOSE
+        self._jtty_ghosts = {}         # f0 -> [text, expiry_s]: то же для JTTY
         if getattr(config, 'CW_BAND_SCAN', False) and \
                 not getattr(config, 'FIXED_MODE', False):    
             from scanner.cw_band_scanner import CwBandScanner    
@@ -193,8 +194,9 @@ class DspWorker(threading.Thread):
             # очищаются, так что список пуст, но отправляем для    
             # консистентности контракта    
             self._band_scanner.set_suppressed([])      
-        self._cw_suppress.clear()        
-        self._cw_ghosts.clear()        
+        self._cw_suppress.clear()          
+        self._cw_ghosts.clear()          
+        self._jtty_ghosts.clear()        
         self._cw_decoders.clear()       # CwDecoder без close() — просто дроп        
         self._cw_last_hit.clear()      
         if self._cw_scanner is not None:    
@@ -545,8 +547,11 @@ class DspWorker(threading.Thread):
                             # Асинхронная обёртка: process() O(1) в DSP,        
                             # декод в worker-потоке — декодеры не мешают        
                             # друг другу и не рвут текст на сильных сигналах    
-                            dec = JttyAsyncDecoder(f_med)        
-                            self._scan_decoders[f_med] = [dec, '', now_s, 0.0]      
+                            dec = JttyAsyncDecoder(f_med)          
+                            # сигнал вернулся: продолжаем текст из ghost  
+                            ghost = self._jtty_ghosts.pop(f_med, None)  
+                            old_txt = ghost[0] if ghost else ''  
+                            self._scan_decoders[f_med] = [dec, old_txt, now_s, 0.0]        
                             logger.emit("JTTY_SCAN_DECODE_START",  
                                         f0=round(f_med, 2), hits=n_hits)  
                             
@@ -593,35 +598,42 @@ class DspWorker(threading.Thread):
                                             f=round(f_c, 1),  
                                             reason='decoder_budget')  
                                 continue  
-                            dec = CwDecoder(f_c)        
-                            # rec[3] = q подтверждения сканера (0..1) —        
-                            # оценка достоверности декода для lane        
-                            self._cw_decoders[f_c] = [dec, '', now_s, q]
-                            logger.emit("CW_DECODE_START",      
-                                        f=round(f_c, 2), q=round(q, 3))      
-                            # suppression: JTTY-сканер не трекает hits      
-                            # в полосе ±100 Гц вокруг CW-несущей;      
-                            # частота уходит из грейса — её покрывает      
-                            # живой декодер      
-                            self._cw_suppress.pop(f_c, None)        
-                            self._push_cw_suppression()        
-                            # сигнал вернулся — ghost не нужен        
-                            for gf in [g for g in self._cw_ghosts        
-                                       if abs(g - f_c) < 20.0]:        
-                                del self._cw_ghosts[gf]        
+                            dec = CwDecoder(f_c)          
+                            # сигнал вернулся: продолжаем текст из ghost —    
+                            # иначе lane стартует с пустой строки    
+                            old_txt = ''    
+                            for gf in [g for g in self._cw_ghosts    
+                                       if abs(g - f_c) < 20.0]:    
+                                old_txt = self._cw_ghosts.pop(gf)[0]    
+                                break    
+                            # rec[3] = q подтверждения сканера (0..1) —          
+                            # оценка достоверности декода для lane          
+                            self._cw_decoders[f_c] = [dec, old_txt, now_s, q]  
+                            logger.emit("CW_DECODE_START",
+                                        f=round(f_c, 2), q=round(q, 3))
+                            # suppression: JTTY-сканер не трекает hits
+                            # в полосе ±100 Гц вокруг CW-несущей;
+                            # частота уходит из грейса — её покрывает
+                            # живой декодер
+                            self._cw_suppress.pop(f_c, None)
+                            self._push_cw_suppression()
+                            # сигнал вернулся — ghost не нужен
+                            for gf in [g for g in self._cw_ghosts
+                                       if abs(g - f_c) < 20.0]:
+                                del self._cw_ghosts[gf]
   
-                # кормление сканерных декодеров + heartbeat + close      
-                for f0, rec in list(self._scan_decoders.items()):        
-                    dec = rec[0]      
-                    try:      
-                        _t = time.monotonic()    
-                        rec[1] = (rec[1] + dec.process(samples))[-4096:]      
+                # кормление сканерных декодеров + heartbeat + close
+                for f0, rec in list(self._scan_decoders.items()):
+                    dec = rec[0]
+                    try:
+                        _t = time.monotonic()
+                        rec[1] = (rec[1] + dec.process(samples))[-4096:]
                         brk['jtty_scan'] = brk.get('jtty_scan', 0.0) + \
-                            (time.monotonic() - _t) * 1000    
-                    except Exception as e:    
-                        logger.emit("DECODER_ERROR", level="ERROR",    
-                                    mode='JTTY_SCAN', details=repr(e))    
-                    # живём, пока сканер видит hits на этой частоте —    
+                            (time.monotonic() - _t) * 1000
+                    except Exception as e:
+                        logger.emit("DECODER_ERROR", level="ERROR",
+                                    mode='JTTY_SCAN', details=repr(e))
+                    # живём, пока сканер видит hits на этой частоте —
                     # last_hit_abs свежий (в пределах SCAN_LOST_S)    
                     hit_t = max((t for f, t in self._scan_last_hit.items()      
                                  if abs(f0 - f) < 40.0), default=0.0)      
@@ -631,12 +643,17 @@ class DspWorker(threading.Thread):
                     # нет — т.е. сигнал реально ушёл, а не просто молчит    
                     lost_s = getattr(config, 'SCAN_LOST_S', 30.0)    
                     any_hit = max(self._scan_last_hit.values(), default=0.0)    
-                    if (now_s - max(hit_t, rec[2]) > lost_s    
-                            and now_s - any_hit < lost_s):    
-                        dec.close()    
-                        del self._scan_decoders[f0]        
-                        logger.emit("JTTY_SCAN_DECODE_CLOSE",      
-                                    f0=round(f0, 2), reason='lost')      
+                    if (now_s - max(hit_t, rec[2]) > lost_s      
+                            and now_s - any_hit < lost_s):      
+                        dec.close()      
+                        del self._scan_decoders[f0]          
+                        logger.emit("JTTY_SCAN_DECODE_CLOSE",        
+                                    f0=round(f0, 2), reason='lost')        
+                        # ghost-lane: текст догорает, как у CW  
+                        if rec[1]:  
+                            self._jtty_ghosts[f0] = [  
+                                rec[1],  
+                                now_s + getattr(config, 'CW_GHOST_S', 60.0)]  
   
                 # кормление CW-декодеров + heartbeat + close  
                 cw_lost_s = getattr(config, 'CW_SCAN_LOST_S', 30.0)  
@@ -695,24 +712,37 @@ class DspWorker(threading.Thread):
                     lanes.append((-(1 + k), f0,          
                                   4 * config.JTTY_TONE_STEP, snr,          
                                   'JTTY', 'scan', rec[1][-60:]))          
-                # сканерные CW-декодеры — псевдо-треки, id -100..-199;        
-                # snr-поле = q подтверждения сканера (0..1, не дБ)        
-                for k, (f0, rec) in enumerate(          
-                        self._cw_decoders.items()):          
-                    lanes.append((-(100 + k), f0, 30.0,          
-                                  rec[3] if len(rec) > 3 else 0.0,          
-                                  'CW', 'scan', rec[1][-60:]))          
-                # ghost-lanes: закрытые CW-декодеры «догорают» —        
-                # полоса и последний текст видны ещё CW_GHOST_S        
-                for k, (f0, (txt, exp)) in enumerate(        
-                        list(self._cw_ghosts.items())):        
-                    if now_s >= exp:        
-                        del self._cw_ghosts[f0]        
-                        continue        
-                    lanes.append((-(200 + k), f0, 30.0, 0.0,        
-                                  'CW', 'lost', txt[-60:]))        
-                self._emit("frame", spectrum=sp,        
-                           tracks=lanes[:config.MAX_LANES])        
+                # сканерные CW-декодеры — псевдо-треки, id -100..-199;
+                # snr-поле = q подтверждения сканера (0..1, не дБ)
+                for k, (f0, rec) in enumerate(
+                        self._cw_decoders.items()):
+                    lanes.append((-(100 + k), f0, 30.0,
+                                  rec[3] if len(rec) > 3 else 0.0,
+                                  'CW', 'scan', rec[1][-60:]))
+                # ghost-lanes: закрытые CW-декодеры «догорают» —
+                # полоса и последний текст видны ещё CW_GHOST_S
+                for k, (f0, (txt, exp)) in enumerate(
+                        list(self._cw_ghosts.items())):
+                    if now_s >= exp:
+                        del self._cw_ghosts[f0]
+                        continue
+                    lanes.append((-(200 + k), f0, 30.0, 0.0,
+                                  'CW', 'lost', txt[-60:]))
+                # то же для JTTY: id -300..-399, bw = 4 тона
+                for k, (f0, (txt, exp)) in enumerate(          
+                        list(self._jtty_ghosts.items())):
+                    if now_s >= exp:
+                        del self._jtty_ghosts[f0]
+                        continue
+                    lanes.append((-(300 + k), f0,
+                                  4 * config.JTTY_TONE_STEP, 0.0,
+                                  'JTTY', 'lost', txt[-60:]))
+                # стабильный порядок: треки по id, псевдо-lanes по f0 —
+                # иначе enumerate-id сдвигаются при open/close декодеров
+                # и строки прыгают по окну
+                lanes.sort(key=lambda l: (l[0] >= 0, l[1]))
+                self._emit("frame", spectrum=sp,
+                           tracks=lanes[:config.MAX_LANES])
                 # --- диагностика производительности ---    
                 blk_ms = (time.monotonic() - t_blk0) * 1000    
                 if blk_ms > 50:                  # блок 64 мс — >50 мс плохо    
