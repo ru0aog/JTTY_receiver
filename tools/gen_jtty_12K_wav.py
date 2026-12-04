@@ -1,7 +1,59 @@
 #!/usr/bin/env python3  
-# tools/gen_jtty_wav.py  
-# JTTY WAV generator: original TEXT5/CRC/TBCC/GRAY4 codec + CPFSK/AWGN.  
-# GUI по умолчанию; любые CLI-флаги — режим генерации.  
+# -*- coding: utf-8 -*-  
+# tools/gen_jtty_12K_wav.py — генератор тестовых WAV-файлов JTTY.  
+#  
+# Автор генератора: ru0aog (https://github.com/ru0aog)  
+#  
+# Протокол и кодек JTTY разработаны командой WSJT-X  
+# (Joe Taylor, K1JT, и соавторы):  
+#   - проект WSJT-X:    https://wsjt-x.sourceforge.io  
+#   - исходники:        https://sourceforge.net/p/wsjt/wsjtx/ci/master/tree/  
+#   - референс-кодек:   refs/jtty/ в репозитории JTTY_receiver  
+#                       (jtty_source_codec.f90, tbcc.f90, jtty_fec_mod.f90,  
+#                        gen_jttywave.f90, waveform_kernels.f90)  
+#   - описание протокола: refs/jtty/jtty_design.md,  
+#                         refs/jtty/jtty_source_encoding.txt  
+#  
+# Назначение  
+# ----------  
+# Создаёт WAV-файлы с сигналом JTTY для тестирования декодеров  
+# (JTTY_receiver, WSJT-X) без реального эфира и передатчика.  
+#  
+# Кодек (бит-в-бит соответствует референсу WSJT-X):  
+#   - TEXT5: 5 символов -> 30 бит (base-64, алфавит JTTY_ALPHABET);  
+#   - кадр 46 бит: 32 бита payload + 2 бита типа + 12 бит CRC12 (0x80F);  
+#   - FEC: tail-biting свёрточный код r=1/2, K=32, полиномы 0o1167/0o1545;  
+#   - 59 символов кадра: 13 sync (IS13) + 46 данных, 4-FSK, Gray-маппинг;  
+#   - символ 32 мс, шаг тонов 31.25 Гц, кадр 1.888 с;  
+#   - сообщение: до 16 кадров (80 символов), последний кадр с EOM=1.  
+#  
+# Форма сигнала (соответствует waveform_kernels.f90, BT=2.0):  
+#   - GFSK: переходы между тонами — erfc-ступенька, окно ±0.4 символа  
+#     на границе (k = 2*pi*sqrt(2/ln2), как gaussian_tail_coefficients);  
+#   - ramp 4 мс (nsym/8) raised-cosine на старте и конце сообщения;  
+#   - фаза непрерывна через всё сообщение и между сообщениями;  
+#   - хвост 100 мс на f0 после каждого сообщения (как jtty_tx.cpp).  
+#  
+# Канал и помехи (тестовые надстройки, в референсе отсутствуют):  
+#   - AWGN с заданным SNR (file SNR, относительно средней мощности);  
+#   - частотный offset и линейный дрейф частоты, Гц/с;  
+#   - уровень сигнала 0..1 (по умолчанию 0.3 ~ -10 dBFS);  
+#   - повторы сообщения с паузой, тишина в конце файла;  
+#   - режим "только шум" для калибровки.  
+#  
+# Режимы работы:  
+#   - без аргументов — GUI (tkinter): параметры, профили, лог;  
+#   - любые CLI-флаги — пакетная генерация одного файла.  
+#  
+# Примеры:  
+#   python tools/gen_jtty_12K_wav.py                      # GUI  
+#   python tools/gen_jtty_12K_wav.py --text "RU0AOG/B" --out test.wav  
+#   python tools/gen_jtty_12K_wav.py --snr -10 --repeat 3 --gap 1.0  
+#  
+# Проверка результата:  
+#   python tools/run_offline.py test.wav --mode jtty --f0 1500 --json  
+
+
 import argparse  
 import json  
 import math  
@@ -161,15 +213,17 @@ def synth(messages, f0, *, fs=DEFAULT_FS, offset=0.0, drift=0.0,
         tones = [tone for fr in msg for tone in fr]  
         n_msg = len(tones) * nsym + tail  
         freq = np.empty(n_msg, dtype=np.float64)  
-        half = nsym // 2                         # переход: ±полсимвола от границы  
-        prev = 0.0                               # до сообщения — тон f0  
+        half = nsym // 2                         # центр массива step  
+        w = int(0.4 * nsym)                      # окно ±0.4 символа,  
+                                                 # как region_samples=0.8*nsps  
+                                                 # в waveform_kernels.f90  
         pos = 0  
         for tone in tones:  
             freq[pos:pos + nsym] = tone  
             pos += nsym  
         freq[pos:] = 0.0                         # хвост — тон f0  
-        # сглаживание: окно nsym, центрированное на каждой границе,  
-        # где тон меняется (как H(s) в waveform_kernels.f90)  
+        # сглаживание: окно ±0.4 символа, центрированное на каждой  
+        # границе, где тон меняется (как H(s) в waveform_kernels.f90)  
         boundaries = [0] + [i for i in range(1, len(tones))  
                             if tones[i] != tones[i - 1]] + [len(tones)]  
         for b in boundaries:  
@@ -179,8 +233,8 @@ def synth(messages, f0, *, fs=DEFAULT_FS, offset=0.0, drift=0.0,
             if not d:  
                 continue  
             c = b * nsym                         # центр перехода — граница  
-            lo = max(0, c - half)  
-            hi = min(n_msg, c + half)  
+            lo = max(0, c - w)  
+            hi = min(n_msg, c + w)  
             seg_step = step[half - (c - lo): half + (hi - c)]  
             freq[lo:hi] = old + d * seg_step  
   
