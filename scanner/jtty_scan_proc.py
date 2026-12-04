@@ -152,15 +152,36 @@ def scan_proc_main(in_q, out_q, cfg):
                 hits = [h for h in hits    
                         if not any(abs(h[1] - sf) < 100.0    
                                    for sf in suppressed)]    
-            # пересборка dedup-индекса по живым hits — дешевле, чем    
-            # точечное удаление; раз в скан, O(len(hits))    
-            dedup = {}      
-            for ht, hf, _ in hits:      
-                dedup.setdefault((int(ht / (2 * dedup_dt)),    
-                                  int(hf / (2 * dedup_df))),    
-                                 []).append((ht, hf))    
-  
-            confirmed = confirm_periodic(hits, min_hits=min_hits)  
+            # пересборка dedup-индекса по живым hits — дешевле, чем      
+            # точечное удаление; раз в скан, O(len(hits))      
+            dedup = {}        
+            for ht, hf, _ in hits:        
+                dedup.setdefault((int(ht / (2 * dedup_dt)),      
+                                  int(hf / (2 * dedup_df))),      
+                                 []).append((ht, hf))      
+    
+            # cap на hits: при шторме (десятки hits на шуме) confirm_periodic      
+            # растёт сверхлинейно — scan_ms уходил за 7 с при интервале ~3 с.      
+            # Per-frequency cap: топ-N внутри каждой частотной группы      
+            # (~150 Гц — полоса JTTY-сигнала), затем общий лимит по pk_db.      
+            # Глобальный топ-N вытеснял слабый настоящий сигнал шумовым      
+            # штормом на соседней частоте (1800.29 терялся при шторме на 952).      
+            hits_cap = cfg.get('SCAN_HITS_CAP', 12)      
+            per_f_cap = cfg.get('SCAN_HITS_PER_F', 4)      
+            f_group = cfg.get('SCAN_HITS_FGROUP_HZ', 150.0)      
+            n_hits_raw = len(hits)      
+            if len(hits) > hits_cap:      
+                groups = {}      
+                for h in hits:      
+                    groups.setdefault(int(h[1] / f_group), []).append(h)      
+                kept = []      
+                for g in groups.values():      
+                    g.sort(key=lambda h: -h[2])      
+                    kept.extend(g[:per_f_cap])      
+                kept.sort(key=lambda h: -h[2])      
+                hits = kept[:hits_cap]      
+    
+            confirmed = confirm_periodic(hits, min_hits=min_hits)    
             # heartbeat: для каждой видимой частоты — время её последнего    
             # hit. DSP продлевает жизнь декодера по СВОЕЙ частоте, а не по    
             # глобальному максимуму (иначе шумовой hit на другой частоте    
@@ -180,12 +201,13 @@ def scan_proc_main(in_q, out_q, cfg):
             # метрика: длительность скана и размер истории hits.      
             # Рост scan_ms с n_hits -> узкое место в confirm_periodic/      
             # дедупе (лечится cap'ом hits или меньшим SCAN_HITS_KEEP_S).      
-            out_q.put(('metric',      
-                       {'scan_ms': round(      
-                            (time.monotonic() - t_scan0) * 1000),      
-                        'n_hits': len(hits),      
-                        'n_confirmed': len(confirmed),      
-                        'n_visible': len(vis)}))      
+            out_q.put(('metric',        
+                       {'scan_ms': round(        
+                            (time.monotonic() - t_scan0) * 1000),        
+                        'n_hits': n_hits_raw,          # до cap — реальная нагрузка    
+                        'n_hits_kept': len(hits),      # после cap    
+                        'n_confirmed': len(confirmed),        
+                        'n_visible': len(vis)}))        
         except Exception as e:    
             import traceback    
             out_q.put(('error',    

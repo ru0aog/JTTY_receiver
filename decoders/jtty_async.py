@@ -59,12 +59,18 @@ class JttyAsyncDecoder:
                 continue  
             if blk is None:    
                 break    
-            if blk is _GAP:    
-                # разрыв потока: сброс в потоке-владельце состояния    
-                self._dec.reset_after_discontinuity()    
-                logger.log('JTTY_DISCONTINUITY',    
-                           {'f0': round(self.f0, 2), 'reason': 'queue_evict'})    
-                continue    
+            if blk is _GAP:      
+                # разрыв потока: сброс в потоке-владельце состояния      
+                try:      
+                    self._dec.reset_after_discontinuity()      
+                except AttributeError:      
+                    pass   # метод ещё не добавлен в JttyDecoder      
+                except Exception as e:      
+                    logger.log('JTTY_DEC_ERR',      
+                               {'f0': round(self.f0, 2), 'err': repr(e)})      
+                logger.log('JTTY_DISCONTINUITY',      
+                           {'f0': round(self.f0, 2), 'reason': 'queue_evict'})      
+                continue      
             try:      
                 txt = self._dec.process(blk)      
                 if txt:    
@@ -74,12 +80,18 @@ class JttyAsyncDecoder:
                 logger.log('JTTY_DEC_ERR',    
                            {'f0': round(self.f0, 2), 'err': repr(e)})    
   
-    def close(self):  
-        self.closed = True  
-        self._stop.set()  
-        try:  
-            self._in_q.put_nowait(None)  
-        except queue.Full:  
-            pass  
-        self._worker.join(timeout=3.0)  
-        self._dec.close()  
+    def close(self):    
+        self.closed = True    
+        self._stop.set()    
+        # sentinel должен дойти: при полной очереди вытесняем один элемент    
+        for _ in range(2):    
+            try:    
+                self._in_q.put_nowait(None)    
+                break    
+            except queue.Full:    
+                try:    
+                    self._in_q.get_nowait()    
+                except queue.Empty:    
+                    break    
+        self._worker.join(timeout=3.0)    
+        self._dec.close()    
