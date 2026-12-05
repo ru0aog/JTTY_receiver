@@ -26,7 +26,9 @@
 #   - FEC: tail-biting свёрточный код r=1/2, K=32, полиномы 0o1167/0o1545;  
 #   - 59 символов кадра: 13 sync (IS13) + 46 данных, 4-FSK, Gray-маппинг;  
 #   - символ 32 мс, шаг тонов 31.25 Гц, кадр 1.888 с;  
-#   - сообщение: до 16 кадров (80 символов), последний кадр с EOM=1.  
+#   - сообщение: до 16 кадров (80 символов) по протоколу;    
+#     генератор длинные посылки не режет, EOM=1 ставится    
+#     на каждом 8-м кадре и на последнем.    
 #  
 # Русский регистр (флаг --rus / чекбокс в GUI):  
 #   - атом 'XXXX: апостроф в первой позиции — маркер регистра,  
@@ -49,7 +51,7 @@
 # Канал и помехи (тестовые надстройки, в референсе отсутствуют):  
 #   - AWGN с заданным SNR (file SNR, относительно средней мощности);  
 #   - частотный offset и линейный дрейф частоты, Гц/с;  
-#   - уровень сигнала 0..1 (по умолчанию 0.3 ~ -10 dBFS);  
+#   - уровень сигнала в дБ (dBFS, по умолчанию -10);    
 #   - повторы сообщения с паузой, тишина в конце файла;  
 #   - режим "только шум" для калибровки.  
 #  
@@ -85,10 +87,13 @@ GRAY4 = [0, 1, 3, 2]
 ALPHABET = ("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"  
             " +-./?!\"#$%,&*()_'=[]{}<>|:;")  
 TAIL_S = 0.1  
-DEFAULT_LEVEL = 0.3        # ~-10 dBFS, типичный уровень для WSJT-X  
+DEFAULT_LEVEL_DB = -10.0   # dBFS, типичный уровень для WSJT-X    
 MAX_FRAMES = 16          # лимит WSJT-X (JTTY_MAX_FRAMES в jtty_tx.cpp);    
                          # справочно — генератор длинные посылки не режет    
-MAX_TEXT_LEN = 80        # 16 кадров * 5 символов (справочно)    
+MAX_TEXT_LEN = 80        # 16 кадров * 5 символов (справочно)
+EOM_PERIOD = 8           # EOM на каждом 8-м кадре — вдвое чаще, чем    
+                         # протокольные 16: потеря одного хвостового    
+                         # кадра не гасит посылку дальше ближайших 8    
   
 # --- Русский регистр -------------------------------------------------------  
 # Маркер: апостроф в первой позиции TEXT5-атома.  
@@ -267,7 +272,8 @@ def encode_russian_segment(seg):
   
   
 def message_frames(text, rus=False):  
-    """Текст -> TEXT5-атомы; EOM только у последнего кадра.  
+    """Текст -> TEXT5-атомы; EOM на каждом EOM_PERIOD-м кадре    
+    и у последнего (устойчивость к потере хвостового кадра).    
     rus=True: кириллица кодируется атомами 'XXXX (русский регистр),  
     латиница — обычными 5-символьными атомами."""  
     text = normalize_jtty(text)    
@@ -282,10 +288,15 @@ def message_frames(text, rus=False):
                 atoms.extend(seg[i:i + 5] for i in range(0, len(seg), 5))    
     else:    
         atoms = [text[i:i + 5] for i in range(0, len(text), 5)]    
-    # Лимит MAX_FRAMES не проверяем: генератор тестовый, длинные    
-    # посылки допустимы. WSJT-X декодирует только первые 16 кадров.    
-    return [build_frame(text5_payload(a, eom=(i == len(atoms) - 1)))  
-            for i, a in enumerate(atoms)]  
+    # Лимит MAX_FRAMES не проверяем: генератор тестовый, длинные      
+    # посылки допустимы. WSJT-X декодирует только первые 16 кадров.      
+    # EOM ставится на каждом EOM_PERIOD-м кадре и на последнем:      
+    # при потере хвостового кадра декодер сбросит сообщение      
+    # на ближайшем EOM, а не дождётся конца посылки.      
+    return [build_frame(text5_payload(    
+                a, eom=(i % EOM_PERIOD == EOM_PERIOD - 1    
+                        or i == len(atoms) - 1)))    
+            for i, a in enumerate(atoms)]    
   
   
 def _gfsk_step(n):  
@@ -300,7 +311,7 @@ def _gfsk_step(n):
   
   
 def synth(messages, f0, *, fs=DEFAULT_FS, offset=0.0, drift=0.0,  
-          gap_s=0.5, lead_s=0.5, trail_s=1.0, level=DEFAULT_LEVEL,  
+          gap_s=0.5, lead_s=0.5, trail_s=1.0, level=0.3,  
           random_phase=False, rng=None):  
     """Список сообщений (каждое — список itone-кадров) -> float32 GFSK.  
   
@@ -425,10 +436,11 @@ def generate(args, fs=None):
         if f_max >= fs / 2:  
             raise ValueError(  
                 f"верхний тон {f_max:.1f} Гц выше Найквиста {fs / 2:.0f} Гц")  
-        sig = synth(messages, args.f0, fs=fs, offset=args.offset,  
-                    drift=args.df, gap_s=args.gap, trail_s=args.trail,  
-                    level=args.level,  
-                    random_phase=args.random_phase, rng=rng_phase)  
+        level = 10.0 ** (args.level_db / 20.0)   # dBFS -> амплитуда    
+        sig = synth(messages, args.f0, fs=fs, offset=args.offset,    
+                    drift=args.df, gap_s=args.gap, trail_s=args.trail,    
+                    level=level,    
+                    random_phase=args.random_phase, rng=rng_phase)    
         sig = add_noise(sig, args.snr, rng_noise)  
         peak = float(np.max(np.abs(sig)))  
         if peak > 0.98:                      # запас 0.02 до клиппинга  
@@ -459,8 +471,9 @@ def _parser():
                     help="пауза между сообщениями, с")  
     ap.add_argument("--trail", type=float, default=1.0,  
                     help="тишина после хвоста, с (нужна декодеру)")  
-    ap.add_argument("--level", type=float, default=DEFAULT_LEVEL,  
-                    help="амплитуда сигнала 0..1 (по умолчанию %(default)s)")  
+    ap.add_argument("--level-db", type=float, default=DEFAULT_LEVEL_DB,    
+                    dest="level_db",    
+                    help="уровень сигнала, дБFS (<=0; по умолчанию %(default)s)")    
     ap.add_argument("--no-signal", action="store_true")  
     ap.add_argument("--dur", type=float, default=0.0)  
     ap.add_argument("--seed", type=int, default=0)  
@@ -514,16 +527,42 @@ class JttyGeneratorGUI:
         ttk = self.ttk  
         ttk.Label(parent, text=label).grid(row=row, column=col, sticky="w", padx=6, pady=5)  
         v = self.var(name, default)  
-        e = ttk.Entry(parent, textvariable=v, width=width)  
-        e.grid(row=row, column=col + 1, sticky="ew", padx=6, pady=5)  
-        return e  
+        e = ttk.Entry(parent, textvariable=v, width=width)    
+        e.grid(row=row, column=col + 1, sticky="ew", padx=6, pady=5)    
+        self._bind_cyr_hotkeys(e)    
+        return e    
   
     def _check(self, parent, label, name, default, row, col=0):  
         v = self.var(name, default)  
         self.ttk.Checkbutton(parent, text=label, variable=v).grid(  
             row=row, column=col, columnspan=2, sticky="w", padx=6, pady=5)  
         return v  
+
+    def _bind_cyr_hotkeys(self, widget):  
+        """Ctrl+C/V/X/A в русской раскладке: Tkinter привязывает  
+        сочетания к латинским keysym, поэтому кириллические  
+        Control-клавиши маппируем на стандартные виртуальные события.  
+        Кириллические буквы нельзя подставить в имя события  
+        (<Control-KeyPress-с> -> TclError), поэтому ловим все  
+        Control-KeyPress и смотрим event.keysym."""  
+        pairs = {  
+            'Cyrillic_ES': '<<Copy>>',       # С -> Ctrl+C  
+            'Cyrillic_EM': '<<Paste>>',      # М -> Ctrl+V  
+            'Cyrillic_CHE': '<<Cut>>',       # Ч -> Ctrl+X  
+            'Cyrillic_EF': '<<SelectAll>>',  # Ф -> Ctrl+A  
+            'Cyrillic_YA': '<<Undo>>',       # Я -> Ctrl+Z  
+            'Cyrillic_EN': '<<Redo>>',       # Н -> Ctrl+Y  
+        }  
   
+        def _on_ctrl_key(event, _pairs=pairs):  
+            virtual = _pairs.get(event.keysym)  
+            if virtual:  
+                event.widget.event_generate(virtual)  
+                return "break"  
+            return None  
+  
+        widget.bind("<Control-KeyPress>", _on_ctrl_key, add="+")  
+
     def _build(self):  
         tk, ttk = self.tk, self.ttk  
         outer = ttk.Frame(self.root, padding=10)  
@@ -561,10 +600,11 @@ class JttyGeneratorGUI:
   
         textbox = ttk.LabelFrame(signal, text="Текст передачи (TEXT5)", padding=8)  
         textbox.pack(fill="both", expand=True, pady=(0, 10))  
-        self.text_widget = tk.Text(textbox, height=5, wrap="word", undo=True)  
-        self.text_widget.pack(fill="both", expand=True)  
-        self.text_widget.insert("1.0", "RU0AOG/B RU0AOG/B TESTING BEACON")  
-        rus_var = self.var("rus", False)  
+        self.text_widget = tk.Text(textbox, height=5, wrap="word", undo=True)    
+        self.text_widget.pack(fill="both", expand=True)    
+        self.text_widget.insert("1.0", "VVV RU0AOG/B RU0AOG/B TESTING BEACON ПРИВЕТ ВСЕМ!!! ПРОВЕРКА КИРИЛЛИЦЫ В JTTY")
+        self._bind_cyr_hotkeys(self.text_widget)    
+        rus_var = self.var("rus", True)    
         ttk.Checkbutton(textbox, variable=rus_var,  
                         text="Русский регистр: кириллица атомами 'XXXX"  
                         ).pack(anchor="w", pady=(6, 0))  
@@ -589,7 +629,8 @@ class JttyGeneratorGUI:
         self._entry(params, "Нижний тон f0, Гц", "f0", 1500.0, 1)  
         self._entry(params, "Повторы", "repeat", 1, 2)  
         self._entry(params, "Пауза между сообщениями, с", "gap", 0.5, 3)  
-        self._entry(params, "Уровень сигнала 0..1", "level", DEFAULT_LEVEL, 4)  
+        self._entry(params, "Уровень сигнала, дБFS", "level_db",    
+                    DEFAULT_LEVEL_DB, 4)    
   
         chan_params = ttk.LabelFrame(channel, text="Частотные параметры", padding=8)  
         chan_params.pack(fill="x", pady=(0, 10))  
@@ -607,9 +648,10 @@ class JttyGeneratorGUI:
   
         filebox = ttk.LabelFrame(output, text="Выходной файл", padding=8)  
         filebox.pack(fill="x", pady=(0, 10))  
-        self.out_var = self.var("out", "jtty_test.wav")  
-        ttk.Entry(filebox, textvariable=self.out_var).pack(  
-            side="left", fill="x", expand=True, padx=(0, 8))  
+        self.out_var = self.var("out", "jtty_test_ru.wav")  
+        out_entry = ttk.Entry(filebox, textvariable=self.out_var)    
+        out_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))    
+        self._bind_cyr_hotkeys(out_entry)  
         ttk.Button(filebox, text="Обзор…", command=self._browse).pack(side="right")  
   
         info = ttk.LabelFrame(output, text="Формат", padding=8)  
@@ -637,12 +679,12 @@ class JttyGeneratorGUI:
         df = float(self.vars["df"].get())  
         dur = float(self.vars["dur"].get())  
         seed = int(self.vars["seed"].get())  
-        level = float(self.vars["level"].get())  
+        level_db = float(self.vars["level_db"].get())    
         rus = self.vars["rus"].get()  
         if gap < 0 or dur < 0:  
             raise ValueError("Пауза и длительность не могут быть отрицательными")  
-        if not 0.0 < level <= 1.0:  
-            raise ValueError("Уровень должен быть в (0, 1]")  
+        if level_db > 0.0:    
+            raise ValueError("Уровень не может быть выше 0 дБFS")    
         text = self.text_widget.get("1.0", "end-1c")  
         if not self.vars["no_signal"].get():  
             text = normalize_jtty(text)  
@@ -653,7 +695,7 @@ class JttyGeneratorGUI:
                 rus = True    
         return SimpleNamespace(  
             text=text, f0=f0, snr=snr, offset=offset, df=df,  
-            repeat=repeat, gap=gap, trail=1.0, level=level, rus=rus,  
+            repeat=repeat, gap=gap, trail=1.0, level_db=level_db, rus=rus,    
             no_signal=self.vars["no_signal"].get(),  
             dur=dur, seed=seed, random_seed=self.vars["random_seed"].get(),  
             random_phase=self.vars["random_phase"].get(),  
@@ -807,8 +849,8 @@ def main():
         ap.error("--repeat должен быть не меньше 1")  
     if a.gap < 0 or a.dur < 0 or a.trail < 0:  
         ap.error("--gap, --trail и --dur не могут быть отрицательными")  
-    if not 0.0 < a.level <= 1.0:  
-        ap.error("--level должен быть в (0, 1]")  
+    if a.level_db > 0.0:    
+        ap.error("--level-db должен быть <= 0 дБFS")    
     try:  
         result = generate(a, a.sample_rate)  
     except Exception as exc:  
@@ -816,7 +858,8 @@ def main():
     print(f"{result['path']}: {result['duration']:.1f} с, "  
           f"{result['nframes']} кадров, FS={result['sample_rate']} Гц, "  
           f"f0={a.f0} Гц, offset={a.offset} Гц, drift={a.df} Гц/с, "  
-          f"SNR={a.snr if a.snr is not None else 'off'} дБ, "  
+          f"SNR={a.snr if a.snr is not None else 'off'} дБ, "    
+          f"level={a.level_db:.1f} дБFS, "    
           f"peak={result['peak']:.3f}, "  
           f"clipping={result['clipped_samples']} samples")  
     if result["clipped_samples"]:  
