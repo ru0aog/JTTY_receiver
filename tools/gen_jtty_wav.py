@@ -225,10 +225,12 @@ def synth(messages, f0, *, fs=DEFAULT_FS, offset=0.0, drift=0.0,
         GFSK формируется суммированием Gaussian frequency pulses.
         Offset и drift добавляются отдельно к мгновенной частоте.
     """
-    nsps = samples_per_symbol(fs)
-
-    if not messages:
-        raise ValueError("нет сообщений для синтеза")
+    if fs not in SUPPORTED_FS:  
+        raise ValueError(f"Поддерживаются частоты: {SUPPORTED_FS}")  
+    nsps = samples_per_symbol(fs)  
+  
+    if not messages:  
+        raise ValueError("нет сообщений для синтеза")  
 
     if not math.isfinite(f0) or f0 <= 0:
         raise ValueError("f0 должен быть положительным")
@@ -296,11 +298,15 @@ def synth(messages, f0, *, fs=DEFAULT_FS, offset=0.0, drift=0.0,
         # Проверка каждого кадра до разворачивания: кадры 58+60  
         # символов дали бы сумму 118, кратную 59 — проверка по  
         # развёрнутому массиву этого не поймала бы.  
-        for fi, frame in enumerate(msg):  
-            if len(frame) != 59:  
-                raise ValueError(  
-                    f"сообщение {midx}, кадр {fi}: "  
-                    f"{len(frame)} символов вместо 59")  
+        if len(msg) > MAX_FRAMES:  
+            raise ValueError(  
+                f"сообщение {midx}: {len(msg)} кадров, "  
+                f"максимум {MAX_FRAMES}")  
+        for fi, frame in enumerate(msg):    
+            if len(frame) != 59:    
+                raise ValueError(    
+                    f"сообщение {midx}, кадр {fi}: "    
+                    f"{len(frame)} символов вместо 59")    
   
         # Разворачиваем кадры в последовательность тонов.  
         tones = np.asarray(  
@@ -317,13 +323,8 @@ def synth(messages, f0, *, fs=DEFAULT_FS, offset=0.0, drift=0.0,
         if np.any((tones < 0) | (tones > 3)):      
             raise ValueError("номер JTTY-тона должен быть 0..3")      
       
-        if np.any(tones != np.floor(tones)):      
-            raise ValueError("номера тонов должны быть целыми 0..3")      
-    
-        if tones.size % 59:    
-            raise ValueError(    
-                f"сообщение {midx}: {tones.size} тонов не кратно "    
-                f"длине кадра 59 — кадр битый или неполный")    
+        if np.any(tones != np.floor(tones)):        
+            raise ValueError("номера тонов должны быть целыми 0..3")        
 
         n_symbols = len(tones)  
         n_samples = n_symbols * nsps + tail_n   # хвост — часть посылки  
@@ -423,14 +424,15 @@ def add_noise(sig, snr_db, rng):
         return sig    
     if not math.isfinite(snr_db):    
         raise ValueError("snr_db должен быть конечным числом")    
-    noise = rng.standard_normal(len(sig)).astype(np.float32)      
-    ps = float(np.mean(sig ** 2))  
-    if ps == 0.0:  
-        # нулевой сигнал (level=0): SNR не определён,  
-        # возвращаем тишину вместо шума произвольной мощности  
-        return sig  
-    pn = float(np.mean(noise ** 2)) or 1.0    
-    return sig + noise * np.sqrt(ps / pn * 10.0 ** (-snr_db / 10.0))      
+    noise = rng.standard_normal(len(sig))   # float64 до сложения  
+    ps = float(np.mean(sig.astype(np.float64) ** 2))    
+    if ps == 0.0:    
+        # нулевой сигнал (level=0): SNR не определён,    
+        # возвращаем тишину вместо шума произвольной мощности    
+        return sig    
+    pn = float(np.mean(noise ** 2)) or 1.0      
+    return sig + (noise * np.sqrt(ps / pn * 10.0 ** (-snr_db / 10.0))  
+                  ).astype(np.float32)  
   
   
 def write_wav(path, x, fs=DEFAULT_FS):      
@@ -468,9 +470,11 @@ def generate(args, fs=None):
         n = max(1, int(round(fs * dur)))   # dur>0, но < 1/fs — минимум отсчёт    
         sig = (rng_noise.standard_normal(n) * 0.1).astype(np.float32)    
         nframes = 0  
-    else:  
-        msg = message_frames(args.text)  
-        messages = [msg] * args.repeat  
+    else:    
+        if args.repeat < 1:  
+            raise ValueError("repeat должен быть >= 1")  
+        msg = message_frames(args.text)    
+        messages = [msg] * args.repeat    
         # проверка Найквиста: верхний тон + дрейф за весь файл  
         total_s = 0.5 + sum(   # lead_s=0.5 — литерал, как в synth()  
             len(m) * 59 * SYMBOL_S + TAIL_S for m in messages) \
@@ -553,11 +557,17 @@ def main():
         result = generate(args, a.sample_rate)    
     except Exception as exc:    
         ap.error(str(exc))    
-    print(f"{result['path']}: {result['duration']:.1f} с, "    
-          f"{result['nframes']} кадров, FS={a.sample_rate} Гц, "    
-          f"f0={a.f0} Гц, offset={a.offset} Гц, drift={a.df} Гц/с, "  
-          f"SNR={a.snr} дБ, peak={result['peak']:.3f}, "  
-          f"clipping={result['clipped_samples']} samples")  
+    if a.no_signal:  
+        print(f"{result['path']}: {result['duration']:.1f} с, "  
+              f"только шум, FS={a.sample_rate} Гц, "  
+              f"peak={result['peak']:.3f}, "  
+              f"clipping={result['clipped_samples']} samples")  
+    else:  
+        print(f"{result['path']}: {result['duration']:.1f} с, "      
+              f"{result['nframes']} кадров, FS={a.sample_rate} Гц, "      
+              f"f0={a.f0} Гц, offset={a.offset} Гц, drift={a.df} Гц/с, "    
+              f"SNR={a.snr} дБ, peak={result['peak']:.3f}, "    
+              f"clipping={result['clipped_samples']} samples")    
     if result["clipped_samples"]:    
         print(f"ВНИМАНИЕ: {result['clipped_samples']} отсчётов обрезано — "    
               "фактический SNR файла искажён")    
