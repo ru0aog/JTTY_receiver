@@ -49,11 +49,14 @@ def run(path, mode, **kw):
   
     if mode == 'jtty':      
         engine = kw.get('engine') or getattr(config, 'JTTY_ENGINE', 'goertzel')    
-        if engine == 'fft':      
-            from decoders.jtty_stream import JttyStreamDecoder      
-            dec = JttyStreamDecoder(kw.get('f0') or config.FIXED_JTTY_F0,      
-                                    probe_only=kw.get('probe', False),      
-                                    lossless=kw.get('probe', False))      
+        if engine == 'fft':        
+            from decoders.jtty_stream import JttyStreamDecoder        
+            # lossless=True всегда: офлайн-прогон не должен дропать блоки —  
+            # иначе при быстрой подаче длинного WAV worker не успевает,  
+            # кадры теряются, а frames_decoded измеряет очередь, не декодер  
+            dec = JttyStreamDecoder(kw.get('f0') or config.FIXED_JTTY_F0,        
+                                    probe_only=kw.get('probe', False),        
+                                    lossless=True)        
         else:    
             from decoders.jtty_decoder import JttyDecoder      
             dec = JttyDecoder(kw.get('f0') or config.FIXED_JTTY_F0,      
