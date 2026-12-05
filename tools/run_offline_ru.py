@@ -60,7 +60,10 @@ def render_ru(atoms):
             out.append(atom.rstrip())  
             prev_ru = False  
 
-    return ''.join(out).strip()  
+    # Паддинг атомов неотличим от реальных пробелов — схлопываем  
+    # подряд идущие пробелы в один (намеренные двойные пробелы  
+    # в JTTY-тексте практически не встречаются).  
+    return ' '.join(''.join(out).split())  
 
 
 def read_wav(path):

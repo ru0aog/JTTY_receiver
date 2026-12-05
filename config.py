@@ -240,7 +240,8 @@ WF_W              = 800        # под ширину lanes (110 chars ≈ 800 px
 WF_H              = 304        # высота водопада, px    
 UI_TICK_MS        = 50         # период опроса UI-очереди, мс    
 MAX_LANES         = 12         # число текстовых дорожек в UI    
-  
+JTTY_RU_RENDER    = True       # показывать русский TEXT5-регистр ('XXXX) кириллицей  
+
 # --- DIAGNOSTICS -----------------------------------------------------------  
 LOG_FILE          = "jtty_rx.log"  
 LOG_LEVEL         = "INFO"  

@@ -19,7 +19,41 @@ from decoders.rtty_decoder import RttyDecoder
 from decoders.jtty_decoder import JttyDecoder      
 from decoders.jtty_async import JttyAsyncDecoder   # сканерный путь — worker-поток    
 from decoders.jtty_probe_manager import JttyProbeManager      
+
+# ---------------------------------------------------------------------------  
+# Русский регистр JTTY: TEXT5-атом 'XXXX — апостроф = маркер,  
+# 4 символа транслита (таблица gen_jtty_wav_ru.py / refs/jtty/jtty_design.md).  
+# Рендер только на отображение: сырой текст декодеров не меняется.  
+# Необратимые пары -> более частая буква: E->Е, I->И, X->Ш, "->Ь.  
+# ---------------------------------------------------------------------------  
+RUS_MARK = "'"  
+RU_REV_MAP = {  
+    'A': 'А', 'B': 'Б', 'W': 'В', 'G': 'Г', 'D': 'Д', 'E': 'Е',  
+    'V': 'Ж', 'Z': 'З', 'I': 'И', 'K': 'К', 'L': 'Л', 'M': 'М',  
+    'N': 'Н', 'O': 'О', 'P': 'П', 'R': 'Р', 'S': 'С', 'T': 'Т',  
+    'U': 'У', 'F': 'Ф', 'H': 'Х', 'C': 'Ц', '4': 'Ч', 'X': 'Ш',  
+    '"': 'Ь', 'Y': 'Ы', '&': 'Э', 'J': 'Ю', 'Q': 'Я',  
+}  
   
+def render_ru(text):  
+    """Транслит 'XXXX-атомов -> кириллица. Работает на потоке текста:  
+    маркер ' включает русский регистр на следующие 4 символа."""  
+    out, i, n = [], 0, len(text)  
+    while i < n:  
+        if text[i] == RUS_MARK:  
+            j = i + 1  
+            while j < n and j < i + 5 and text[j] != RUS_MARK:  
+                out.append(RU_REV_MAP.get(text[j], text[j]))  
+                j += 1  
+            i = j                      # маркер и до 4 символов consumed  
+        else:  
+            out.append(text[i])  
+            i += 1  
+    # Паддинг атомов неотличим от реальных пробелов — схлопываем  
+    # подряд идущие пробелы в один (намеренные двойные пробелы  
+    # в JTTY-тексте практически не встречаются).  
+    return ' '.join(''.join(out).split())  
+
 def make_jtty_decoder(f0):      
     """Фабрика JTTY-декодера по config.JTTY_ENGINE."""      
     if getattr(config, 'JTTY_ENGINE', 'goertzel') == 'fft':      
@@ -1103,9 +1137,12 @@ class WaterfallUI:
                 qual = f"{snr:5.1f}dB"        
             line = (f"#{tid:<4} {f:7.1f} Hz  bw {bw:4.0f}  {qual:<7} "        
                     f"{mode or '?':<5} {state:<9} | ")        
-            avail = width - len(line)    
-            if avail > 0:    
-                line += (text or '')[-avail:]   # хвост текста — свежие символы справа    
+            avail = width - len(line)      
+            if avail > 0:      
+                shown = text or ''      
+                if mode == 'JTTY' and getattr(config, 'JTTY_RU_RENDER', True):      
+                    shown = render_ru(shown)      
+                line += shown[-avail:]   # хвост текста — свежие символы справа      
             out.append(line[:width] + '\n')    
         lines = ''.join(out)    
         if lines != getattr(self, '_lanes_cache', None):    
