@@ -86,8 +86,9 @@ ALPHABET = ("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
             " +-./?!\"#$%,&*()_'=[]{}<>|:;")  
 TAIL_S = 0.1  
 DEFAULT_LEVEL = 0.3        # ~-10 dBFS, типичный уровень для WSJT-X  
-MAX_FRAMES = 16          # как JTTY_MAX_FRAMES в jtty_tx.cpp  
-MAX_TEXT_LEN = 80        # 16 кадров * 5 символов  
+MAX_FRAMES = 16          # лимит WSJT-X (JTTY_MAX_FRAMES в jtty_tx.cpp);    
+                         # справочно — генератор длинные посылки не режет    
+MAX_TEXT_LEN = 80        # 16 кадров * 5 символов (справочно)    
   
 # --- Русский регистр -------------------------------------------------------  
 # Маркер: апостроф в первой позиции TEXT5-атома.  
@@ -269,26 +270,20 @@ def message_frames(text, rus=False):
     """Текст -> TEXT5-атомы; EOM только у последнего кадра.  
     rus=True: кириллица кодируется атомами 'XXXX (русский регистр),  
     латиница — обычными 5-символьными атомами."""  
-    text = normalize_jtty(text)  
-    if not text:  
-        raise ValueError("пустое сообщение после нормализации")  
-    if len(text) > MAX_TEXT_LEN:  
-        raise ValueError(  
-            f"сообщение длиннее {MAX_TEXT_LEN} символов "  
-            f"({len(text)}): не помещается в {MAX_FRAMES} кадров JTTY")  
-    if rus:  
-        atoms = []  
-        for is_ru, seg in split_text_segments(text):  
-            if is_ru:  
-                atoms.extend(encode_russian_segment(seg))  
-            else:  
-                atoms.extend(seg[i:i + 5] for i in range(0, len(seg), 5))  
-    else:  
-        atoms = [text[i:i + 5] for i in range(0, len(text), 5)]  
-    if len(atoms) > MAX_FRAMES:  
-        raise ValueError(  
-            f"сообщение занимает {len(atoms)} кадров: "  
-            f"не помещается в {MAX_FRAMES} кадров JTTY")  
+    text = normalize_jtty(text)    
+    if not text:    
+        raise ValueError("пустое сообщение после нормализации")    
+    if rus:    
+        atoms = []    
+        for is_ru, seg in split_text_segments(text):    
+            if is_ru:    
+                atoms.extend(encode_russian_segment(seg))    
+            else:    
+                atoms.extend(seg[i:i + 5] for i in range(0, len(seg), 5))    
+    else:    
+        atoms = [text[i:i + 5] for i in range(0, len(text), 5)]    
+    # Лимит MAX_FRAMES не проверяем: генератор тестовый, длинные    
+    # посылки допустимы. WSJT-X декодирует только первые 16 кадров.    
     return [build_frame(text5_payload(a, eom=(i == len(atoms) - 1)))  
             for i, a in enumerate(atoms)]  
   
@@ -574,9 +569,11 @@ class JttyGeneratorGUI:
                         text="Русский регистр: кириллица атомами 'XXXX"  
                         ).pack(anchor="w", pady=(6, 0))  
         ttk.Label(textbox,  
-                  text=f"Допустимый алфавит: {ALPHABET}\n"  
-                       f"Максимум {MAX_TEXT_LEN} символов ({MAX_FRAMES} кадров). "  
-                       "Недопустимые символы заменяются на '#'.\n"  
+                  text=f"Допустимый алфавит: {ALPHABET}\n"    
+                       f"Совместимость с WSJT-X: до {MAX_FRAMES} кадров "    
+                       f"({MAX_TEXT_LEN} символов); длиннее — только "    
+                       "для собственного декодера. "    
+                       "Недопустимые символы заменяются на '#'.\n"    
                        "Русский регистр: кириллица транслитом по 4 символа "  
                        "в атоме, маркер ' в первой позиции.",  
                   wraplength=650, foreground="#666",  
@@ -651,13 +648,9 @@ class JttyGeneratorGUI:
             text = normalize_jtty(text)  
             if not text:  
                 raise ValueError("Введите текст для передачи")  
-            if not rus and any(c in RU_MAP for c in text):  
-                self.vars["rus"].set(True)  
-                rus = True  
-            if len(text) > MAX_TEXT_LEN:  
-                raise ValueError(  
-                    f"Текст длиннее {MAX_TEXT_LEN} символов "  
-                    f"({len(text)}): не помещается в {MAX_FRAMES} кадров JTTY")  
+            if not rus and any(c in RU_MAP for c in text):    
+                self.vars["rus"].set(True)    
+                rus = True    
         return SimpleNamespace(  
             text=text, f0=f0, snr=snr, offset=offset, df=df,  
             repeat=repeat, gap=gap, trail=1.0, level=level, rus=rus,  
