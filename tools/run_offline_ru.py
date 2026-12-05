@@ -40,21 +40,27 @@ def render_ru(atoms):
 
     for raw in atoms:
         atom = str(raw)
-        if atom.startswith(RUS_MARK):
-            payload = atom[1:5].rstrip()
-            out.append(''.join(RU_REV_MAP.get(ch, ch) for ch in payload))
-            prev_ru = True
+        if atom.startswith(RUS_MARK):  
+            # Пробелы внутри атома — значимые (границы слов), не rstrip.  
+            # Хвостовые пробелы-паддинг уберёт финальный .strip() результата.  
+            payload = atom[1:5]  
+            out.append(''.join(RU_REV_MAP.get(ch, ch) for ch in payload))  
+            prev_ru = True  
         elif atom.strip() == '' and prev_ru:
             if out and out[-1] != ' ':
                 out.append(' ')
             # Сохраняем состояние: несколько пробельных атомов подряд
             # не должны потерять факт, что разделитель следует за русским.
             prev_ru = True
-        else:
-            out.append(atom.rstrip())
-            prev_ru = False
+        else:  
+            if prev_ru and out:  
+                # Хвостовые пробелы русского атома — паддинг, а не  
+                # граница слов: «'ET  » + «RU0AO» → «ЕТRU0AOG».  
+                out[-1] = out[-1].rstrip()  
+            out.append(atom.rstrip())  
+            prev_ru = False  
 
-    return ''.join(out).rstrip()
+    return ''.join(out).strip()  
 
 
 def read_wav(path):
