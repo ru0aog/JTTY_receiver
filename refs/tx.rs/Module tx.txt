@@ -1,0 +1,37 @@
+JTTY transmit path: atoms → 34-bit payloads → tones → GFSK samples.
+
+Ported from WSJT-X lib/jtty/genjtty.f90 (genjtty_frames) and gen_jttywave.f90, tag v3.2.0-rc1. Every frame is 13 sync tones followed by 46 data tones; the waveform is a Gaussian frequency-pulse train with bt = 2, modulation index 1 (tone spacing = baud = 31.25 Hz) and a cosine ramp of nsps/8 samples at each end of the whole transmission.
+
+Parallel by construction
+With the parallel feature the independent work runs on rayon’s pool, in every case with results collected in order so the output does not depend on the thread count; without it the same code runs sequentially.
+
+Frames are independent of one another (CRC, convolutional encoding).
+The waveform is built without a sample-by-sample loop: the phase rate at each output sample is a sum of at most three pulse terms, so it is computed per sample in parallel; the phase is its running sum, done as a chunked scan (chunk sums in parallel, a short sequential scan over the chunk offsets, then each chunk integrated in parallel); sin is evaluated in the same pass. Phase is carried in f64, so it does not drift the way a single-precision running sum does.
+Why not engine::dsp::gfsk
+When this was written that synthesiser sampled the Gaussian pulse one sample earlier than every upstream gen_*wave.f90 (#482, fixed since in #490) — 0.049 rad for JTTY’s largest tone step, which is what a comparison against sjtty’s noiseless output showed (worst normalised sample error 4.9e-2, against 1.1e-4 with the pulse index corrected). JTTY keeps its own all the same: it is generic over the symbol length and produces the complex reference a receiver subtracts (at 6 kHz, 192 samples per symbol), its phase is carried in f64, and it is built without a sample loop, which the shared one is not.
+
+Structs
+Synth
+A transmission synthesised as it is played: the samples of synth_f32 in pieces of any size, the phase carried from one call to the next.
+Constants
+DATA_TONES
+Bits the encoder consumes per frame, re-exported for callers sizing buffers.
+Functions
+frame_tones
+One frame’s 59 channel tones: the sync sequence, then the tail-biting encoding of the payload plus its CRC-12.
+payloads
+The 34-bit payloads of a message, one per atom, the end-of-message flag on the last only. None for an empty message, more than MAX_FRAMES atoms, or an atom that cannot be encoded.
+payloads_with
+payloads, with the end-of-message flag on the last frame only if is_final. With false no frame carries it, so a message can be sent in pieces and closed by a later one: the is_final argument of WSJT-X v3.3.0-beta1’s pack_jtty / pack_jtty_atoms (0 there; absent means final, which is payloads).
+samples_for_frames
+Length in samples of a transmission of frames frames, 1.888 s each.
+synth_complex
+The complex baseband waveform of tones at f0_hz, unit amplitude, built with nsps samples per symbol at sample_rate_hz — the reference a receiver subtracts (gen_jttywave with icmplx = 1; the receiver’s analytic signal is at 6 kHz, 192 samples per symbol). nsps must be a multiple of 8.
+synth_drifting_f32
+synth_f32 with the whole signal drifting linearly in frequency, f0_hz at the start and f0_hz + drift_hz_per_s · t after t seconds — a transmission through a Doppler shift that changes as a satellite passes. Upstream’s gen_jttywave has no such term; this is for testing receivers.
+synth_f32
+Audio for a tone sequence: real samples at 12 kHz, peak about amplitude, f0_hz the frequency of tone 0 (the lowest); the others are f0_hz + tone · 31.25 Hz. Empty for an empty sequence.
+tones
+The channel tones of a whole message (59 × atoms.len() of them), or None as for payloads.
+tones_with
+tones with payloads_with’s is_final.
