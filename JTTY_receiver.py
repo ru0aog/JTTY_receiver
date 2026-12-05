@@ -300,9 +300,13 @@ class DspWorker(threading.Thread):
             logger.emit("JTTY_BACKLOG_MISS",  
                         f0=round(getattr(dec, 'f0', 0.0), 1))  
             return  
-        # кормим блоками по BLOCK — как живой поток  
-        for off in range(0, len(data), config.BLOCK):  
-            dec.process(data[off:off + config.BLOCK])  
+        # Кормим крупными кусками (~1 с), а не по BLOCK: декодеру    
+        # всё равно, какими порциями приходят сэмплы, а прожевать    
+        # backlog надо быстрее живого потока — иначе пока жуём    
+        # историю по 64 мс, живые блоки копятся и рвут кадры.    
+        chunk = int(getattr(config, 'BACKLOG_CHUNK_S', 1.0) * config.FS)    
+        for off in range(0, len(data), chunk):    
+            dec.process(data[off:off + chunk])    
 
     def _push_cw_suppression(self):  
         """Отправить в JTTY-сканер список подавленных частот:  
